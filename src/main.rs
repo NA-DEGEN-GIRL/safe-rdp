@@ -271,6 +271,9 @@ struct HostCli {
 
 fn host_cmd(args: &[String]) -> Result<()> {
     let cli = parse_host(args, false)?;
+    // Before the key is in memory. The virtual display's programs are not affected: what they
+    // start with is set anew when they are run.
+    platform::init_process();
     let key = load_key(cli.key_file.as_deref())?;
     // From here on Ctrl+C / SIGTERM only request a stop, so everything below unwinds normally
     // (the virtual display included).
@@ -291,7 +294,6 @@ fn host_cmd(args: &[String]) -> Result<()> {
     if cli.virtual_size.is_some() || cli.session.is_some() {
         bail!("--virtual and --session are only available on Linux");
     }
-    platform::init_process();
     if cli.stop_on_eof {
         std::thread::spawn(|| {
             use std::io::Read;
@@ -490,6 +492,13 @@ fn probe_cmd(args: &[String]) -> Result<()> {
         }
     }
     let target = target.ok_or("usage: safe-rdp probe <host[:port]> [options]")?;
+    // As in `connect`: view-only changes nothing on the host. What would is refused rather
+    // than left out, so that no test passes for what it did not do.
+    o.viewer.privacy &= !o.viewer.view_only;
+    let changes = o.type_text.is_some() || !o.moves.is_empty() || !o.clicks.is_empty() || !o.uploads.is_empty();
+    if o.viewer.view_only && (changes || o.sets.iter().any(|&(k, v)| k == proto::SET_PRIVACY && v != 0)) {
+        bail!("--view-only does not go with --type, --move, --click, --upload or --set privacy=on");
+    }
     platform::init_process();
     let key = load_key(key_file.as_deref())?;
     probe::run(&target, o, key)
@@ -509,7 +518,7 @@ fn keygen(args: &[String]) -> Result<()> {
     let old = keystore::user_key_fingerprint();
     let k = keys::generate()?;
     let path = keystore::save_user_key(&k)?;
-    println!("{}", keys::format_key(&k));
+    print_key(&k);
     eprintln!();
     eprintln!("Stored for this user in {}", path.display());
     eprintln!("On the other machine run `safe-rdp key import` and paste the line above.");
@@ -611,6 +620,12 @@ fn service_key_line(recorded: std::result::Result<Option<String>, String>, mine:
     }
 }
 
+fn print_key(k: &Secret<32>) {
+    let mut text = keys::format_key(k);
+    println!("{text}");
+    unsafe { util::wipe(text.as_bytes_mut()) };
+}
+
 fn key_cmd(args: &[String]) -> Result<()> {
     // Before any key is in memory (on Linux: no core dumps, no ptrace).
     platform::init_process();
@@ -646,7 +661,7 @@ fn key_cmd(args: &[String]) -> Result<()> {
         }
         Some("show") => {
             no_args(&args[1..])?;
-            println!("{}", keys::format_key(&keystore::load_user_key()?));
+            print_key(&keystore::load_user_key()?);
             Ok(())
         }
         Some("qr") => {
@@ -679,7 +694,7 @@ fn show_key_qr(k: &Secret<32>) -> Result<()> {
         bail!("`key qr` runs on a terminal only (the code is the key: it must not go to a file or a pipe, and a key on the terminal clears it)");
     }
     #[cfg(windows)]
-    platform::enable_terminal_colors();
+    platform::clearable_console()?;
     let mut text = keys::format_key(k);
     let code = qr::encode(text.as_bytes(), qr::Ecc::M);
     unsafe { util::wipe(text.as_bytes_mut()) };

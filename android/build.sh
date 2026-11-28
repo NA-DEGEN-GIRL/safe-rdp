@@ -17,7 +17,11 @@ VERSION_CODE=1
 VERSION_NAME=0.1.0
 
 release=false
-[ "${1:-}" = "--release" ] && release=true
+case "${1:-}" in
+    "") ;;
+    --release) release=true ;;
+    *) echo "usage: $0 [--release]" >&2; exit 2 ;;
+esac
 mode=debug
 $release && mode=release
 
@@ -28,7 +32,12 @@ newest() { ls -1 "$1" | sort -V | tail -n 1; }
 ndk=${ANDROID_NDK_HOME:-$sdk/ndk/$(newest "$sdk/ndk")}
 bt="$sdk/build-tools/$(newest "$sdk/build-tools")"
 android_jar="$sdk/platforms/android-$TARGET_SDK/android.jar"
-clang="$ndk/toolchains/llvm/prebuilt/linux-x86_64/bin/clang"
+# The NDK's name for the machine it runs on (the macOS one holds universal binaries).
+case "$(uname -s)" in
+    Darwin) ndk_host=darwin-x86_64 ;;
+    *) ndk_host=linux-x86_64 ;;
+esac
+clang="$ndk/toolchains/llvm/prebuilt/$ndk_host/bin/clang"
 for p in "$android_jar" "$clang" "$bt/aapt2" "$bt/zipalign" "$bt/lib/d8.jar"; do
     [ -e "$p" ] || { echo "missing $p" >&2; exit 1; }
 done

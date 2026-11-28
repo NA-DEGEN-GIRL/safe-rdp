@@ -220,6 +220,8 @@ struct Text {
     svc_other_key: &'static str,
     /// The service did not stop, so nothing was replaced (`service::EXIT_NOT_STOPPED`).
     svc_not_stopped: &'static str,
+    /// The same when it was to be removed.
+    svc_not_removed: &'static str,
     /// The service got the key but did not start (`service::EXIT_NOT_STARTED`).
     svc_not_started: &'static str,
     close_sharing: &'static str,
@@ -375,6 +377,8 @@ static EN: Text = Text {
                     use Key → Import), or approve with an account that has it, then try again.",
     svc_not_stopped: "Nothing was replaced: the background service did not stop when asked, so it keeps the key it had. Try \
                       again in a moment, or restart Windows first.",
+    svc_not_removed: "Nothing was removed: the background service did not stop when asked, so it still runs with its key. \
+                      Try again in a moment, or restart Windows first.",
     svc_not_started: "The background service now has your key, but Windows could not start it, so this PC cannot be reached \
                       through it until it runs. Start \"safe-rdp host\" in Windows Services (if it is disabled there, \
                       Reinstall turns it back on).",
@@ -538,6 +542,8 @@ static KO: Text = Text {
                     다시 시도하세요.",
     svc_not_stopped: "아무것도 바꾸지 않았습니다. 백그라운드 서비스가 중지 요청에도 멈추지 않아 기존 키를 계속 사용합니다. 잠시 후 \
                       다시 시도하거나, Windows를 다시 시작한 뒤 시도하세요.",
+    svc_not_removed: "아무것도 제거하지 않았습니다. 백그라운드 서비스가 중지 요청에도 멈추지 않아 기존 키로 계속 실행 중입니다. \
+                      잠시 후 다시 시도하거나, Windows를 다시 시작한 뒤 시도하세요.",
     svc_not_started: "백그라운드 서비스에 내 키를 넣었지만 Windows가 서비스를 시작하지 못했습니다. 서비스가 실행되기 전까지는 \
                       서비스로 이 PC에 접속할 수 없습니다. Windows 서비스에서 'safe-rdp host'를 시작하세요 ('사용 안 함'으로 \
                       되어 있다면 다시 설치하면 다시 켜집니다).",
@@ -3807,8 +3813,8 @@ impl App {
             Ok(code) if code == service::EXIT_OTHER_KEY as u32 && not_remove => {
                 message_box(self.hwnd, t.svc_other_key, MB_OK | MB_ICONWARNING);
             }
-            Ok(code) if code == service::EXIT_NOT_STOPPED as u32 && not_remove => {
-                message_box(self.hwnd, t.svc_not_stopped, MB_OK | MB_ICONWARNING);
+            Ok(code) if code == service::EXIT_NOT_STOPPED as u32 => {
+                message_box(self.hwnd, if not_remove { t.svc_not_stopped } else { t.svc_not_removed }, MB_OK | MB_ICONWARNING);
             }
             Ok(code) if code == service::EXIT_NOT_STARTED as u32 && not_remove => {
                 message_box(self.hwnd, t.svc_not_started, MB_OK | MB_ICONWARNING);
@@ -4563,7 +4569,7 @@ mod tests {
             for s in [t.connect, t.start, t.stop, t.create, t.import, t.key_warning, t.svc_text, t.st_service_old_key, t.svc_key_offer] {
                 assert!(!s.is_empty());
             }
-            for s in [t.update_key, t.svc_other_key, t.svc_not_stopped, t.svc_not_started, t.st_service_unknown_key] {
+            for s in [t.update_key, t.svc_other_key, t.svc_not_stopped, t.svc_not_removed, t.svc_not_started, t.st_service_unknown_key] {
                 assert!(!s.is_empty());
             }
             // Added to other text.
@@ -4586,6 +4592,7 @@ mod tests {
                 t.st_service_old_key,
                 t.st_service_unknown_key,
                 t.svc_not_stopped,
+                t.svc_not_removed,
                 t.svc_not_started,
                 t.svc_install_confirm,
                 t.svc_reinstall_confirm,

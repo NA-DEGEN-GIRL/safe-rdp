@@ -585,8 +585,15 @@ fn le32(b: &[u8], o: usize) -> u32 {
 }
 
 impl Event {
+    /// An event another client sent (`SendEvent`, bit 0x80) is one of ours only where clients
+    /// are the ones to send it: a window manager's message, a selection owner's answer. Keys,
+    /// the pointer, the focus, sizes and the rest are the server's to tell, and any client
+    /// can send events to our windows.
     pub fn parse(b: &[u8; 32]) -> Event {
         let (u16_, u32_) = (|o| le16(b, o), |o| le32(b, o));
+        if b[0] & 0x80 != 0 && !matches!(b[0] & 0x7f, CLIENT_MESSAGE | SELECTION_NOTIFY) {
+            return Event::Other(*b);
+        }
         match b[0] & 0x7f {
             c @ (KEY_PRESS | KEY_RELEASE) => Event::Key { press: c == KEY_PRESS, keycode: b[1], time: u32_(4), state: u16_(28) },
             c @ (BUTTON_PRESS | BUTTON_RELEASE) => {
@@ -1187,7 +1194,8 @@ impl Conn {
     }
 
     /// Waits for the reply to `seq` and reads its body (after the 32-byte header) straight into
-    /// `sink`, which must be at least as large. Returns the header and the body length.
+    /// `sink`, which must be as large but for the padding of the reply to four bytes. Returns
+    /// the header and the length read into `sink`.
     pub fn reply_into(&mut self, seq: u64, sink: &mut [u8]) -> Result<([u8; 32], usize)> {
         loop {
             while self.avail().len() < 32 {
@@ -1197,12 +1205,14 @@ impl Conn {
             if head[0] == 1 && self.widen(le16(&head, 2)) == seq {
                 let body = 4 * le32(&head, 4) as usize;
                 self.consume(32);
-                if body > sink.len() {
+                if body > sink.len().div_ceil(4) * 4 {
                     self.skip(body)?;
                     bail!("X reply larger than expected");
                 }
-                self.read_into(&mut sink[..body])?;
-                return Ok((head, body));
+                let n = body.min(sink.len());
+                self.read_into(&mut sink[..n])?;
+                self.skip(body - n)?;
+                return Ok((head, n));
             }
             match self.next_packet(true)? {
                 Some(Packet::Error(e)) if e.seq == seq => return Err(e.into()),
@@ -2202,11 +2212,19 @@ mod tests {
         reply[4..8].copy_from_slice(&3u32.to_le_bytes());
         assert_eq!(packet_len(&reply), Some(44));
         let mut ev = [0u8; 32];
-        ev[0] = KEY_PRESS | 0x80; // sent with SendEvent
+        ev[0] = KEY_PRESS;
         ev[1] = 38;
         ev[28] = 4;
         assert_eq!(Event::parse(&ev), Event::Key { press: true, keycode: 38, time: 0, state: 4 });
-        ev[0] = CLIENT_MESSAGE;
+        // Sent by a client (`SendEvent`): no key, nor anything else the server is to tell.
+        for code in [KEY_PRESS, BUTTON_PRESS, MOTION_NOTIFY, FOCUS_IN, CONFIGURE_NOTIFY, SELECTION_CLEAR, SELECTION_REQUEST] {
+            ev[0] = code | 0x80;
+            assert!(matches!(Event::parse(&ev), Event::Other(_)), "{code}");
+        }
+        // What clients do send.
+        ev[0] = SELECTION_NOTIFY | 0x80;
+        assert!(matches!(Event::parse(&ev), Event::SelectionNotify { .. }));
+        ev[0] = CLIENT_MESSAGE | 0x80;
         ev[1] = 32;
         ev[8..12].copy_from_slice(&77u32.to_le_bytes());
         ev[12] = 9;

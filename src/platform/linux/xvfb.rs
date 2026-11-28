@@ -1091,6 +1091,12 @@ mod tests {
         }
         assert_eq!(sent, 0, "bytes were sent to the fake server");
         drop(fake);
+        // The name stays taken for a moment where another test's child process, between its
+        // fork and its exec, still has the listener.
+        let t = Instant::now();
+        while socket_taken(n) && t.elapsed() < Duration::from_secs(2) {
+            std::thread::sleep(Duration::from_millis(20));
+        }
         assert!(!socket_taken(n), "a socket file was left behind");
     }
 

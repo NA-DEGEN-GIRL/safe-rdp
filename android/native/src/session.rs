@@ -549,7 +549,11 @@ impl Session {
                     self.emit(Event::Notice(printable(&t)));
                 }
                 ServerMsg::Audio { rate, channels, codec, data, .. } => {
-                    if let Some(s) = sound.as_mut()
+                    // Only sound that is asked for, from a host that offers it: turned off here,
+                    // it stops whether or not the host stops sending it.
+                    if !lock(&self.opts).audio || self.flags.load(Ordering::SeqCst) & F_AUDIO == 0 {
+                        sound = None;
+                    } else if let Some(s) = sound.as_mut()
                         && !self.paused.load(Ordering::SeqCst)
                         && let Err(e) = s.play(rate, channels, codec, data)
                         && !std::mem::replace(&mut sound_warned, true)
@@ -558,23 +562,32 @@ impl Session {
                     }
                 }
                 ServerMsg::State { key, value } => {
-                    let wanted = lock(&self.opts).audio;
-                    match (key, value) {
-                        (SET_AUDIO, 1) if !wanted => {
-                            // Sound the user did not ask for is refused.
-                            out.send(ClientMsg::Set { key: SET_AUDIO, value: 0 });
+                    if matches!(key, SET_AUDIO | SET_PRIVACY) {
+                        // Sound and the privacy screen stay the user's choice, as in the Windows
+                        // viewer: the host may confirm or end them, never start them.
+                        let asked = {
+                            let mut o = lock(&self.opts);
+                            let wanted = if key == SET_AUDIO { &mut o.audio } else { &mut o.privacy };
+                            let asked = *wanted;
+                            *wanted &= value != STATE_UNAVAILABLE;
+                            asked
+                        };
+                        if key == SET_AUDIO {
+                            if asked && value != 0 && value != STATE_UNAVAILABLE {
+                                // A repeated "on" keeps what plays.
+                                sound.get_or_insert_with(AudioReceiver::default);
+                            } else {
+                                sound = None;
+                            }
+                        }
+                        if !asked && value != 0 {
+                            // Nor is Java told that what nobody asked for is unavailable: a host
+                            // could have it show that as often as it likes.
+                            if value != STATE_UNAVAILABLE {
+                                out.send(ClientMsg::Set { key, value: 0 });
+                            }
                             continue;
                         }
-                        (SET_AUDIO, 1) => {
-                            // A repeated "on" keeps what plays.
-                            sound.get_or_insert_with(AudioReceiver::default);
-                        }
-                        (SET_AUDIO, _) => sound = None,
-                        (SET_PRIVACY, STATE_UNAVAILABLE) => lock(&self.opts).privacy = false,
-                        _ => {}
-                    }
-                    if (key, value) == (SET_AUDIO, STATE_UNAVAILABLE) {
-                        lock(&self.opts).audio = false;
                     }
                     self.emit(Event::State(key, value));
                 }

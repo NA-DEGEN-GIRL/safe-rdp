@@ -4,7 +4,7 @@
 //! from a password, so the handshake cannot be attacked offline with a dictionary.
 
 use crate::bail;
-use crate::util::{Result, Secret, hex_decode, hex_encode, wipe};
+use crate::util::{Result, Secret, hex_decode_into, hex_encode, hex_push, wipe};
 
 pub const KEY_PREFIX: &str = "srdp1-";
 /// What the fingerprint is an HMAC of. The handshake only ever feeds HMAC under the key a
@@ -18,8 +18,13 @@ pub fn generate() -> Result<Secret<32>> {
     Ok(k)
 }
 
+/// The key as text, for the caller to wipe. Written where it stays: nothing of it is left in a
+/// string freed on the way.
 pub fn format_key(k: &Secret<32>) -> String {
-    format!("{KEY_PREFIX}{}", hex_encode(&k.0))
+    let mut s = String::with_capacity(KEY_PREFIX.len() + 64);
+    s.push_str(KEY_PREFIX);
+    hex_push(&mut s, &k.0);
+    s
 }
 
 pub fn parse_key(s: &str) -> Result<Secret<32>> {
@@ -27,14 +32,14 @@ pub fn parse_key(s: &str) -> Result<Secret<32>> {
     let Some(hex) = s.strip_prefix(KEY_PREFIX) else {
         bail!("not a safe-rdp key (expected '{KEY_PREFIX}...'; create one with `safe-rdp keygen`)");
     };
-    let mut bytes = hex_decode(hex).ok_or("key is not valid hex")?;
-    if bytes.len() != 32 {
-        wipe(&mut bytes);
+    if !hex.len().is_multiple_of(2) || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("key is not valid hex");
+    }
+    // Decoded where it stays: a buffer on the way would be freed with the key in it.
+    let mut k = Secret::<32>::zero();
+    if !hex_decode_into(hex, &mut k.0) {
         bail!("key must be 32 bytes");
     }
-    let mut k = Secret::<32>::zero();
-    k.0.copy_from_slice(&bytes);
-    wipe(&mut bytes);
     Ok(k)
 }
 

@@ -195,33 +195,112 @@ impl Drop for SecureVec {
     }
 }
 
+/// Reads one line (a key) from `r` a byte at a time: read through a buffer, a copy of it would
+/// stay in that. A line longer than any key is read to its end and refused. Wiped unless
+/// returned.
+pub fn read_secret_line(r: &mut impl std::io::Read) -> Result<String> {
+    const MAX: usize = 256;
+    let mut line = SecureVec(Vec::with_capacity(MAX));
+    let (mut b, mut long) = ([0u8; 1], false);
+    loop {
+        match r.read(&mut b) {
+            Ok(0) => break,
+            Ok(_) if line.0.len() < MAX => line.0.push(b[0]),
+            Ok(_) => long = true,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        }
+        if b[0] == b'\n' {
+            break;
+        }
+    }
+    wipe(&mut b);
+    if long {
+        bail!("that line is too long for a key");
+    }
+    String::from_utf8(std::mem::take(&mut line.0)).map_err(|e| {
+        drop(SecureVec(e.into_bytes()));
+        Error::msg("that is not a key")
+    })
+}
+
 pub fn hex_encode(b: &[u8]) -> String {
-    const H: &[u8; 16] = b"0123456789abcdef";
     let mut s = String::with_capacity(b.len() * 2);
+    hex_push(&mut s, b);
+    s
+}
+
+/// Appends `b` in hex to `s`.
+pub fn hex_push(s: &mut String, b: &[u8]) {
+    const H: &[u8; 16] = b"0123456789abcdef";
     for &x in b {
         s.push(H[(x >> 4) as usize] as char);
         s.push(H[(x & 15) as usize] as char);
     }
-    s
 }
 
+fn hex_digit(c: u8) -> Option<u8> {
+    match c {
+        b'0'..=b'9' => Some(c - b'0'),
+        b'a'..=b'f' => Some(c - b'a' + 10),
+        b'A'..=b'F' => Some(c - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// For tests, and the self-test of the Android viewer.
+#[cfg(any(test, target_os = "android"))]
 pub fn hex_decode(s: &str) -> Option<Vec<u8>> {
     let s = s.as_bytes();
     if !s.len().is_multiple_of(2) {
         return None;
     }
-    let nib = |c: u8| match c {
-        b'0'..=b'9' => Some(c - b'0'),
-        b'a'..=b'f' => Some(c - b'a' + 10),
-        b'A'..=b'F' => Some(c - b'A' + 10),
-        _ => None,
-    };
-    s.chunks(2).map(|p| Some(nib(p[0])? << 4 | nib(p[1])?)).collect()
+    s.chunks(2).map(|p| Some(hex_digit(p[0])? << 4 | hex_digit(p[1])?)).collect()
+}
+
+/// Decodes the hex digits `s` into `out`, which they must fill exactly; false otherwise.
+/// Nothing is allocated: what is decoded (a key) is nowhere but in `out`.
+pub fn hex_decode_into(s: &str, out: &mut [u8]) -> bool {
+    let s = s.as_bytes();
+    if s.len() != out.len() * 2 {
+        return false;
+    }
+    for (o, p) in out.iter_mut().zip(s.chunks(2)) {
+        let (Some(h), Some(l)) = (hex_digit(p[0]), hex_digit(p[1])) else { return false };
+        *o = h << 4 | l;
+    }
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn secret_lines_end_at_the_newline_and_have_a_limit() {
+        let mut r: &[u8] = b"srdp1-ab\nnext";
+        assert_eq!(read_secret_line(&mut r).unwrap(), "srdp1-ab\n");
+        // Not a byte beyond the line was taken.
+        assert_eq!(r, b"next");
+        assert_eq!(read_secret_line(&mut &b"no newline"[..]).unwrap(), "no newline");
+        assert_eq!(read_secret_line(&mut &b""[..]).unwrap(), "");
+        let mut long = vec![b'a'; 300];
+        long.extend(b"\nnext");
+        let mut r = &long[..];
+        assert!(read_secret_line(&mut r).unwrap_err().to_string().contains("too long"));
+        // Read to its end: what follows is not taken for the next answer.
+        assert_eq!(r, b"next");
+        assert!(read_secret_line(&mut &[0xff, b'\n'][..]).is_err());
+    }
+
+    #[test]
+    fn hex_decodes_in_place_only_what_fits_exactly() {
+        let mut out = [0u8; 2];
+        assert!(hex_decode_into("0aFf", &mut out) && out == [0x0a, 0xff]);
+        for bad in ["0a", "0aff00", "0afg", "0af", ""] {
+            assert!(!hex_decode_into(bad, &mut out), "{bad}");
+        }
+    }
 
     #[test]
     fn hex_roundtrip() {

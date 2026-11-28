@@ -48,7 +48,8 @@
     <string name="key_needs_user">needs an unlock or fingerprint</string>
     <string name="key_missing">%1$s (missing: import it again)</string>
     <string name="key_stored">Key stored</string>
-    <string name="key_stored_explained">Fingerprint %1$s, in %2$s. The clipboard was cleared.</string>
+    <string name="key_stored_explained">Fingerprint %1$s, in %2$s.</string>
+    <string name="clipboard_cleared">The clipboard was cleared.</string>
     <string name="import_failed">Cannot import the key</string>
 
     <string name="connecting">Connecting to %1$s…</string>

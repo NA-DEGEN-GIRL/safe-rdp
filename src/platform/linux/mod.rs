@@ -115,7 +115,10 @@ extern "C" fn on_signal(_sig: std::ffi::c_int) {
 pub fn stop_on_signals(stop: &'static AtomicBool) {
     STOP_FLAG.store(stop as *const AtomicBool as *mut AtomicBool, Ordering::SeqCst);
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP] {
-        unsafe { libc::signal(sig, on_signal as *const () as usize) };
+        // Left ignored if it was (nohup): such a host outlives the terminal it was started in.
+        if unsafe { libc::signal(sig, on_signal as *const () as usize) } == libc::SIG_IGN {
+            unsafe { libc::signal(sig, libc::SIG_IGN) };
+        }
     }
 }
 
@@ -243,18 +246,14 @@ pub fn wait_key() -> crate::util::Result<()> {
 
 /// Reads one line from stdin without echoing it when stdin is a terminal.
 pub fn read_secret(prompt: &str) -> crate::util::Result<String> {
+    use std::os::fd::FromRawFd;
     eprint!("{prompt}");
-    // Room for a key line, so that it is not copied while growing; wiped if reading fails.
-    let mut line = String::with_capacity(256);
     let echo_off = EchoOff::new();
-    let r = std::io::stdin().read_line(&mut line);
+    // Not through `std::io::stdin`, which reads into a buffer of its own that is never wiped.
+    let mut stdin = std::mem::ManuallyDrop::new(unsafe { std::fs::File::from_raw_fd(0) });
+    let r = crate::util::read_secret_line(&mut *stdin);
     drop(echo_off);
-    if let Err(e) = r {
-        // Also what a failed read left beyond the length (invalid UTF-8 is cut off again).
-        drop(crate::util::SecureVec(line.into_bytes()));
-        return Err(e.into());
-    }
-    Ok(line)
+    r
 }
 /// This machine's name as shown to viewers.
 pub fn hostname() -> String {

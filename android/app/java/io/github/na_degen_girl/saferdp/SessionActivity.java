@@ -17,6 +17,7 @@ import android.os.CancellationSignal;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PersistableBundle;
+import android.os.PowerManager;
 import android.os.SystemClock;
 import android.util.SparseIntArray;
 import android.view.Gravity;
@@ -41,6 +42,7 @@ import android.widget.TextView;
 import android.window.OnBackInvokedDispatcher;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.concurrent.Semaphore;
 
 /**
  * A session: the remote screen full screen, a bar of controls behind the button at the top, the
@@ -86,6 +88,12 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     /** Clipboard text that came from the host, not to be sent back. */
     private String fromHost;
     private boolean receiverOn;
+    /** Out of sight: from `onStop` to the next `onStart`. */
+    private boolean stopped;
+    /** Dialogs are kept out of screenshots, as the screen is. */
+    private boolean secure;
+    /** Released when the event handed to the UI thread was handled. */
+    private final Semaphore handled = new Semaphore(0);
 
     private final Runnable graceOver = () -> end(null);
     private final Runnable longPress = () -> {
@@ -108,7 +116,10 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         Native.load();
-        host = Host.fromIntent(getIntent());
+        // The host this screen was last told to show (`onNewIntent`): a process restored from the
+        // recent apps gets the intent it was first started with.
+        String saved = state == null ? null : state.getString("host");
+        host = saved == null ? Host.fromIntent(getIntent()) : Host.fromIntent(new Intent().putExtra("host", saved));
         if (host == null) {
             finish();
             return;
@@ -116,8 +127,8 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         trackpad = host.trackpad;
         soundOn = host.audio;
         privacyOn = host.privacy;
-        boolean capture = Host.allowCapture(this);
-        if (!capture) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        secure = !Host.allowCapture(this);
+        if (secure) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setHideOverlayWindows(true);
         setRecentsScreenshotEnabled(false);
@@ -136,7 +147,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                 return onSurfaceGeneric(e) || super.onGenericMotionEvent(e);
             }
         };
-        surface.setSecure(!capture);
+        surface.setSecure(secure);
         surface.getHolder().addCallback(this);
         surface.setFocusable(true);
         surface.setFocusableInTouchMode(true);
@@ -244,6 +255,11 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
 
     private void connect() {
         if (recreating || isFinishing() || isDestroyed() || session != 0) return;
+        // The screen went off while the unlock was asked for: as when it does during a session.
+        if (!getSystemService(PowerManager.class).isInteractive()) {
+            finish();
+            return;
+        }
         int options = (host.viewOnly ? Native.OPT_VIEW_ONLY : 0) | (host.clipboard ? Native.OPT_CLIPBOARD : 0)
                 | (host.audio ? Native.OPT_AUDIO : 0) | (host.privacy ? Native.OPT_PRIVACY : 0);
         float density = getResources().getDisplayMetrics().density;
@@ -271,7 +287,16 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                 }
                 if (e == null) break;
                 final byte[] ev = e;
-                ui.post(() -> onEvent(ev));
+                ui.post(() -> {
+                    try {
+                        onEvent(ev);
+                    } finally {
+                        handled.release();
+                    }
+                });
+                // The next one is taken once this one was handled: what a host floods waits in
+                // the session's queue, where only the newest of a kind is kept, not on the looper.
+                handled.acquireUninterruptibly();
             }
             // The session is over: nobody passes the handle again once it is cleared.
             synchronized (lock) {
@@ -284,6 +309,15 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             registerReceiver(screenOff, new IntentFilter(Intent.ACTION_SCREEN_OFF), Context.RECEIVER_NOT_EXPORTED);
             receiverOn = true;
         }
+        // The app was left while the unlock was asked for: `onStop` found no session to pause.
+        if (stopped) away();
+    }
+
+    /** Out of sight with a session: it is paused, and ends after the grace. */
+    private void away() {
+        command(Native.CMD_PAUSE);
+        ui.postDelayed(graceOver, GRACE_MS);
+        SessionService.start(this);
     }
 
     private void onEvent(byte[] e) {
@@ -340,14 +374,24 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             case EV_STATE: {
                 int key = b.get() & 0xff;
                 int value = b.getInt();
-                if (key == Native.SET_AUDIO) soundOn = value == 1;
-                if (key == Native.SET_PRIVACY) privacyOn = value == 1;
+                boolean on = value != 0 && value != -1;
+                boolean changed = false;
+                if (key == Native.SET_AUDIO) {
+                    changed = soundOn != on;
+                    soundOn = on;
+                }
+                if (key == Native.SET_PRIVACY) {
+                    changed = privacyOn != on;
+                    privacyOn = on;
+                }
                 if (key == Native.SET_MONITOR && value != -1) monitor = value;
                 if (value == -1) {
                     if (key == Native.SET_AUDIO) alert(getString(R.string.sound), getString(R.string.sound_unavailable));
                     if (key == Native.SET_PRIVACY) alert(getString(R.string.privacy), getString(R.string.privacy_unavailable));
                 }
-                buildBar();
+                // Only for what shows differently: a new bar takes the button from under an open
+                // menu, and a host sends these as often as it likes.
+                if (changed) buildBar();
                 break;
             }
             case EV_STATS:
@@ -393,7 +437,9 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     private void show(AlertDialog.Builder b) {
         if (recreating || isFinishing() || isDestroyed()) return;
         if (dialog != null) dialog.dismiss();
-        dialog = b.show();
+        dialog = b.create();
+        if (secure) dialog.getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        dialog.show();
     }
 
     private void alert(String title, String message) {
@@ -710,6 +756,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     @Override
     protected void onStart() {
         super.onStart();
+        stopped = false;
         ui.removeCallbacks(graceOver);
         SessionService.stop();
         command(Native.CMD_RESUME);
@@ -718,13 +765,23 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     @Override
     protected void onStop() {
         super.onStop();
+        stopped = true;
         keyboard.releaseAll();
-        command(Native.CMD_PAUSE);
-        // Not while the unlock screen is up before a session exists: that is this screen's own doing.
-        // Nor for a session that is over or being replaced, whose handle is cleared a moment later.
-        if (!recreating && !ended && !isFinishing() && session != 0) {
-            ui.postDelayed(graceOver, GRACE_MS);
-            SessionService.start(this);
+        // Not while the unlock screen is up before a session exists: that is this screen's own
+        // doing (`connect` sees to a session that begins out of sight). Nor for a session that
+        // is over or being replaced, whose handle is cleared a moment later.
+        if (!recreating && !ended && !isFinishing() && session != 0) away();
+        else command(Native.CMD_PAUSE);
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        if (host == null) return;
+        try {
+            out.putString("host", host.toJson().toString());
+        } catch (org.json.JSONException e) {
+            // Restored from its intent then.
         }
     }
 
@@ -743,6 +800,8 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         // this screen, nor anything else of the old one run.
         recreating = true;
         ui.removeCallbacksAndMessages(null);
+        // The event thread may wait for one of those.
+        handled.release();
         if (authCancel != null) authCancel.cancel();
         if (dialog != null) {
             dialog.dismiss();
@@ -755,12 +814,15 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             }
         }
         setIntent(intent);
+        // What `onSaveInstanceState` hands the new screen.
+        host = next;
         recreate();
     }
 
     @Override
     protected void onDestroy() {
         ui.removeCallbacksAndMessages(null);
+        handled.release();
         if (authCancel != null) authCancel.cancel();
         if (dialog != null) dialog.dismiss();
         stopClipboard();

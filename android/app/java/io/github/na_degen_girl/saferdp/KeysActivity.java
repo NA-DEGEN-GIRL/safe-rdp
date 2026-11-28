@@ -31,6 +31,7 @@ public final class KeysActivity extends Activity {
         super.onCreate(state);
         Native.load();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        getWindow().setHideOverlayWindows(true);
         setTitle(R.string.keys);
         LinearLayout root = Ui.column(this);
         Ui.pad(root, 16);
@@ -154,15 +155,17 @@ public final class KeysActivity extends Activity {
 
     private void store(byte[] text) {
         try {
-            stored(storeKey(text, auth.isChecked()));
+            stored(storeKey(text, auth.isChecked()), true);
         } catch (Exception e) {
             Ui.alert(this, getString(R.string.import_failed), Ui.why(e));
         }
         refresh();
     }
 
-    private void stored(String alias) {
-        Ui.alert(this, getString(R.string.key_stored), getString(R.string.key_stored_explained, KeyVault.fingerprint(alias), KeyVault.where(alias)));
+    private void stored(String alias, boolean pasted) {
+        String what = getString(R.string.key_stored_explained, KeyVault.fingerprint(alias), KeyVault.where(alias));
+        if (pasted) what += " " + getString(R.string.clipboard_cleared);
+        Ui.alert(this, getString(R.string.key_stored), what);
     }
 
     private void scan() {
@@ -183,7 +186,7 @@ public final class KeysActivity extends Activity {
     @Override
     protected void onActivityResult(int code, int result, Intent data) {
         if (code == SCAN && result == RESULT_OK && data != null && data.getStringExtra("alias") != null) {
-            stored(data.getStringExtra("alias"));
+            stored(data.getStringExtra("alias"), false);
         }
         refresh();
     }

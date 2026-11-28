@@ -241,11 +241,18 @@ impl<W: Write> RecordWriter<W> {
         self.buf.clear();
         self.buf.extend_from_slice(&len);
         self.buf.extend_from_slice(msg);
-        let tag = self.aead.seal(&nonce(self.seq), &len, &mut self.buf[4..])?;
-        self.seq += 1;
-        self.buf.extend_from_slice(&tag);
         // The sequence number stays used either way: a nonce is never sealed with twice.
         self.failed = true;
+        let tag = match self.aead.seal(&nonce(self.seq), &len, &mut self.buf[4..]) {
+            Ok(tag) => tag,
+            Err(e) => {
+                // Not sealed, or in part: it does not stay in the buffer as it was given.
+                wipe(&mut self.buf);
+                return Err(e);
+            }
+        };
+        self.seq += 1;
+        self.buf.extend_from_slice(&tag);
         self.w.write_all(&self.buf)?;
         self.w.flush()?;
         self.failed = false;

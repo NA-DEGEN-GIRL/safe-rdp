@@ -10,7 +10,7 @@ use crate::util::{Error, Result, Secret, SecureVec, wipe};
 use std::ffi::OsString;
 use std::fs::OpenOptions;
 use std::io::{ErrorKind, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 unsafe extern "C" {
@@ -102,7 +102,15 @@ fn forget_key(path: &Path) -> Result<bool> {
         Err(e) => return Err(e.into()),
     };
     if m.is_file() {
-        let f = OpenOptions::new().write(true).custom_flags(O_NOFOLLOW).open(path)?;
+        let open = || OpenOptions::new().write(true).custom_flags(O_NOFOLLOW).open(path);
+        let f = match open() {
+            // Read-only, as a key file may be (0400 loads as well): writable first.
+            Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+                std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                open()?
+            }
+            f => f?,
+        };
         let zeros = [0u8; 4096];
         let len = f.metadata()?.len();
         let mut at = 0;
@@ -120,7 +128,6 @@ fn forget_key(path: &Path) -> Result<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::PermissionsExt;
 
     fn temp_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("safe-rdp-keystore-{tag}-{}", std::process::id()));
@@ -200,6 +207,16 @@ mod tests {
         let other = dir.join("hard");
         std::fs::hard_link(&path, &other).unwrap();
         let len = std::fs::metadata(&path).unwrap().len() as usize;
+        assert!(forget_key(&path).unwrap());
+        assert!(!path.exists());
+        assert_eq!(std::fs::read(&other).unwrap(), vec![0u8; len], "not overwritten in place");
+
+        // So is one made read-only, which loads as well.
+        save_key(&path, &key(6)).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert_eq!(load_key(&path).unwrap().0, [6; 32]);
+        let other = dir.join("hard-ro");
+        std::fs::hard_link(&path, &other).unwrap();
         assert!(forget_key(&path).unwrap());
         assert!(!path.exists());
         assert_eq!(std::fs::read(&other).unwrap(), vec![0u8; len], "not overwritten in place");

@@ -53,7 +53,9 @@ is connected, as before.
 ```bash
 safe-rdp keygen                # create a key (printed once, stored for this account only)
 safe-rdp key import            # on the other PC: paste at the prompt (never taken as a command-line argument;
-                               # Ctrl+C there turns terminal echo back on)
+                               # Ctrl+C there turns terminal echo back on). On Windows this and `key qr` need a
+                               # real console (Windows Terminal, PowerShell, cmd): in Git Bash's own window the
+                               # paste could not be hidden nor the code cleared, so they refuse to run there
 safe-rdp host                  # remote PC: binds only to this PC's Tailscale IP (waits for Tailscale)
 safe-rdp devices               # list tailnet devices
 safe-rdp connect remote-pc     # MagicDNS name, Tailscale IP or host:port
@@ -200,8 +202,10 @@ safe-rdp service uninstall
 What installation does:
 
 1. Copies the executable to `C:\Program Files\safe-rdp\` (so it runs as SYSTEM from a location only administrators can modify;
-   standard users can read and run that copy). This comes first: if the copy fails (say, the installed copy is open), the key and
-   fingerprint stay as they were and the previous service is started again
+   standard users can read and run that copy). The folder is secured before the copy, like the key's folder: one that an ordinary
+   account owns (moved there from that account's own folders, say) is refused, and files inside that an administrator did not
+   create are removed. This comes first: if it fails (say, the installed copy is open), the key and fingerprint stay as they
+   were and the previous service is started again
 2. Stores the key in `%ProgramData%\safe-rdp\service.key` — folder/file ACLs allow only SYSTEM and Administrators, and the contents are encrypted with DPAPI (machine scope)
 3. Registers the `SafeRdpHost` service (automatic start, restart on failure) and records the key's fingerprint at
    `HKLM\SYSTEM\CurrentControlSet\Services\SafeRdpHost\Parameters\KeyFingerprint` (users can read it, only administrators can change it,
@@ -221,7 +225,8 @@ service is known to have another key. A service whose key is unknown is marked *
 and keeps *Reinstall*, which the offer after a key change runs as well (*Reinstall* warns that options set in a terminal are
 dropped). Given `--expect-key <fingerprint>` as their first argument, `install` and `rekey` refuse (exit code 3, nothing changed)
 unless the running account's key has that fingerprint. The launcher always passes it: under UAC the service gets the key of the
-account that approves the prompt. Both also replace nothing when the installed service does not stop within 20 s (exit code 4),
+account that approves the prompt. Both also replace nothing when the installed service does not stop within 20 s (exit code 4;
+`uninstall` then removes nothing either, so no service is left running with a key nothing records),
 and exit with code 5 when the service got the new key and its fingerprint but could not be started.
 
 `%ProgramData%\safe-rdp` must be owned by SYSTEM/Administrators and have an administrators-only ACL. If a normal user created the
@@ -445,7 +450,7 @@ While the screen is still, host CPU use is close to zero. Linux Xvfb 1080p captu
   pointer-only DXGI frames, forged X11 events, record counters after a failed send, uploads replacing a file of the same name and
   more); each was checked against the code first, and all but one (a claimed borrow held across message boxes, which Rust's
   rules for temporaries rule out) were fixed, with tests wherever the logic can run without a desktop or administrator rights
-- Unit and integration tests: 367 on Windows (3 of them check the built executable's DLL imports), 261 on Linux + 30 that need
+- Unit and integration tests: 371 on Windows (3 of them check the built executable's DLL imports), 264 on Linux + 30 that need
   Xvfb, PipeWire, Tailscale or a long run (`cargo test -- --ignored`)
   - Crypto: SHA-256, HMAC (RFC 4231), HKDF (RFC 5869), AES-GCM (NIST), ECDH (NIST CAVS), fixed CNG↔OpenSSL byte vectors
   - Codec: [MS-XCA] spec examples, cabinet.dll golden streams and cross-decoding, fuzzing with 30,000 malformed streams, lossy codec PSNR and ffmpeg cross-checks

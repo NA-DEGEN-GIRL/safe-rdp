@@ -45,7 +45,8 @@
     <string name="key_needs_user">잠금 해제나 지문 필요</string>
     <string name="key_missing">%1$s (없음: 다시 가져오세요)</string>
     <string name="key_stored">키 저장됨</string>
-    <string name="key_stored_explained">지문 %1$s, 보관 위치 %2$s. 클립보드는 비웠습니다.</string>
+    <string name="key_stored_explained">지문 %1$s, 보관 위치 %2$s.</string>
+    <string name="clipboard_cleared">클립보드는 비웠습니다.</string>
     <string name="import_failed">키를 가져올 수 없습니다</string>
 
     <string name="connecting">%1$s에 연결 중…</string>

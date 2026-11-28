@@ -9,7 +9,7 @@ use super::x11::{self, ANY_PROPERTY_TYPE, ATOM_ATOM, ATOM_STRING, CURRENT_TIME, 
 use crate::log;
 use crate::platform::handover::Handover;
 use crate::proto::MAX_CLIPBOARD;
-use crate::util::{Error, Result, wipe};
+use crate::util::{Error, Result, SecureVec, wipe};
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -124,7 +124,7 @@ enum Fetch {
     /// Waiting for SelectionNotify for this target.
     Converting(u32),
     /// INCR chunks arriving; `None` once the text grew too large (the rest is drained).
-    Incremental(u32, Option<Vec<u8>>),
+    Incremental(u32, Option<SecureVec>),
 }
 
 struct Bridge {
@@ -277,7 +277,7 @@ impl Bridge {
                 let p = self.conn.get_property(self.win, property, ANY_PROPERTY_TYPE, MAX_CLIPBOARD + 4, true)?;
                 if p.kind == self.atoms.incr {
                     // Deleting the property (done above) starts the transfer.
-                    self.fetch = Some(Fetch::Incremental(target, Some(Vec::new())));
+                    self.fetch = Some(Fetch::Incremental(target, Some(SecureVec::default())));
                 } else if p.bytes_after > 0 || p.value.len() > MAX_CLIPBOARD {
                     log!("local clipboard text is too large to share");
                     // Not read whole, so not deleted with the read.
@@ -293,22 +293,21 @@ impl Bridge {
                 let Some(Fetch::Incremental(target, buf)) = &mut self.fetch else { return Ok(()) };
                 let target = *target;
                 let mut p = self.conn.get_property(self.win, atom, ANY_PROPERTY_TYPE, MAX_CLIPBOARD + 4, true)?;
-                if p.bytes_after > 0 {
+                if p.kind == NONE {
+                    // No property: news of one read already, not the empty chunk that ends
+                    // the transfer.
+                } else if p.bytes_after > 0 {
                     // A chunk too large to read whole: deleted by hand, so the owner goes on to
                     // the next (drained, like the rest).
                     self.conn.delete_property(self.win, atom)?;
-                    if let Some(b) = buf {
-                        wipe(b);
-                        *buf = None;
-                    }
+                    *buf = None;
                 } else if p.value.is_empty() {
                     let done = buf.take();
                     self.fetch = None;
                     match done {
-                        Some(mut all) => {
+                        Some(all) => {
                             let kind = if target == ATOM_STRING { ATOM_STRING } else { self.atoms.utf8 };
-                            self.report(decode_text(kind, ATOM_STRING, &all), on_change);
-                            wipe(&mut all);
+                            self.report(decode_text(kind, ATOM_STRING, &all.0), on_change);
                         }
                         None => {
                             log!("local clipboard text is too large to share");
@@ -316,11 +315,10 @@ impl Bridge {
                         }
                     }
                 } else if let Some(b) = buf {
-                    if b.len() + p.value.len() > MAX_CLIPBOARD {
-                        wipe(b);
+                    if b.0.len() + p.value.len() > MAX_CLIPBOARD {
                         *buf = None;
                     } else {
-                        b.extend_from_slice(&p.value);
+                        b.0.extend_from_slice(&p.value);
                     }
                 }
                 wipe(&mut p.value);
@@ -328,7 +326,12 @@ impl Bridge {
             Event::SelectionRequest { time, requestor, selection, target, property } => {
                 self.answer(time, requestor, selection, target, property)?;
             }
-            Event::SelectionClear { selection, .. } if selection == self.atoms.clipboard => wipe_string(&mut self.owned),
+            // Not one from before we took the clipboard again, as above.
+            Event::SelectionClear { selection, .. }
+                if selection == self.atoms.clipboard && self.conn.get_selection_owner(self.atoms.clipboard)? != self.win =>
+            {
+                wipe_string(&mut self.owned)
+            }
             _ => {}
         }
         Ok(())

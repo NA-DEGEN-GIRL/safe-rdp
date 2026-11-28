@@ -35,6 +35,8 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         Native.load();
+        // No other app's window over this one: a tap meant for it must not connect or delete.
+        getWindow().setHideOverlayWindows(true);
         LinearLayout root = Ui.column(this);
         Ui.pad(root, 16);
         LinearLayout status = Ui.row(this);

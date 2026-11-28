@@ -74,16 +74,27 @@ unsafe extern "system" fn restore_echo(_event: u32) -> i32 {
     0
 }
 
-/// Lets the console interpret ANSI colour and erase sequences (older consoles do not by default).
-pub fn enable_terminal_colors() {
+/// A terminal of MSYS or Cygwin (Git Bash's) is a pipe to this program: it passes for a
+/// terminal, but its echo cannot be switched off from here, nor a key read from it as it is
+/// pressed.
+const NOT_A_CONSOLE: &str = "this terminal is not a Windows console (Git Bash's and others of MSYS or Cygwin are not); \
+                             run it in Windows Terminal, PowerShell or cmd";
+
+/// What `key qr` needs to clear the screen again, whatever ends it: stdin and stdout are a
+/// console, and it interprets erase sequences (older consoles do not by default).
+pub fn clearable_console() -> crate::util::Result<()> {
     use windows_sys::Win32::System::Console::*;
     unsafe {
-        let h = GetStdHandle(STD_OUTPUT_HANDLE);
-        let mut mode = 0;
-        if GetConsoleMode(h, &mut mode) != 0 {
-            SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        let out = GetStdHandle(STD_OUTPUT_HANDLE);
+        let (mut i, mut o) = (0, 0);
+        if GetConsoleMode(GetStdHandle(STD_INPUT_HANDLE), &mut i) == 0 || GetConsoleMode(out, &mut o) == 0 {
+            crate::bail!("{NOT_A_CONSOLE}");
+        }
+        if SetConsoleMode(out, o | ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0 {
+            crate::bail!("this console cannot clear its screen again; run it in Windows Terminal");
         }
     }
+    Ok(())
 }
 
 /// Waits for one key on the console (stdin), Ctrl+C included: it arrives as a key, not as the
@@ -94,19 +105,20 @@ pub fn wait_key() -> crate::util::Result<()> {
     unsafe {
         let h = GetStdHandle(STD_INPUT_HANDLE);
         let mut mode = 0;
-        let console = GetConsoleMode(h, &mut mode) != 0;
-        if console {
-            ECHO_MODE.store(mode, std::sync::atomic::Ordering::SeqCst);
-            // Ctrl+Break and closing the window still end the process: clear the screen first.
-            SetConsoleCtrlHandler(Some(clear_on_exit), 1);
-            SetConsoleMode(h, mode & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT));
+        if GetConsoleMode(h, &mut mode) == 0 {
+            crate::bail!("{NOT_A_CONSOLE}");
         }
-        let mut b = [0u8; 1];
-        let r = std::io::stdin().read(&mut b);
-        if console {
-            SetConsoleMode(h, mode);
-            SetConsoleCtrlHandler(Some(clear_on_exit), 0);
-        }
+        ECHO_MODE.store(mode, std::sync::atomic::Ordering::SeqCst);
+        // Ctrl+Break and closing the window still end the process: clear the screen first.
+        SetConsoleCtrlHandler(Some(clear_on_exit), 1);
+        // Not waited for in a mode in which Ctrl+C would end the process, the screen as it is.
+        let r = if SetConsoleMode(h, mode & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT)) != 0 {
+            std::io::stdin().read(&mut [0u8; 1]).map(|_| ())
+        } else {
+            Err(std::io::Error::last_os_error())
+        };
+        SetConsoleMode(h, mode);
+        SetConsoleCtrlHandler(Some(clear_on_exit), 0);
         r?;
     }
     Ok(())
@@ -127,12 +139,13 @@ unsafe extern "system" fn clear_on_exit(_event: u32) -> i32 {
     0
 }
 
-/// Reads one line from stdin without echoing it when stdin is a console.
+/// Reads one line from stdin: from a console without echoing it, and with `prompt`; from a
+/// file or a pipe as it is. Refused on a terminal whose echo cannot be switched off: what is
+/// typed there (a key) would show, and stay in its scrollback.
 pub fn read_secret(prompt: &str) -> crate::util::Result<String> {
+    use std::io::IsTerminal;
+    use std::os::windows::io::FromRawHandle;
     use windows_sys::Win32::System::Console::*;
-    eprint!("{prompt}");
-    // Room for a key line, so that it is not copied while growing; wiped if reading fails.
-    let mut line = String::with_capacity(256);
     unsafe {
         let h = GetStdHandle(STD_INPUT_HANDLE);
         let mut mode = 0;
@@ -140,21 +153,25 @@ pub fn read_secret(prompt: &str) -> crate::util::Result<String> {
         if console {
             ECHO_MODE.store(mode, std::sync::atomic::Ordering::SeqCst);
             SetConsoleCtrlHandler(Some(restore_echo), 1);
-            SetConsoleMode(h, mode & !ENABLE_ECHO_INPUT);
+            if SetConsoleMode(h, mode & !ENABLE_ECHO_INPUT) == 0 {
+                SetConsoleCtrlHandler(Some(restore_echo), 0);
+                crate::bail!("cannot hide what is typed on this console");
+            }
+            // Only now: it may say that the input is hidden.
+            eprint!("{prompt}");
+        } else if std::io::stdin().is_terminal() {
+            crate::bail!("{NOT_A_CONSOLE}");
         }
-        let r = std::io::stdin().read_line(&mut line);
+        // Not through `std::io::stdin`, which reads into a buffer of its own that is never wiped.
+        let mut stdin = std::mem::ManuallyDrop::new(std::fs::File::from_raw_handle(h));
+        let r = crate::util::read_secret_line(&mut *stdin);
         if console {
             SetConsoleMode(h, mode);
             SetConsoleCtrlHandler(Some(restore_echo), 0);
             eprintln!();
         }
-        if let Err(e) = r {
-            // Also what a failed read left beyond the length (invalid UTF-8 is cut off again).
-            drop(crate::util::SecureVec(line.into_bytes()));
-            return Err(e.into());
-        }
+        r
     }
-    Ok(line)
 }
 /// This machine's name as shown to viewers.
 pub fn hostname() -> String {

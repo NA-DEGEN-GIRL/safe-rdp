@@ -49,7 +49,9 @@ safe-rdp는 이런 영속 데이터를 만들지 않도록 설계했습니다.
 ```bash
 safe-rdp keygen                # 키 생성 (한 번 출력되고 이 계정 전용으로 저장)
 safe-rdp key import            # 다른 PC에서: 프롬프트에 붙여넣기 (명령줄 인자로는 받지 않음.
-                               # 여기서 Ctrl+C를 눌러도 터미널 에코는 다시 켜짐)
+                               # 여기서 Ctrl+C를 눌러도 터미널 에코는 다시 켜짐). Windows에서는 이 명령과
+                               # `key qr`에 실제 콘솔(Windows Terminal, PowerShell, cmd)이 필요: Git Bash 자체
+                               # 창에서는 붙여넣은 키를 숨기거나 코드를 지울 수 없어 실행을 거부함
 safe-rdp host                  # 원격 PC: 이 PC의 Tailscale IP에만 바인딩 (Tailscale을 기다림)
 safe-rdp devices               # tailnet 기기 목록
 safe-rdp connect 원격PC이름     # MagicDNS 이름, Tailscale IP, host:port 모두 가능
@@ -190,7 +192,9 @@ safe-rdp service uninstall
 설치 시 하는 일:
 
 1. 실행 파일을 `C:\Program Files\safe-rdp\`로 복사 (관리자만 교체 가능한 위치에서 SYSTEM으로 실행. 일반 사용자도 그 사본을 읽고
-   실행할 수 있음). 이 단계가 먼저이므로 복사가 실패하면(설치된 사본이 열려 있는 경우 등) 키와 지문은 그대로이고 이전 서비스를 다시 시작
+   실행할 수 있음). 복사 전에 폴더를 키 폴더와 같은 방식으로 잠금: 일반 계정이 소유한 폴더(그 계정의 폴더에서 옮겨 온 경우 등)는
+   거부하고, 관리자가 만들지 않은 안쪽 파일은 제거. 이 단계가 먼저이므로 실패하면(설치된 사본이 열려 있는 경우 등) 키와 지문은
+   그대로이고 이전 서비스를 다시 시작
 2. 키를 `%ProgramData%\safe-rdp\service.key`에 저장 — 폴더/파일 ACL은 SYSTEM·Administrators 전용, 내용은 DPAPI(머신 범위) 암호화
 3. `SafeRdpHost` 서비스 등록(자동 시작, 실패 시 재시작), 키 지문을
    `HKLM\SYSTEM\CurrentControlSet\Services\SafeRdpHost\Parameters\KeyFingerprint`에 기록(사용자는 읽기만, 변경은 관리자만 가능, 서비스와 함께 삭제)
@@ -209,7 +213,7 @@ safe-rdp service uninstall
 키를 바꾼 뒤의 제안도 다시 설치입니다(*다시 설치*는 터미널에서 지정한 옵션이 사라진다고 경고). 첫 인자로 `--expect-key <지문>`을
 주면 `install`과 `rekey`는 실행한 계정의 키 지문이 다를 때 아무것도 바꾸지 않고 거부합니다(종료 코드 3). UAC에서는 권한을 승인한
 계정의 키가 서비스로 가므로 런처는 항상 이 인자를 넘깁니다. 두 명령 모두 설치된 서비스가 20초 안에 멈추지 않으면 아무것도 바꾸지
-않고(종료 코드 4), 서비스에 새 키와 지문을 넣었지만 시작하지 못하면 종료 코드 5로 끝납니다.
+않고(종료 코드 4. `uninstall`도 이때는 아무것도 제거하지 않아, 기록에 없는 키로 도는 서비스가 남지 않음), 서비스에 새 키와 지문을 넣었지만 시작하지 못하면 종료 코드 5로 끝납니다.
 
 `%ProgramData%\safe-rdp`는 소유자가 SYSTEM/Administrators이고 관리자 전용 ACL이어야 합니다. 일반 사용자가 미리 만들어 둔
 폴더라면 설치를 거부하니(키 탈취·바꿔치기 방지) 그 폴더를 지운 뒤 다시 설치하세요. 서비스와 에이전트도 시작할 때마다
@@ -418,7 +422,7 @@ android/
   송신 실패 뒤의 레코드 카운터, 같은 이름 파일을 대체하는 업로드 등), 각각을 먼저 코드와 대조해 하나(메시지 상자 동안 빌림이
   유지된다는 주장은 Rust의 임시 값 규칙상 성립하지 않음)를 빼고 모두 고쳤으며, 데스크톱이나 관리자 권한 없이 돌릴 수 있는
   부분에는 테스트를 추가함
-- 단위·통합 테스트: Windows 367개(그중 3개는 빌드된 실행 파일의 DLL 가져오기 검사), Linux 261개 + Xvfb·PipeWire·Tailscale이나
+- 단위·통합 테스트: Windows 371개(그중 3개는 빌드된 실행 파일의 DLL 가져오기 검사), Linux 264개 + Xvfb·PipeWire·Tailscale이나
   긴 실행이 필요한 테스트 30개 (`cargo test -- --ignored`)
   - 암호: SHA-256, HMAC(RFC 4231), HKDF(RFC 5869), AES-GCM(NIST), ECDH(NIST CAVS), CNG↔OpenSSL 바이트 고정 벡터
   - 코덱: [MS-XCA] 명세 예제, cabinet.dll 골든 스트림·상호 디코딩, 잘못된 스트림 3만 건 퍼징, 손실 코덱 PSNR·ffmpeg 교차 검증

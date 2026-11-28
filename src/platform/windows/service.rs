@@ -67,13 +67,15 @@ const EXPECT_KEY_ARG: &str = "--expect-key";
 /// Exit code of `service install|rekey` refusing a key other than the expected one. The launcher
 /// runs them elevated and cannot see what they print, so this is how it learns why.
 pub const EXIT_OTHER_KEY: i32 = 3;
-/// Exit code of `service install|rekey` when the installed service did not stop: nothing was
-/// replaced, and it keeps the key it had.
+/// Exit code of `service install|rekey|uninstall` when the installed service did not stop:
+/// nothing was replaced or removed, and it keeps the key it had.
 pub const EXIT_NOT_STOPPED: i32 = 4;
 /// Exit code of `service install|rekey` when the service got the new key (and its fingerprint was
 /// recorded, unless that failed) but could not be started.
 pub const EXIT_NOT_STARTED: i32 = 5;
 const NOT_STOPPED: &str = "the service did not stop within 20 s, so nothing was replaced and it keeps the key it had; try again \
+                           (restarting Windows stops it for sure)";
+const NOT_REMOVED: &str = "the service did not stop within 20 s, so nothing was removed and it still runs with its key; try again \
                            (restarting Windows stops it for sure)";
 
 static AGENT_ARGS: OnceLock<Vec<String>> = OnceLock::new();
@@ -227,6 +229,10 @@ fn stop_and_wait(svc: &Sc) -> bool {
         let t = Instant::now();
         let mut known = QueryServiceStatus(svc.0, &mut st) != 0;
         while known && st.dwCurrentState != SERVICE_STOPPED && t.elapsed() < Duration::from_secs(20) {
+            // One that was still starting takes no request to stop: asked again once it runs.
+            if st.dwCurrentState == SERVICE_RUNNING {
+                ControlService(svc.0, SERVICE_CONTROL_STOP, &mut std::mem::zeroed());
+            }
             std::thread::sleep(Duration::from_millis(250));
             known = QueryServiceStatus(svc.0, &mut st) != 0;
         }
@@ -437,22 +443,25 @@ pub fn install(host_args: &[String], port: u16, enable_sas: bool, expect: Option
     // say), the service keeps its key and its fingerprint.
     let pf = std::env::var_os("ProgramFiles").ok_or("%ProgramFiles% is not set")?;
     let dir = std::path::Path::new(&pf).join("safe-rdp");
-    std::fs::create_dir_all(&dir)?;
     let exe = dir.join("safe-rdp.exe");
     let me = std::env::current_exe()?;
-    if !same_file(&me, &exe)
-        && let Err(e) = copy_program(&me, &exe, stopped)
-    {
+    // The folder first: the copy is made where nobody else can change anything, and never over
+    // a file somebody else owns (such an executable is removed there, or refused if it is this
+    // one). SYSTEM runs nothing from a folder that could not be secured.
+    let placed = keystore::secure_program_dir(&dir).and_then(|()| {
+        if same_file(&me, &exe) {
+            return Ok(());
+        }
+        copy_program(&me, &exe, stopped).map_err(|e| Error::msg(format!("cannot copy to {}: {e}", exe.display())))
+    });
+    if let Err(e) = placed {
         // Back to how it was, as far as that goes.
         let note = match open_service(&scm) {
             None => "",
             Some(svc) if unsafe { StartServiceW(svc.0, 0, null()) } != 0 => "; the service runs again with the key it had",
             Some(_) => "; the service keeps the key it had, but is stopped",
         };
-        bail!("cannot copy to {}: {e}; nothing was replaced{note}", exe.display());
-    }
-    if let Err(e) = keystore::secure_program_dir(&dir) {
-        log!("warning: {e}");
+        bail!("{e}; nothing was replaced{note}");
     }
     let exe_str = exe.to_string_lossy().to_string();
 
@@ -592,7 +601,11 @@ pub fn uninstall() -> Result<()> {
     let scm = open_scm()?;
     match open_service(&scm) {
         Some(svc) => {
-            stop_and_wait(&svc);
+            // Deleted while it runs, it would go on accepting its key until Windows restarts,
+            // with nothing left here that says so.
+            if !stop_and_wait(&svc) {
+                exit_with(EXIT_NOT_STOPPED, NOT_REMOVED);
+            }
             delete_fingerprint(HKEY_LOCAL_MACHINE, PARAMETERS_KEY).ok();
             if unsafe { DeleteService(svc.0) } == 0 {
                 return Err(Error::last_os("DeleteService"));

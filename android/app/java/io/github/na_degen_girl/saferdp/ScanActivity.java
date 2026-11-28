@@ -59,6 +59,7 @@ public final class ScanActivity extends Activity implements SurfaceHolder.Callba
         super.onCreate(state);
         Native.load();
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
+        getWindow().setHideOverlayWindows(true);
         FrameLayout root = new FrameLayout(this);
         root.setBackgroundColor(Color.BLACK);
         preview = new SurfaceView(this);

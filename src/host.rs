@@ -935,6 +935,8 @@ struct View {
 }
 
 struct Shared {
+    /// The latest frame sent, and the latest the viewer acknowledged.
+    sent: AtomicU32,
     acked: AtomicU32,
     refresh: AtomicBool,
     /// Milliseconds since session start of the latest input event.
@@ -1082,6 +1084,7 @@ fn run_session(host: &Arc<Host>, out: Arc<Out>, reader: RecordReader<TcpStream>,
     }
 
     let shared = Arc::new(Shared {
+        sent: AtomicU32::new(0),
         acked: AtomicU32::new(0),
         refresh: AtomicBool::new(false),
         last_input_ms: AtomicU64::new(0),
@@ -1176,9 +1179,11 @@ struct Input {
 
 /// Records that the viewer acknowledged frame `id`. Never backwards: an older acknowledgement
 /// arriving late (a viewer back from a pause) would hold frames back until the viewer
-/// acknowledged a newer one, which it then never gets.
-fn advance_ack(acked: &AtomicU32, id: u32) {
-    if id.wrapping_sub(acked.load(Ordering::SeqCst)) < 1 << 31 {
+/// acknowledged a newer one, which it then never gets. Nor past `sent`: a frame not sent yet
+/// would count as far behind, and hold every frame back the same way.
+fn advance_ack(acked: &AtomicU32, sent: &AtomicU32, id: u32) {
+    let last = acked.load(Ordering::SeqCst);
+    if id.wrapping_sub(last) <= sent.load(Ordering::SeqCst).wrapping_sub(last) {
         acked.store(id, Ordering::SeqCst);
     }
 }
@@ -1251,7 +1256,7 @@ impl Input {
 
     fn handle(&mut self, m: ClientMsg) -> Result<()> {
         match m {
-            ClientMsg::Ack(id) => advance_ack(&self.shared.acked, id),
+            ClientMsg::Ack(id) => advance_ack(&self.shared.acked, &self.shared.sent, id),
             ClientMsg::Refresh => self.shared.refresh.store(true, Ordering::SeqCst),
             ClientMsg::Ping(t) => self.out.send(&ServerMsg::Pong(t))?,
             // The receiving thread names the session (`receive`).
@@ -1802,8 +1807,10 @@ fn add_refinement(encoder: &mut Encoder, pixels: &[u8], w: usize, h: usize, rect
     rects.extend(encoder.refine(pixels, w, h, REFINE_BUDGET.saturating_sub(spent)));
 }
 
-fn send_frame(out: &Out, frame: &mut u32, w: usize, h: usize, rects: &[EncodedRect]) -> Result<()> {
+fn send_frame(out: &Out, sent: &AtomicU32, frame: &mut u32, w: usize, h: usize, rects: &[EncodedRect]) -> Result<()> {
     *frame = frame.wrapping_add(1);
+    // Before it goes out: its acknowledgement may be back before this returns.
+    sent.store(*frame, Ordering::SeqCst);
     for msg in codec::pack(*frame, w, h, rects) {
         out.send_record(&msg)?;
     }
@@ -1999,7 +2006,7 @@ fn capture_loop(
                     add_refinement(&mut encoder, pixels, w, h, &mut rects);
                 }
                 if !rects.is_empty() {
-                    send_frame(out, &mut frame, w, h, &rects)?;
+                    send_frame(out, &shared.sent, &mut frame, w, h, &rects)?;
                     last_send = Instant::now();
                 }
             }
@@ -2041,20 +2048,36 @@ mod tests {
 
     #[test]
     fn acknowledgements_do_not_go_backwards() {
-        let acked = AtomicU32::new(0);
-        advance_ack(&acked, 7);
+        let (acked, sent) = (AtomicU32::new(0), AtomicU32::new(9));
+        advance_ack(&acked, &sent, 7);
         assert_eq!(acked.load(Ordering::SeqCst), 7);
-        advance_ack(&acked, 5);
+        advance_ack(&acked, &sent, 5);
         assert_eq!(acked.load(Ordering::SeqCst), 7);
-        advance_ack(&acked, 7);
-        advance_ack(&acked, 9);
+        advance_ack(&acked, &sent, 7);
+        advance_ack(&acked, &sent, 9);
         assert_eq!(acked.load(Ordering::SeqCst), 9);
         // Frame numbers wrap around.
         acked.store(u32::MAX - 1, Ordering::SeqCst);
-        advance_ack(&acked, 1);
+        sent.store(1, Ordering::SeqCst);
+        advance_ack(&acked, &sent, 1);
         assert_eq!(acked.load(Ordering::SeqCst), 1);
-        advance_ack(&acked, u32::MAX);
+        advance_ack(&acked, &sent, u32::MAX);
         assert_eq!(acked.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_frame_not_sent_is_not_acknowledged() {
+        let (acked, sent) = (AtomicU32::new(3), AtomicU32::new(4));
+        for id in [5, 1000, 3 + (1 << 31) - 1, u32::MAX] {
+            advance_ack(&acked, &sent, id);
+            assert_eq!(acked.load(Ordering::SeqCst), 3, "{id}");
+        }
+        advance_ack(&acked, &sent, 4);
+        assert_eq!(acked.load(Ordering::SeqCst), 4);
+        // Nothing sent yet.
+        let (acked, sent) = (AtomicU32::new(0), AtomicU32::new(0));
+        advance_ack(&acked, &sent, 1);
+        assert_eq!(acked.load(Ordering::SeqCst), 0);
     }
 
     fn opts() -> HostOptions {

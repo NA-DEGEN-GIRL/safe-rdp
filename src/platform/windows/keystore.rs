@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GENERIC_WRITE, HANDLE, HLOCAL, INVALID_HANDLE_VALUE, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
-    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1, SE_FILE_OBJECT,
     SetSecurityInfo,
 };
 use windows_sys::Win32::Security::Cryptography::*;
@@ -173,18 +173,14 @@ impl Drop for Sd {
     }
 }
 
-/// Gives the program folder `dir` (in Program Files, where only administrators can add or
-/// rename anything) and what is in it an ACL that lets SYSTEM and Administrators change them
-/// and everybody else only read and run them. Applied by name and passed on to what is inside,
-/// so an executable copied while the folder admitted administrators alone gets it too.
+/// Creates or takes over the program folder `dir` as `secure_dir` does the service directory,
+/// with an ACL that lets SYSTEM and Administrators change it and what is in it and everybody
+/// else only read and run them. What the service runs from there afterwards was created by an
+/// administrator and cannot be changed by anybody else: a folder or an executable that an
+/// ordinary account owns (moved there from that account's own folders, say) would stay its
+/// owner's to rewrite, whatever ACL it was given.
 pub fn secure_program_dir(dir: &Path) -> Result<()> {
-    let sd = Sd::parse(PROGRAM_SDDL)?;
-    let (w, what) = (wide_path(dir), DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION);
-    let r = unsafe { SetNamedSecurityInfoW(w.as_ptr(), SE_FILE_OBJECT, what, null_mut(), null_mut(), sd.dacl(), null()) };
-    if r != 0 {
-        bail!("cannot set permissions on {}: {}", dir.display(), std::io::Error::from_raw_os_error(r as i32));
-    }
-    Ok(())
+    secure_dir(dir, PROGRAM_SDDL)
 }
 
 fn is_admin_sid(sid: PSID) -> bool {
@@ -396,14 +392,24 @@ fn remove_entry(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Removes everything below `dir` that SYSTEM or Administrators did not create, and every link.
-fn purge_foreign(dir: &Path) -> Result<()> {
+/// Removes everything below `dir` (which only SYSTEM and Administrators can change already)
+/// that SYSTEM or Administrators did not create, and every link. A directory that stays is held
+/// open and given the ACL of `admins` before its own entries are looked at: while they are, it
+/// can neither be swapped for a link nor be given new entries by anybody else, so nothing is
+/// removed through it from somewhere else.
+fn purge_foreign(dir: &Path, admins: &Sd) -> Result<()> {
     for entry in std::fs::read_dir(dir)? {
         let path = entry?.path();
         match entry_facts(&path) {
             Ok(fx) if fx.ours() => {
                 if fx.dir {
-                    purge_foreign(&path)?;
+                    let pin = open_to_secure(&path)?;
+                    let fx = facts(&pin)?;
+                    if !fx.dir || !fx.ours() {
+                        bail!("{} changed while the folder was being secured; try again", path.display());
+                    }
+                    set_dacl(&pin, admins, &path)?;
+                    purge_foreign(&path, admins)?;
                 }
             }
             _ => remove_entry(&path).map_err(|e| {
@@ -438,13 +444,14 @@ fn reset_to_inherited(dir: &Path, admins: &Sd, empty: &Sd) -> Result<()> {
     Ok(())
 }
 
-/// Creates `dir` owned by Administrators with the admin-only ACL, or takes over an existing
-/// directory that SYSTEM or Administrators own: the ACL is applied to the directory itself,
-/// whatever SYSTEM or Administrators did not create inside (and every link) is removed, and
-/// what remains gets the directory's ACL by inheritance only. A directory owned by anybody else
-/// is refused, since its owner could change its ACL again at any time.
-fn secure_dir(dir: &Path) -> Result<()> {
-    let sd = Sd::parse(ADMIN_ONLY_SDDL)?;
+/// Creates `dir` owned by Administrators with the ACL of `sddl` (which lets only SYSTEM and
+/// Administrators change anything), or takes over an existing directory that SYSTEM or
+/// Administrators own: the ACL is applied to the directory itself, whatever SYSTEM or
+/// Administrators did not create inside (and every link) is removed, and what remains gets the
+/// directory's ACL by inheritance only. A directory owned by anybody else is refused, since its
+/// owner could change its ACL again at any time.
+fn secure_dir(dir: &Path, sddl: &str) -> Result<()> {
+    let sd = Sd::parse(sddl)?;
     let w = wide_path(dir);
     let sa = sd.attributes();
     if unsafe { CreateDirectoryW(w.as_ptr(), &sa) } == 0 {
@@ -469,7 +476,7 @@ fn secure_dir(dir: &Path) -> Result<()> {
     // here on nobody else can add entries. Only after the links are gone does anything inside
     // get touched, so the new ACL can never be pushed onto a file elsewhere through a hard link.
     set_dacl(&pin, &sd, dir)?;
-    purge_foreign(dir)?;
+    purge_foreign(dir, &sd)?;
     reset_to_inherited(dir, &sd, &Sd::parse("D:")?)?;
     drop(pin);
     Ok(())
@@ -495,7 +502,7 @@ fn write_new(path: &Path, data: &[u8], sddl: &str) -> Result<()> {
 /// Stores the key for the service (requires an elevated caller).
 pub fn save_service_key(k: &Secret<32>) -> Result<PathBuf> {
     let dir = service_dir();
-    secure_dir(&dir)?;
+    secure_dir(&dir, ADMIN_ONLY_SDDL)?;
     let path = dir.join(KEY_FILE);
     // Never write into an existing file: someone may hold it open.
     match std::fs::remove_file(&path) {
@@ -515,6 +522,7 @@ pub fn load_service_key() -> Result<Secret<32>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::Security::Authorization::SetNamedSecurityInfoW;
 
     #[test]
     fn dpapi_roundtrip() {
@@ -598,7 +606,7 @@ mod tests {
         let read = Sd::parse("D:(A;OICI;0x1200a9;;;BU)").unwrap();
         let (w, what) = (wide_path(&incoming), DACL_SECURITY_INFORMATION);
         assert_eq!(unsafe { SetNamedSecurityInfoW(w.as_ptr(), SE_FILE_OBJECT, what, null_mut(), null_mut(), read.dacl(), null()) }, 0);
-        secure_dir(&t.0).unwrap();
+        secure_dir(&t.0, ADMIN_ONLY_SDDL).unwrap();
         let a = entry_facts(&incoming).unwrap().access;
         assert!(a.admin_aces && !a.protected, "{a:?}");
         check_dir(&t.0).unwrap();
@@ -618,7 +626,7 @@ mod tests {
         }
         let e = check_dir(&t.0).unwrap_err().to_string();
         assert!(e.contains("not owned by SYSTEM or Administrators"), "{e}");
-        let e = secure_dir(&t.0).unwrap_err().to_string();
+        let e = secure_dir(&t.0, ADMIN_ONLY_SDDL).unwrap_err().to_string();
         assert!(e.contains("not created by an administrator"), "{e}");
         // Refused before anything changed.
         std::fs::write(t.0.join("x"), b"x").unwrap();
@@ -659,7 +667,7 @@ mod tests {
             assert!(entry_facts(&root.join("incoming").join("j")).unwrap().reparse);
         }
 
-        purge_foreign(&root).unwrap();
+        purge_foreign(&root, &Sd::parse(ADMIN_ONLY_SDDL).unwrap()).unwrap();
 
         assert!(outside.join("keep.txt").exists(), "a link was followed");
         assert_eq!(std::fs::read(outside.join("keep.txt")).unwrap(), b"keep");
@@ -673,6 +681,16 @@ mod tests {
         } else {
             assert!(left.is_empty(), "left behind: {left:?}");
         }
+    }
+
+    #[test]
+    fn a_running_program_can_be_secured_where_it_is() {
+        // `service install` run from the program folder itself: the handle that secures the
+        // executable there opens while that executable runs.
+        let me = std::env::current_exe().unwrap();
+        let f = open_to_secure(&me).unwrap();
+        let fx = facts(&f).unwrap();
+        assert!(!fx.dir && !fx.reparse && fx.links == 1);
     }
 
     /// `fx` as if SYSTEM or Administrators had created it, which needs no elevation to test.

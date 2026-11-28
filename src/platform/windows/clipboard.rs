@@ -250,8 +250,9 @@ unsafe fn put_text(hwnd: HWND, utf16: &[u8]) -> bool {
             return false;
         }
         EmptyClipboard();
-        // Keep the text out of clipboard history and cloud sync, or leave no text at all.
-        let excluded = ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard"].iter().all(|name| {
+        // Keep the text out of clipboard history and cloud sync, or leave no text at all. The
+        // third is what other programs that keep a clipboard history look for.
+        let excluded = ["CanIncludeInClipboardHistory", "CanUploadToCloudClipboard", "ExcludeClipboardContentFromMonitorProcessing"].iter().all(|name| {
             let fmt = RegisterClipboardFormatW(wide(name).as_ptr());
             let h = if fmt == 0 { null_mut() } else { global_copy(&0u32.to_le_bytes()) };
             if h.is_null() {
