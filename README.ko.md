@@ -66,11 +66,12 @@ safe-rdp connect 원격PC이름     # MagicDNS 이름, Tailscale IP, host:port �
 |---|---|
 | `Ctrl+Alt+Enter` | 전체 화면 전환 |
 | `Ctrl+Alt+End` | 원격에 Ctrl+Alt+Del 전송 (Windows 서비스 모드 + `--enable-sas`) |
-| `Ctrl+Alt+1`…`9` / `Ctrl+Alt+0` | n번 모니터 / 모든 모니터 보기 (모니터가 여럿인 호스트. Windows에서는 그 밖의 경우 키가 원격으로 감) |
+| `Ctrl+Alt+1`…`9` / `Ctrl+Alt+0` | n번 모니터 / 모든 모니터 보기 (그만큼 모니터가 있는 호스트. 그 밖의 경우 키가 원격으로 감) |
 | `Ctrl+Alt+P` | Linux 뷰어: 호스트에서 복사한 파일 받기 (요청 후 30초 동안만 받음) |
 | `Ctrl+Alt+S` / `Q` / `B` | Linux 뷰어: 소리 켜기/끄기, 다음 화질, 화면 가리기 켜기/끄기 |
 
-호스트에 모니터가 여럿이면, Ctrl+Alt가 AltGr 역할을 하는 키보드 배열에서는 Ctrl+Alt+0…9 문자를 원격에 입력할 수 없습니다.
+이 단축키는 Ctrl+Alt만 누를 때 동작하며, Shift나 Win(Super)을 함께 누르면 키가 원격으로 갑니다. 호스트에 모니터가 여럿이면,
+Ctrl+Alt가 AltGr 역할을 하는 키보드 배열에서는 Ctrl+Alt+0…9 문자를 원격에 입력할 수 없습니다.
 
 창 모드에서는 Win 키, Alt+Tab, Alt+Esc, Ctrl+Esc가 그때 누르고 있던 Ctrl/Alt/Shift와 함께 로컬에 남으므로(mstsc 기본 동작과 동일)
 Ctrl+Shift+Esc, Alt+Shift+Tab, Ctrl+Win+화살표도 로컬에서 동작합니다(Windows 원격에는 Alt나 Win 단독 입력으로 보이지 않습니다).
@@ -108,8 +109,10 @@ Ctrl+Shift+Esc, Alt+Shift+Tab, Ctrl+Win+화살표도 로컬에서 동작합니�
   같은 서버의 다른 사용자가 가상 화면을 가로채지 못하도록, 접속하는 X 서버가 우리가 띄운 Xvfb 프로세스인지
   매번 `SO_PEERCRED`로 확인하고 `/tmp/.X11-unix`의 소유자도 검사합니다.
 - **뷰어**: `safe-rdp connect`가 X11 창을 엽니다(연결 바는 없고 위 단축키·명령줄 옵션으로 조작). 연결이 끊기면 Windows
-  뷰어처럼 다시 연결합니다(그동안 제목과 창 안의 한 줄로 알림). 파일 관리자에서 창으로 끌어 놓은 파일은 호스트로 보냅니다
-  (보기 전용 세션 제외). X11은 창을 스크린샷·녹화에서 숨길 수 없습니다(시작할 때 경고).
+  뷰어처럼 다시 연결합니다(그동안 제목과 창 안의 한 줄로 알림). 파일 관리자에서 창으로 끌어 놓은 파일은 창에서 Enter를 눌러야
+  호스트로 보냅니다(Esc는 취소, 질문은 1분 뒤 사라짐). 한 번에 1000개까지이고 보기 전용 세션에서는 보내지 않습니다. X 디스플레이의
+  어떤 프로그램이든 끌어 놓기는 꾸밀 수 있지만 키 입력은 꾸밀 수 없기 때문입니다. X11은 창을 스크린샷·녹화에서 숨길 수 없습니다
+  (시작할 때 경고).
 - 키는 `~/.config/safe-rdp/key`(디렉터리 0700, 파일 0600. 상대 경로 `$XDG_CONFIG_HOME`은 무시)에 저장됩니다. 심볼릭 링크이거나
   다른 사용자 소유이거나 남이 읽을 수 있는 키 파일은 거부하고, 남이 쓸 수 있는 폴더에는 저장하지 않습니다. `key forget`은 파일을
   제자리에서 덮어쓴 뒤 지웁니다. Windows의 DPAPI 같은 OS 암호화가 없으므로 디스크 암호화를 권장합니다.
@@ -329,6 +332,8 @@ okm = HKDF-Expand(prk, "safe-rdp/2 keys" | th, 128)
 
 ### 노출 면 최소화
 
+- 뷰어는 자신이 쓰는 키(저장된 키 또는 `--key-file`)를 어떤 이름으로 끌어 놓거나 고르든 파일로 보내지 않습니다. 파일을
+  식별자(장치와 inode, 또는 볼륨과 파일 인덱스)로 알아보므로 하드 링크도 걸러집니다.
 - Tailscale 인터페이스에만 바인딩: 기본값은 Tailscale 자체 어댑터(Windows: *Tailscale Tunnel* 어댑터, Linux: `tailscale0`)에 있거나
   `tailscale status`가 이 기기의 것이라고 알려 주는 주소. 100.64.0.0/10 대역이기만 한 주소(모바일 모뎀·5G/위성 게이트웨이의
   캐리어급 NAT, 다른 VPN)는 무시하고 한 번만 기록한 뒤 Tailscale을 계속 기다림. 피어 주소가 Tailscale 대역이 아니면 핸드셰이크 전에 끊음
@@ -443,7 +448,7 @@ android/
   송신 실패 뒤의 레코드 카운터, 같은 이름 파일을 대체하는 업로드 등), 각각을 먼저 코드와 대조해 하나(메시지 상자 동안 빌림이
   유지된다는 주장은 Rust의 임시 값 규칙상 성립하지 않음)를 빼고 모두 고쳤으며, 데스크톱이나 관리자 권한 없이 돌릴 수 있는
   부분에는 테스트를 추가함
-- 단위·통합 테스트: Windows 377개(그중 3개는 빌드된 실행 파일의 DLL 가져오기 검사), Linux 276개 + Xvfb·PipeWire·Tailscale이나
+- 단위·통합 테스트: Windows 379개(그중 3개는 빌드된 실행 파일의 DLL 가져오기 검사), Linux 279개 + Xvfb·PipeWire·Tailscale이나
   긴 실행이 필요한 테스트 31개 (`cargo test -- --ignored`)
   - 암호: SHA-256, HMAC(RFC 4231), HKDF(RFC 5869), AES-GCM(NIST), ECDH(NIST CAVS), CNG↔OpenSSL 바이트 고정 벡터
   - 코덱: [MS-XCA] 명세 예제, cabinet.dll 골든 스트림·상호 디코딩, 잘못된 스트림 3만 건 퍼징, 손실 코덱 PSNR·ffmpeg 교차 검증

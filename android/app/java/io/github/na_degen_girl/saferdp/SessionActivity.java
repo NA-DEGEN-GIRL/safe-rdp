@@ -135,8 +135,11 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     private boolean picking;
     /** The system bars' and cutout's share of the bottom edge. */
     private int barsBottom;
-    /** Stylus buttons held (MotionEvent button bits, as for a mouse). */
+    /** Stylus buttons held (MotionEvent button bits, as for a mouse), and the id of the stylus pointer touching (-1: none). */
     private int stylusButtons;
+    private int stylusId = -1;
+    /** A stylus touched during this touch stream: its fingers (a palm) do nothing until all are lifted. */
+    private boolean fingersOff;
 
     private final Runnable graceOver = () -> end(null);
     private final Runnable longPress = () -> {
@@ -755,7 +758,11 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
 
     private boolean onSurfaceTouch(MotionEvent e) {
         if (isMouse(e)) return onMouse(e);
-        if (isStylus(e)) return onStylus(e);
+        // A new stream: fingers count again.
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN) fingersOff = false;
+        int pen = stylusIndex(e);
+        if (pen >= 0 || stylusId != -1) return onStylusTouch(e, pen);
+        if (fingersOff) return true;
         long s;
         synchronized (lock) {
             s = session;
@@ -797,50 +804,74 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         return tool == MotionEvent.TOOL_TYPE_MOUSE || e.isFromSource(InputDevice.SOURCE_MOUSE) && tool != MotionEvent.TOOL_TYPE_FINGER;
     }
 
-    private static boolean isStylus(MotionEvent e) {
-        int tool = e.getToolType(0);
+    private static boolean isStylus(MotionEvent e, int index) {
+        int tool = e.getToolType(index);
         return tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER;
+    }
+
+    /** The index of the stylus among the event's pointers, or -1. */
+    private static int stylusIndex(MotionEvent e) {
+        for (int i = 0; i < e.getPointerCount(); i++) if (isStylus(e, i)) return i;
+        return -1;
     }
 
     /** Hover and scrolling from a mouse, hovering from a stylus. */
     private boolean onSurfaceGeneric(MotionEvent e) {
         if (!e.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) return false;
         if (isMouse(e)) return onMouse(e);
-        if (isStylus(e)) return onStylus(e);
+        if (isStylus(e, 0) && stylusId == -1) {
+            // Hovering: the pointer follows the pen.
+            int a = e.getActionMasked();
+            synchronized (lock) {
+                if (session != 0 && (a == MotionEvent.ACTION_HOVER_ENTER || a == MotionEvent.ACTION_HOVER_MOVE)) {
+                    Native.mouse(session, 0, e.getX(), e.getY(), 0, 0, 0);
+                }
+            }
+            return true;
+        }
         return false;
     }
 
     /**
      * A stylus points where its tip is, in either touch mode: hovering moves the pointer, the tip
      * on the glass holds the left button, or the right one while the side button is held (the
-     * second side button: the middle one).
+     * second side button: the middle one). A palm or finger touching along with it is ignored
+     * until all are lifted: what the fingers did so far is called off.
      */
-    private boolean onStylus(MotionEvent e) {
+    private boolean onStylusTouch(MotionEvent e, int pen) {
         synchronized (lock) {
             if (session == 0) return true;
-            switch (e.getActionMasked()) {
-                case MotionEvent.ACTION_HOVER_ENTER:
-                case MotionEvent.ACTION_HOVER_MOVE:
-                case MotionEvent.ACTION_MOVE:
-                    Native.mouse(session, 0, e.getX(), e.getY(), stylusButtons, 0, 0);
-                    break;
-                case MotionEvent.ACTION_DOWN: {
-                    int pen = e.getButtonState();
-                    stylusButtons = (pen & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_SECONDARY)) != 0 ? MotionEvent.BUTTON_SECONDARY
-                            : (pen & MotionEvent.BUTTON_STYLUS_SECONDARY) != 0 ? MotionEvent.BUTTON_TERTIARY : MotionEvent.BUTTON_PRIMARY;
-                    Native.mouse(session, 1, e.getX(), e.getY(), stylusButtons, 0, 0);
-                    break;
-                }
-                case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    stylusButtons = 0;
-                    Native.mouse(session, 1, e.getX(), e.getY(), 0, 0, 0);
-                    break;
-                default:
-                    break;
+            if (!fingersOff) {
+                fingersOff = true;
+                Native.touch(session, 3, 0, 0, 0, e.getEventTime());
+                ui.removeCallbacks(longPress);
+            }
+            int a = e.getActionMasked(), i = e.getActionIndex();
+            boolean down = (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_POINTER_DOWN) && i == pen;
+            boolean up = (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_POINTER_UP) && stylusId != -1 && e.getPointerId(i) == stylusId;
+            if (down && stylusId == -1) {
+                int b = e.getButtonState();
+                stylusButtons = (b & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_SECONDARY)) != 0 ? MotionEvent.BUTTON_SECONDARY
+                        : (b & MotionEvent.BUTTON_STYLUS_SECONDARY) != 0 ? MotionEvent.BUTTON_TERTIARY : MotionEvent.BUTTON_PRIMARY;
+                stylusId = e.getPointerId(i);
+                Native.mouse(session, 1, e.getX(i), e.getY(i), stylusButtons, 0, 0);
+            } else if (up || (a == MotionEvent.ACTION_CANCEL && stylusId != -1)) {
+                int at = up ? i : Math.max(0, e.findPointerIndex(stylusId));
+                stylusId = -1;
+                stylusButtons = 0;
+                Native.mouse(session, 1, e.getX(at), e.getY(at), 0, 0, 0);
+            } else if (a == MotionEvent.ACTION_MOVE && stylusId != -1) {
+                int at = e.findPointerIndex(stylusId);
+                if (at >= 0) Native.mouse(session, 0, e.getX(at), e.getY(at), stylusButtons, 0, 0);
             }
         }
         return true;
+    }
+
+    /** The stylus is let go of with everything else (the window lost the focus, the app was left). */
+    private void forgetStylus() {
+        stylusId = -1;
+        stylusButtons = 0;
     }
 
     private boolean onMouse(MotionEvent e) {
@@ -976,7 +1007,9 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     private void deliverReceived(File f) {
         String text;
         try {
-            text = getString(R.string.file_received, deliver(f));
+            String name = deliver(f);
+            if (name == null) return;
+            text = getString(R.string.file_received, name);
         } catch (IOException | RuntimeException e) {
             text = getString(R.string.receive_failed, f.getName(), Ui.why(e));
         }
@@ -988,22 +1021,39 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         File[] left = incoming.listFiles();
         if (left == null) return;
         for (File f : left) {
-            // Parts (".srdp-...part") are the session's, still arriving or left to it to remove.
-            if (f.isFile() && !f.getName().startsWith(".")) {
+            // Parts are the session's, still arriving or left to it to remove.
+            String n = f.getName();
+            if (f.isFile() && !(n.startsWith(".srdp-") && n.endsWith(".part"))) {
                 try {
                     deliver(f);
                 } catch (IOException | RuntimeException e) {
-                    // Tried again next time.
+                    // Gone (`deliver`): it would fail again.
                 }
             }
         }
     }
 
+    /** One copy at a time, whichever screen asks: a file is moved once, not by two screens at once. */
+    private static final Object DELIVERING = new Object();
+
     /**
      * Copies `f` into Downloads/safe-rdp and deletes it; returns the name it got there (MediaStore
-     * numbers a name that is taken, nothing is overwritten).
+     * numbers a name that is taken, nothing is overwritten), or null if another screen moved it
+     * already. A file that cannot be moved is deleted all the same: kept in the app's own storage
+     * nobody could reach it, and it would fail again.
      */
     private String deliver(File f) throws IOException {
+        synchronized (DELIVERING) {
+            if (!f.isFile()) return null;
+            try {
+                return copyToDownloads(f);
+            } finally {
+                if (!f.delete()) f.deleteOnExit();
+            }
+        }
+    }
+
+    private String copyToDownloads(File f) throws IOException {
         ContentResolver cr = getContentResolver();
         ContentValues v = new ContentValues();
         v.put(MediaStore.MediaColumns.DISPLAY_NAME, f.getName());
@@ -1025,7 +1075,6 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         } finally {
             if (!copied) cr.delete(uri, null, null);
         }
-        if (!f.delete()) f.deleteOnExit();
         String name = f.getName();
         try (Cursor c = cr.query(uri, new String[] {MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null)) {
             if (c != null && c.moveToFirst() && c.getString(0) != null) name = c.getString(0);
@@ -1101,6 +1150,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             sendClipboard();
         } else {
             keyboard.releaseAll();
+            forgetStylus();
             command(Native.CMD_RELEASE_ALL);
         }
     }
@@ -1142,6 +1192,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         super.onStop();
         stopped = true;
         keyboard.releaseAll();
+        forgetStylus();
         // Not while the unlock screen is up before a session exists: that is this screen's own
         // doing (`connect` sees to a session that begins out of sight). Nor for a session that
         // is over or being replaced, whose handle is cleared a moment later.

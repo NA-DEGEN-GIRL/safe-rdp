@@ -115,6 +115,9 @@ struct App {
     fb: core::FrameLock<Framebuffer>,
     fb_w: AtomicU32,
     fb_h: AtomicU32,
+    /// The remote screen changed size since it was last shown: the whole window is repainted,
+    /// or what the old picture covered beyond the new one would stay.
+    resized: AtomicBool,
     /// Height of the docked bar above the remote image (0 in full screen).
     top: AtomicI32,
     cursor: AtomicU8,
@@ -569,6 +572,7 @@ fn run_window(target: &str, mut opts: ViewerOptions, psk: Secret<32>) -> Result<
         }),
         fb_w: AtomicU32::new(w as u32),
         fb_h: AtomicU32::new(h as u32),
+        resized: AtomicBool::new(false),
         top: AtomicI32::new(0),
         cursor: AtomicU8::new(Cursor::Arrow as u8),
         frame_posted: AtomicBool::new(false),
@@ -869,6 +873,7 @@ fn apply_tiles(app: &App, s: &Session, dec: &mut core::TileDecoder, p: &[u8]) ->
         fb.dirty = Some(Rect { x: 0, y: 0, w: fb.w, h: fb.h });
         app.fb_w.store(fb.w as u32, Ordering::SeqCst);
         app.fb_h.store(fb.h as u32, Ordering::SeqCst);
+        app.resized.store(true, Ordering::SeqCst);
     }
     drop(fb);
     // A replaced (or unneeded) buffer is wiped with the lock released, and before this reader
@@ -2333,6 +2338,22 @@ fn dirty_area(hwnd: HWND, take: bool) -> Option<(RECT, RECT, i64, i64)> {
 
 /// Invalidates the window region covering the remote pixels that changed.
 fn invalidate_dirty(hwnd: HWND) {
+    if APP.get().unwrap().resized.swap(false, Ordering::SeqCst) {
+        // Scrolled for the pointer as it is now, over the new size.
+        let mut p = POINT { x: 0, y: 0 };
+        unsafe {
+            GetCursorPos(&mut p);
+            ScreenToClient(hwnd, &mut p);
+        }
+        follow_pointer(hwnd, (p.x, p.y));
+        // Taken all the same: the whole window is fresh.
+        dirty_area(hwnd, true);
+        let (cw, ch) = client_size(hwnd);
+        unsafe { InvalidateRect(hwnd, null(), 0) };
+        let p = PACE.get();
+        PACE.set(Pace { fresh: Some(union_rect(p.fresh, RECT { left: 0, top: 0, right: cw, bottom: ch })), ..p });
+        return;
+    }
     let Some((wr, ..)) = dirty_area(hwnd, true) else { return };
     unsafe { InvalidateRect(hwnd, &wr, 0) };
     let p = PACE.get();
@@ -2491,12 +2512,19 @@ fn on_key(app: &App, vk: u16, scan: u16, extended: bool, up: bool, hooked: bool)
         let to_host = app.input().is_some();
         return !stays_local(app.is_fullscreen(), mods, scan, up, to_host, &mut lock(&app.routes));
     }
-    let ctrl_alt = mods & (MOD_CTRL | MOD_ALT) == (MOD_CTRL | MOD_ALT);
     if up && lock(&app.swallowed).remove(&vk) {
         return true;
     }
+    // Its repeats too: sent on, they would press the key on the host, and its release is swallowed.
+    if !up && lock(&app.swallowed).contains(&vk) {
+        return true;
+    }
     let session = app.session();
-    if let Some(key) = (!up && ctrl_alt).then(|| hotkey(vk, app.monitors.load(Ordering::SeqCst))).flatten() {
+    // Not a key already held down and sent on (it repeats as Ctrl+Alt come down): swallowed now,
+    // its release would never reach the host.
+    let held = lock(&app.routes).contains_key(&vk);
+    let shift = unsafe { GetAsyncKeyState(VK_SHIFT as i32) < 0 };
+    if let Some(key) = (!up && !held).then(|| chord_hotkey(vk, app.monitors.load(Ordering::SeqCst), mods, shift)).flatten() {
         lock(&app.swallowed).insert(vk);
         match key {
             Hotkey::FullScreen => unsafe {
@@ -2582,6 +2610,18 @@ fn hotkey(vk: u16, monitors: usize) -> Option<Hotkey> {
         0 => Some(Hotkey::Monitor(MONITOR_ALL)),
         d if (d as usize) <= monitors => Some(Hotkey::Monitor(d as u8 - 1)),
         _ => None,
+    }
+}
+
+/// The hotkey a key pressed with modifiers `mods` (and Shift, `shift`) makes. A monitor's digit
+/// takes Ctrl+Alt alone: with Shift or Win as well the chord is the host's (an editor's, say).
+fn chord_hotkey(vk: u16, monitors: usize, mods: u8, shift: bool) -> Option<Hotkey> {
+    if mods & (MOD_CTRL | MOD_ALT) != MOD_CTRL | MOD_ALT {
+        return None;
+    }
+    match hotkey(vk, monitors)? {
+        Hotkey::Monitor(_) if shift || mods & MOD_WIN != 0 => None,
+        key => Some(key),
     }
 }
 
@@ -3165,6 +3205,20 @@ mod tests {
         assert_eq!(hotkey(0x30, 0), None);
         assert_eq!(hotkey(u16::from(b'A'), 4), None);
         assert_eq!(hotkey(VK_F1, 4), None);
+    }
+
+    #[test]
+    fn hotkeys_take_ctrl_alt_and_digits_nothing_more() {
+        let ctrl_alt = MOD_CTRL | MOD_ALT;
+        assert_eq!(chord_hotkey(0x31, 2, ctrl_alt, false), Some(Hotkey::Monitor(0)));
+        assert_eq!(chord_hotkey(0x31, 2, MOD_CTRL, false), None);
+        assert_eq!(chord_hotkey(0x31, 2, MOD_ALT, false), None);
+        // Ctrl+Alt+Shift+1, Ctrl+Alt+Win+1: an editor's shortcuts, the host's.
+        assert_eq!(chord_hotkey(0x31, 2, ctrl_alt, true), None);
+        assert_eq!(chord_hotkey(0x31, 2, ctrl_alt | MOD_WIN, false), None);
+        // Full screen and Ctrl+Alt+Del as before, Shift or not.
+        assert_eq!(chord_hotkey(VK_RETURN, 1, ctrl_alt, true), Some(Hotkey::FullScreen));
+        assert_eq!(chord_hotkey(VK_END, 1, ctrl_alt | MOD_WIN, false), Some(Hotkey::Sas));
     }
 
     #[test]

@@ -289,7 +289,9 @@ impl Session {
         };
         if let Some(i) = q.iter().position(same) {
             q[i] = e;
-        } else if q.len() < MAX_EVENTS || matches!(e, Event::Status(..) | Event::Hello { .. }) {
+        } else if q.len() < MAX_EVENTS || matches!(e, Event::Status(..) | Event::Hello { .. } | Event::FileDone { .. }) {
+            // A file's end is never dropped: Java moves the file to Downloads on it. They come no
+            // faster than the user's own uploads and pulls (`Pull` caps one at `PULL_MAX_FILES`).
             q.push_back(e);
         }
         drop(q);
@@ -757,7 +759,11 @@ impl Session {
         u.queue.push_back((file, name));
         if !u.running {
             let me = self.clone();
-            std::thread::Builder::new().name("upload".into()).spawn(move || me.uploader())?;
+            if let Err(e) = std::thread::Builder::new().name("upload".into()).spawn(move || me.uploader()) {
+                // Nothing would send it, nor close the file.
+                u.queue.clear();
+                return Err(e.into());
+            }
             u.running = true;
         }
         Ok(())
@@ -776,16 +782,19 @@ impl Session {
                 u.next_id = u.next_id.wrapping_add(1).max(1);
                 (file, name, u.next_id)
             };
-            match self.upload(file, name.clone(), id) {
+            // As the system's picker named it: shown without control or bidi tricks (a name with
+            // them is not sent at all, `Outgoing`).
+            let shown = printable(&name);
+            match self.upload(file, name, id) {
                 Ok(true) => {}
                 Ok(false) => {
                     // The connection is gone: what waits is not sent either.
-                    let left: Vec<String> = lock(&self.uploads).queue.drain(..).map(|(_, n)| n).collect();
-                    for n in std::iter::once(name).chain(left) {
+                    let left: Vec<String> = lock(&self.uploads).queue.drain(..).map(|(_, n)| printable(&n)).collect();
+                    for n in std::iter::once(shown).chain(left) {
                         self.emit(Event::FileDone { kind: FILE_SENT, ok: false, name: n, detail: "the connection was lost".into() });
                     }
                 }
-                Err(e) => self.emit(Event::FileDone { kind: FILE_SENT, ok: false, name, detail: e.to_string() }),
+                Err(e) => self.emit(Event::FileDone { kind: FILE_SENT, ok: false, name: shown, detail: e.to_string() }),
             }
         }
     }
@@ -921,9 +930,12 @@ impl Session {
         if !(x.is_finite() && y.is_finite()) {
             return;
         }
-        let mut actions = Vec::new();
+        let mut actions;
         {
             let mut input = lock(&self.input);
+            // A trackpad tap's held button, or a touch gesture under way, ends with the mouse (or
+            // stylus) taking over: it would drag to where that points.
+            actions = input.touch.cancel();
             let view = lock(&self.screen.view);
             let (rx, ry) = view.to_remote(x, y);
             input.touch.set_pointer(&view, rx, ry);

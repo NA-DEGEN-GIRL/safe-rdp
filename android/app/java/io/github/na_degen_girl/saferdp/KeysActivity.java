@@ -135,7 +135,8 @@ public final class KeysActivity extends Activity {
         int a = 0, b = text.length();
         while (a < b && Character.isWhitespace(text.charAt(a))) a++;
         while (b > a && Character.isWhitespace(text.charAt(b - 1))) b--;
-        if (b - a < KEY_PREFIX.length || b - a > 128) return null;
+        // A pairing code's text, with its PC's address, too (keys.rs: at most 128 more).
+        if (b - a < KEY_PREFIX.length || b - a > 256) return null;
         byte[] out = new byte[b - a];
         for (int i = a; i < b; i++) {
             char ch = text.charAt(i);

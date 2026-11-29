@@ -94,17 +94,22 @@ final class Host {
     }
 
     /**
-     * A PC from a pairing QR code with the key just stored as {@code alias}: the host saved for its
-     * address gets that key, else the PC is added first in the list. True if it was added.
+     * A PC from a pairing QR code with the key just stored as {@code alias}: the hosts saved for its
+     * address (a duplicate with other settings too) get that key, else the PC is added first in
+     * the list. True if it was added.
      */
     static boolean pair(Context c, String alias, String address) {
         List<Host> hosts = load(c);
+        boolean known = false;
         for (Host h : hosts) {
             if (h.address.equalsIgnoreCase(address)) {
                 h.key = alias;
-                save(c, hosts);
-                return false;
+                known = true;
             }
+        }
+        if (known) {
+            save(c, hosts);
+            return false;
         }
         Host h = new Host();
         h.address = address;

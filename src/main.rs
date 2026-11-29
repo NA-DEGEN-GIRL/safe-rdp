@@ -130,6 +130,10 @@ fn main() {
 }
 
 fn dispatch(args: &[String]) -> Result<()> {
+    // The stored key never goes to a host as a file, whatever is dropped on a viewer.
+    if let Ok(p) = keystore::user_key_path() {
+        files::protect(&p);
+    }
     let Some(cmd) = args.first() else {
         #[cfg(windows)]
         if platform::launcher::started_from_explorer() {
@@ -387,7 +391,11 @@ fn parse_host(args: &[String], service: bool) -> Result<HostCli> {
 
 fn load_key(key_file: Option<&str>) -> Result<Secret<32>> {
     match key_file {
-        Some(p) => keys::load_key_file(p),
+        Some(p) => {
+            // Nor is it ever sent as a file (as the stored key is not, `dispatch`).
+            files::protect(std::path::Path::new(p));
+            keys::load_key_file(p)
+        }
         None => keystore::load_user_key(),
     }
 }

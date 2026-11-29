@@ -517,6 +517,60 @@ fn mark_from_other_machine(_path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// The key files this program reads (`protect`): never sent.
+static PROTECTED: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+/// Has the file at `path` never be sent: a key file dropped or picked by mistake (or by a program
+/// that may not read it itself but can make this one drop it) would hand the key to the host's
+/// side. Told apart by what the file is, whatever path or link names it.
+pub fn protect(path: &Path) {
+    let mut p = PROTECTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !p.iter().any(|q| q == path) {
+        p.push(path.to_path_buf());
+    }
+}
+
+/// What a file is (volume and file number), for `protect`.
+#[cfg(not(windows))]
+fn identity(f: &File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = f.metadata().ok()?;
+    Some((m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+fn identity(f: &File) -> Option<(u64, u64)> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle};
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    if unsafe { GetFileInformationByHandle(f.as_raw_handle(), &mut info) } == 0 {
+        return None;
+    }
+    Some((info.dwVolumeSerialNumber as u64, ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64))
+}
+
+/// Whether `f` is one of the files `protect` names.
+fn protected(f: &File) -> bool {
+    let paths = PROTECTED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    if paths.is_empty() {
+        return false;
+    }
+    let Some(id) = identity(f) else { return false };
+    paths.iter().any(|p| {
+        let mut o = std::fs::OpenOptions::new();
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_READ_ATTRIBUTES;
+            // Only its attributes: opened by whoever holds it, read-only or not.
+            o.access_mode(FILE_READ_ATTRIBUTES);
+        }
+        #[cfg(not(windows))]
+        o.read(true);
+        o.open(p).ok().and_then(|g| identity(&g)) == Some(id)
+    })
+}
+
 /// A file being sent.
 pub struct Outgoing {
     pub id: u32,
@@ -554,6 +608,9 @@ impl Outgoing {
     /// A file opened elsewhere (the Android viewer gets one from the system's file picker), to
     /// be sent as `name`.
     pub fn from_file(file: File, name: String, id: u32) -> Result<Outgoing> {
+        if protected(&file) {
+            bail!("this is the key safe-rdp connects with, which is never sent");
+        }
         let meta = file.metadata()?;
         if !meta.is_file() {
             bail!("not a regular file");
@@ -632,6 +689,28 @@ mod tests {
         let d = std::env::temp_dir().join(format!("srdp-test-{tag}-{}", crate::util::hex_encode(&r)));
         std::fs::create_dir_all(&d).unwrap();
         d
+    }
+
+    #[test]
+    fn the_key_file_is_never_sent() {
+        let dir = tmpdir("protect");
+        let (key, other) = (dir.join("key"), dir.join("notes.txt"));
+        std::fs::write(&key, b"srdp1-00").unwrap();
+        std::fs::write(&other, b"notes").unwrap();
+        protect(&key);
+        let e = Outgoing::open(&key, 1).err().expect("the key file was taken");
+        assert!(e.to_string().contains("never sent"), "{e}");
+        // Under another name too.
+        let link = dir.join("copy-of-key");
+        if std::fs::hard_link(&key, &link).is_ok() {
+            assert!(Outgoing::open(&link, 2).is_err());
+        }
+        assert!(Outgoing::open(&other, 3).is_ok());
+        // A file that merely has the same contents is another file.
+        let copy = dir.join("key-copy");
+        std::fs::copy(&key, &copy).unwrap();
+        assert!(Outgoing::open(&copy, 4).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

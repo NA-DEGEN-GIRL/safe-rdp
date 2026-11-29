@@ -70,11 +70,12 @@ safe-rdp connect remote-pc     # MagicDNS name, Tailscale IP or host:port
 |---|---|
 | `Ctrl+Alt+Enter` | Toggle full screen |
 | `Ctrl+Alt+End` | Send Ctrl+Alt+Del to the remote (Windows service mode + `--enable-sas`) |
-| `Ctrl+Alt+1`…`9` / `Ctrl+Alt+0` | Show monitor n / all monitors (a host with several; on Windows the keys go to the remote otherwise) |
+| `Ctrl+Alt+1`…`9` / `Ctrl+Alt+0` | Show monitor n / all monitors (a host with that many; otherwise the keys go to the remote) |
 | `Ctrl+Alt+P` | Linux viewer: get the files copied on the host (accepted for 30 s after asking) |
 | `Ctrl+Alt+S` / `Q` / `B` | Linux viewer: sound on/off, next quality, privacy screen on/off |
 
-With several monitors on the host, Ctrl+Alt+0…9 cannot be typed to it on a keyboard layout where Ctrl+Alt stands for AltGr.
+These take Ctrl+Alt alone: with Shift or Win (Super) held too, the keys go to the remote. With several monitors on the host,
+Ctrl+Alt+0…9 cannot be typed to it on a keyboard layout where Ctrl+Alt stands for AltGr.
 
 In windowed mode the Win key, Alt+Tab, Alt+Esc and Ctrl+Esc stay local (the same as mstsc's default), together with the
 Ctrl/Alt/Shift held for them, so Ctrl+Shift+Esc, Alt+Shift+Tab and Ctrl+Win+arrow keys work locally too (a Windows remote does
@@ -114,8 +115,9 @@ loongarch) stop with a compile error until their system constants have been chec
   that the X server is the Xvfb process we started, and the owner of `/tmp/.X11-unix` is checked as well.
 - **Viewer**: `safe-rdp connect` opens an X11 window (there is no connection bar; use the shortcuts above and the command-line
   options). A dropped connection is re-established as in the Windows viewer (the title and a line in the window say so meanwhile).
-  Files dropped on the window from a file manager are sent to the host (not in a view-only session). X11 cannot keep its window
-  out of screenshots or recordings (it warns at start).
+  Files dropped on the window from a file manager are sent to the host once you press Enter in it (Esc cancels; the question
+  goes after a minute), at most 1000 a drop, and not in a view-only session: any program on the X display can fake a drop, but
+  not a key press. X11 cannot keep its window out of screenshots or recordings (it warns at start).
 - The key is stored in `~/.config/safe-rdp/key` (directory 0700, file 0600; a relative `$XDG_CONFIG_HOME` is ignored). A key
   file that is a symbolic link, belongs to another user or can be read by others is refused, and so is saving into a folder
   others can write to. `key forget` overwrites the file in place before deleting it. There is no OS encryption like Windows
@@ -351,6 +353,8 @@ okm = HKDF-Expand(prk, "safe-rdp/2 keys" | th, 128)
 
 ### Minimal attack surface
 
+- The viewers never send the key they use (the stored key, or the `--key-file`) as a file, under whatever name it is dropped or
+  picked: the file is recognised by its identity (device and inode, or volume and file index), hard links included.
 - Binds only to the Tailscale interface: by default to an address on Tailscale's own adapter (Windows: the *Tailscale Tunnel*
   adapter; Linux: `tailscale0`) or one that `tailscale status` reports as this device's. An address that is merely in 100.64.0.0/10
   (carrier-grade NAT from a mobile modem or a 5G/satellite gateway, another VPN) is ignored and logged once, and the host keeps
@@ -475,7 +479,7 @@ While the screen is still, host CPU use is close to zero. Linux Xvfb 1080p captu
   pointer-only DXGI frames, forged X11 events, record counters after a failed send, uploads replacing a file of the same name and
   more); each was checked against the code first, and all but one (a claimed borrow held across message boxes, which Rust's
   rules for temporaries rule out) were fixed, with tests wherever the logic can run without a desktop or administrator rights
-- Unit and integration tests: 377 on Windows (3 of them check the built executable's DLL imports), 276 on Linux + 31 that need
+- Unit and integration tests: 379 on Windows (3 of them check the built executable's DLL imports), 279 on Linux + 31 that need
   Xvfb, PipeWire, Tailscale or a long run (`cargo test -- --ignored`)
   - Crypto: SHA-256, HMAC (RFC 4231), HKDF (RFC 5869), AES-GCM (NIST), ECDH (NIST CAVS), fixed CNG↔OpenSSL byte vectors
   - Codec: [MS-XCA] spec examples, cabinet.dll golden streams and cross-decoding, fuzzing with 30,000 malformed streams, lossy codec PSNR and ffmpeg cross-checks

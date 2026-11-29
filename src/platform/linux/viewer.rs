@@ -4,19 +4,22 @@
 //! A lost connection is made again, as the other viewers do (`viewer::should_reconnect`): the
 //! window stays, showing the last picture and how reconnecting goes.
 //!
-//! Hotkeys (handled locally, never forwarded):
+//! Hotkeys (Ctrl and Alt alone held with the key; handled locally, never forwarded):
 //!   Ctrl+Alt+Enter  toggle full screen (the keyboard is grabbed while full screen and focused)
 //!   Ctrl+Alt+End    send Ctrl+Alt+Del to the host (service mode only)
-//!   Ctrl+Alt+1..4   show the host's monitor 1..4; Ctrl+Alt+0 all of them
+//!   Ctrl+Alt+1..9   show the host's monitor 1..9; Ctrl+Alt+0 all of them (only with a host of
+//!                   several monitors, and a monitor it has: otherwise the keys reach the host)
 //!   Ctrl+Alt+P      get the files copied on the host (saved in Downloads/safe-rdp)
 //!   Ctrl+Alt+S      sound on/off
 //!   Ctrl+Alt+Q      next picture quality (lossless, balanced, low)
 //!   Ctrl+Alt+B      privacy mode on/off (the host's screen blanked)
-//! Files dropped on the window (from a file manager) are sent to the host.
+//! Files dropped on the window (from a file manager) are sent to the host once Enter is pressed
+//! in the window (Esc: not): any program on the display can fake a drop, none can fake that key.
 
 use super::clipboard::Clipboard;
 use super::keymap::{
-    self, KEY_END, KEY_ENTER, KEY_KPENTER, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA, X_KEYCODE_OFFSET,
+    self, KEY_END, KEY_ENTER, KEY_KPENTER, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA,
+    X_KEYCODE_OFFSET,
 };
 use super::mem::LockedBuf;
 use super::x11::{self, Conn, Event, Ext, ShmSegment, Target, Wake, Waker};
@@ -52,8 +55,14 @@ const MAX_DROP_LIST: usize = 256 << 10;
 /// How long closing the window waits for the session thread: one in the middle of a reconnect
 /// attempt may take its handshake's time, and the process ends anyway.
 const CLOSE_WAIT: Duration = Duration::from_secs(2);
+/// Most files one drop sends, and most waiting to be sent (as in the Windows viewer).
+const MAX_BATCH: usize = 1000;
+/// How long a drop waits for Enter.
+const ASK_FOR: Duration = Duration::from_secs(60);
 
 // evdev codes of the hotkeys besides those in `keymap`.
+const KEY_ESC: u16 = 1;
+const KEY_RIGHTSHIFT: u16 = 54;
 const KEY_1: u16 = 2;
 const KEY_9: u16 = 10;
 const KEY_0: u16 = 11;
@@ -88,6 +97,25 @@ fn hotkey(evdev: u16) -> Option<Hotkey> {
         KEY_B => Hotkey::Privacy,
         _ => return None,
     })
+}
+
+/// The hotkey a key pressed with Ctrl and Alt alone is, with a host of `monitors`: a digit only
+/// for a monitor the host has, and only when it has several (otherwise it is typed there).
+fn local_hotkey(evdev: u16, monitors: u8) -> Option<Hotkey> {
+    match hotkey(evdev)? {
+        Hotkey::Monitor(m) if monitors < 2 || (m != MONITOR_ALL && m >= monitors) => None,
+        h => Some(h),
+    }
+}
+
+/// What a drop of `paths` asks before anything is sent.
+fn drop_question(paths: &[PathBuf], cut: bool) -> String {
+    let first = paths.first().and_then(|p| p.file_name()).map(|n| printable(&n.to_string_lossy())).unwrap_or_default();
+    let more = match paths.len() {
+        0 | 1 => String::new(),
+        n => format!(" (+{} more{})", n - 1, if cut { ", the first 1000 of those dropped" } else { "" }),
+    };
+    format!("send {first}{more} to the host? Enter: send, Esc: do not")
 }
 
 /// The quality after `q` (a `QUALITY_*`; the host's own choice counts as balanced, its default).
@@ -300,6 +328,8 @@ struct Link {
 struct Notes {
     /// The connection was lost: how reconnecting goes. Shown first.
     link: Option<String>,
+    /// A question waiting for an answer, until the time given.
+    ask: Option<(String, Instant)>,
     /// A file being sent or received.
     progress: Option<String>,
     /// A short message, until the time given.
@@ -308,13 +338,15 @@ struct Notes {
 
 impl Notes {
     fn current(&self, now: Instant) -> Option<&str> {
-        let toast = self.toast.as_ref().filter(|(_, until)| now < *until).map(|(t, _)| t.as_str());
-        self.link.as_deref().or(self.progress.as_deref()).or(toast)
+        fn live(n: &Option<(String, Instant)>, now: Instant) -> Option<&str> {
+            n.as_ref().filter(|(_, until)| now < *until).map(|(t, _)| t.as_str())
+        }
+        self.link.as_deref().or(live(&self.ask, now)).or(self.progress.as_deref()).or(live(&self.toast, now))
     }
 
-    /// When the shown text changes by itself (a toast running out), if it does.
+    /// When the shown text changes by itself (a toast or a question running out), if it does.
     fn changes_in(&self, now: Instant) -> Option<Duration> {
-        self.toast.as_ref().and_then(|(_, until)| until.checked_duration_since(now))
+        [&self.ask, &self.toast].into_iter().filter_map(|n| n.as_ref().and_then(|(_, until)| until.checked_duration_since(now))).min()
     }
 }
 
@@ -449,6 +481,8 @@ impl Shared {
 
     /// Shows `text` for a few seconds (and logs it).
     fn toast(&self, text: String) {
+        // It may name a local file: no control characters into the terminal or the title.
+        let text = printable(&text);
         log!("{text}");
         self.notes(|n| n.toast = Some((text, Instant::now() + TOAST)));
     }
@@ -731,7 +765,12 @@ fn file_result(shared: &Shared, id: u32, ok: bool, message: &str) {
 /// Queues dropped files for the host, starting the uploader thread if needed.
 fn queue_upload(shared: &Arc<Shared>, paths: Vec<PathBuf>) {
     let mut u = shared.uploads.lock().unwrap();
-    u.queue.extend(paths);
+    let room = MAX_BATCH.saturating_sub(u.queue.len());
+    if paths.len() > room {
+        let left = paths.len() - room;
+        shared.toast(format!("{left} file(s) not sent: {MAX_BATCH} are waiting already"));
+    }
+    u.queue.extend(paths.into_iter().take(room));
     if !u.running {
         u.running = true;
         let s = shared.clone();
@@ -801,7 +840,10 @@ fn send_file(shared: &Shared, out: &OutQueue, path: &Path, id: u32) -> Result<bo
     crate::util::wipe(&mut buf);
     match r {
         Ok(true) => Ok(out.send_bulk(ClientMsg::FileEnd { id, sha256: f.finish() })),
-        Ok(false) => Ok(false),
+        Ok(false) => {
+            shared.uploads.lock().unwrap().sent.remove(&id);
+            Ok(false)
+        }
         Err(e) => {
             // Make the host discard what it has (the checksum cannot match), quietly.
             shared.uploads.lock().unwrap().sent.remove(&id);
@@ -830,6 +872,8 @@ fn connection(shared: &Shared, conn: Connection, clip: Option<&Clipboard>) -> (E
     let failed = Arc::new(Mutex::new(None));
     let failure = failed.clone();
     let writer_thread = std::thread::Builder::new().name("send".into()).spawn(move || {
+        // One buffer, not copied as it grows anew for every message.
+        let mut b = Vec::with_capacity(64);
         let r = (|| -> Result<()> {
             loop {
                 let m = match queue.next(Duration::from_secs(5)) {
@@ -837,9 +881,13 @@ fn connection(shared: &Shared, conn: Connection, clip: Option<&Clipboard>) -> (E
                     Next::Idle => ClientMsg::Ping(0),
                     Next::Closed => return Ok(()),
                 };
-                let mut b = Vec::with_capacity(16);
+                b.clear();
                 m.encode(&mut b);
-                writer.send(&b)?;
+                wipe_message(m);
+                let sent = writer.send(&b);
+                // Keystrokes, clipboard text and file data: no plaintext left behind.
+                crate::util::wipe(&mut b);
+                sent?;
             }
         })();
         if let Err(e) = r {
@@ -863,6 +911,9 @@ fn connection(shared: &Shared, conn: Connection, clip: Option<&Clipboard>) -> (E
     }
     shared.uninstall();
     shared.notes(|n| n.progress = None);
+    // What this connection's host was asked or told ends with it.
+    shared.uploads.lock().unwrap().sent.clear();
+    *shared.pull.lock().unwrap() = core::Pull::default();
     match r {
         Ok(()) => (EndKind::Closed, "the host closed the connection".into()),
         Err((EndKind::Fatal, e)) => (EndKind::Fatal, e.to_string()),
@@ -872,6 +923,18 @@ fn connection(shared: &Shared, conn: Connection, clip: Option<&Clipboard>) -> (E
             None if kind == EndKind::Closed => (kind, "the host closed the connection".into()),
             None => (kind, e.to_string()),
         },
+    }
+}
+
+/// Wipes what a message sent carried of the user's: clipboard text, file data.
+fn wipe_message(m: ClientMsg) {
+    match m {
+        ClientMsg::Clipboard(t) => {
+            let mut b = t.into_bytes();
+            crate::util::wipe(&mut b);
+        }
+        ClientMsg::FileData { mut data, .. } => crate::util::wipe(&mut data),
+        _ => {}
     }
 }
 
@@ -1420,6 +1483,8 @@ struct Ui {
     drag: Option<Drag>,
     /// A drop whose file list was asked for: the source to tell when it arrives.
     dropping: Option<u32>,
+    /// Dropped files waiting for Enter, and since when.
+    pending: Option<(Vec<PathBuf>, Instant)>,
     /// Local Ctrl/Alt keys held (evdev codes).
     mods: HashSet<u16>,
     /// Hotkey keys whose release must not reach the host either.
@@ -1443,6 +1508,7 @@ impl Ui {
             connection: 0,
             drag: None,
             dropping: None,
+            pending: None,
             mods: HashSet::new(),
             swallowed: HashSet::new(),
             sent: HashSet::new(),
@@ -1497,16 +1563,10 @@ impl Ui {
             _ if self.typed_elsewhere() => {}
             Hotkey::Sas if flags & F_SAS != 0 && !self.view_only() => self.send(ClientMsg::Sas),
             Hotkey::Sas => log!("Ctrl+Alt+Del forwarding is not enabled on the host"),
+            // Only for a monitor the host has (`local_hotkey`).
             Hotkey::Monitor(m) => {
-                let n = self.shared.monitors.load(Ordering::SeqCst);
-                if n < 2 {
-                    toast("the host has one monitor".into());
-                } else if m != MONITOR_ALL && m >= n {
-                    toast(format!("the host has {n} monitors"));
-                } else {
-                    toast(format!("showing {}", monitor_name(m)));
-                    self.set(SET_MONITOR, m as u32);
-                }
+                toast(format!("showing {}", monitor_name(m)));
+                self.set(SET_MONITOR, m as u32);
             }
             Hotkey::GetFiles if self.files_allowed() => {
                 self.shared.pull.lock().unwrap().request(self.shared.ms());
@@ -1572,7 +1632,7 @@ impl Ui {
 
     fn on_key(&mut self, press: bool, keycode: u8) -> Result<()> {
         let Some(evdev) = (keycode as u16).checked_sub(X_KEYCODE_OFFSET) else { return Ok(()) };
-        if matches!(evdev, KEY_LEFTCTRL | KEY_RIGHTCTRL | KEY_LEFTALT | KEY_RIGHTALT | KEY_LEFTMETA | KEY_RIGHTMETA) {
+        if matches!(evdev, KEY_LEFTCTRL | KEY_RIGHTCTRL | KEY_LEFTALT | KEY_RIGHTALT | KEY_LEFTMETA | KEY_RIGHTMETA | KEY_LEFTSHIFT | KEY_RIGHTSHIFT) {
             if press {
                 self.mods.insert(evdev);
             } else {
@@ -1582,6 +1642,7 @@ impl Ui {
         let ctrl = self.mods.contains(&KEY_LEFTCTRL) || self.mods.contains(&KEY_RIGHTCTRL);
         let alt = self.mods.contains(&KEY_LEFTALT) || self.mods.contains(&KEY_RIGHTALT);
         let win = self.mods.contains(&KEY_LEFTMETA) || self.mods.contains(&KEY_RIGHTMETA);
+        let shift = self.mods.contains(&KEY_LEFTSHIFT) || self.mods.contains(&KEY_RIGHTSHIFT);
         if !press && self.swallowed.remove(&evdev) {
             return Ok(());
         }
@@ -1593,11 +1654,27 @@ impl Ui {
         // A repeat of a key the host has down is no hotkey and does not stay local: held back,
         // its release would be too, and the key would stay down on the host.
         let held = self.sent.contains(&evdev);
-        if press && !held && ctrl && alt
-            && let Some(h) = hotkey(evdev)
+        // Ctrl+Alt+Shift+digit and the like are the remote programs' own shortcuts.
+        if press && !held && ctrl && alt && !shift && !win
+            && let Some(h) = local_hotkey(evdev, self.shared.monitors.load(Ordering::SeqCst))
         {
             self.swallowed.insert(evdev);
             return self.hotkey(h);
+        }
+        // Dropped files wait for this window's own Enter or Esc, which only the X server sends.
+        if self.pending.as_ref().is_some_and(|(_, since)| since.elapsed() >= ASK_FOR) {
+            self.pending = None;
+        }
+        if press && !held && self.pending.is_some() && !(ctrl || alt || win || self.typed_elsewhere())
+            && let Some(send) = match evdev {
+                KEY_ENTER | KEY_KPENTER => Some(true),
+                KEY_ESC => Some(false),
+                _ => None,
+            }
+        {
+            self.swallowed.insert(evdev);
+            self.answer_drop(send);
+            return Ok(());
         }
         if self.view_only() {
             return Ok(());
@@ -1774,9 +1851,15 @@ impl Ui {
         } else if kind == a.leave {
             self.drag = None;
         } else if kind == a.drop {
-            let accept = self.drag.take().is_some_and(|d| d.source == source && d.files) && self.files_allowed();
+            let (selection, uri_list, property) = (a.selection, a.uri_list, a.property);
+            let accept = self.drag.take().is_some_and(|d| d.source == source && d.files)
+                && self.files_allowed()
+                // One drop at a time, and its list only from the window that owns the drag.
+                && self.dropping.is_none()
+                && self.view.conn.get_selection_owner(selection)? == source;
             if accept {
-                let (selection, uri_list, property) = (a.selection, a.uri_list, a.property);
+                // Nothing left over in the property could pass for the list.
+                self.view.conn.delete_property(win, property)?;
                 self.view.conn.convert_selection(win, selection, uri_list, property, l(2))?;
                 self.dropping = Some(source);
             } else {
@@ -1795,7 +1878,8 @@ impl Ui {
         let Some(source) = self.dropping.take() else { return Ok(()) };
         let (win, a) = (self.view.win, &self.view.atoms.xdnd);
         let (finished, copy, uri_list, prop) = (a.finished, a.action_copy, a.uri_list, a.property);
-        let list = if property == x11::NONE {
+        // Only the answer in our own property (`NONE`: the source could not give it).
+        let list = if property != prop {
             None
         } else {
             let p = self.view.conn.get_property(win, prop, x11::ANY_PROPERTY_TYPE, MAX_DROP_LIST, true)?;
@@ -1810,14 +1894,29 @@ impl Ui {
             self.shared.toast("the dropped files could not be read (too many at once?)".into());
             return Ok(());
         };
-        let (paths, refused) = dropped_files(&list);
+        let (mut paths, refused) = dropped_files(&list);
         if refused > 0 {
             self.shared.toast(format!("{refused} dropped item(s) are not files on this computer"));
         }
-        if !paths.is_empty() {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let cut = paths.len() > MAX_BATCH;
+        paths.truncate(MAX_BATCH);
+        let question = drop_question(&paths, cut);
+        let until = Instant::now() + ASK_FOR;
+        self.pending = Some((paths, Instant::now()));
+        self.shared.notes(|n| n.ask = Some((question, until)));
+        Ok(())
+    }
+
+    /// Enter (`send`) or Esc pressed while dropped files wait.
+    fn answer_drop(&mut self, send: bool) {
+        let Some((paths, since)) = self.pending.take() else { return };
+        self.shared.notes(|n| n.ask = None);
+        if send && since.elapsed() < ASK_FOR {
             queue_upload(&self.shared, paths);
         }
-        Ok(())
     }
 
     fn xdnd_send(&mut self, to: u32, kind: u32, data: [u32; 5]) -> Result<()> {
@@ -1975,6 +2074,8 @@ pub fn run(target: &str, mut opts: ViewerOptions, psk: Secret<32>) -> Result<()>
 
     let wake = Wake::new()?;
     let shared = Arc::new(Shared::new(w, h, wake.waker()?));
+    // The first Ctrl+Alt+Q goes on from the quality asked for.
+    shared.quality.store(opts.quality, Ordering::SeqCst);
     *shared.opts.lock().unwrap() = opts;
 
     let clip = if clipboard && flags & F_CLIPBOARD != 0 {
@@ -2125,8 +2226,35 @@ mod tests {
         assert_eq!(n.current(now + TOAST), None);
         n.progress = Some("sending a.txt (5 %)".into());
         assert_eq!(n.current(now), Some("sending a.txt (5 %)"));
+        // A question shows before progress, until it runs out.
+        n.ask = Some(("send a.txt to the host? Enter: send, Esc: do not".into(), now + ASK_FOR));
+        assert!(n.current(now).is_some_and(|t| t.starts_with("send a.txt")));
+        assert_eq!(n.changes_in(now), Some(TOAST), "the toast runs out first");
+        assert_eq!(n.current(now + ASK_FOR), Some("sending a.txt (5 %)"));
         n.link = Some(reconnect_note("timed out"));
         assert_eq!(n.current(now), Some("reconnecting (timed out)..."));
+    }
+
+    #[test]
+    fn digits_are_hotkeys_only_for_monitors_the_host_has() {
+        assert_eq!(local_hotkey(KEY_1, 1), None, "one monitor: typed on the host");
+        assert_eq!(local_hotkey(KEY_0, 1), None);
+        assert_eq!(local_hotkey(KEY_1, 3), Some(Hotkey::Monitor(0)));
+        assert_eq!(local_hotkey(KEY_1 + 2, 3), Some(Hotkey::Monitor(2)));
+        assert_eq!(local_hotkey(KEY_1 + 3, 3), None, "no fourth monitor");
+        assert_eq!(local_hotkey(KEY_0, 3), Some(Hotkey::Monitor(MONITOR_ALL)));
+        // The others do not depend on the monitors.
+        assert_eq!(local_hotkey(KEY_P, 1), Some(Hotkey::GetFiles));
+        assert_eq!(local_hotkey(KEY_ENTER, 1), Some(Hotkey::FullScreen));
+    }
+
+    #[test]
+    fn a_drop_asks_first() {
+        let paths: Vec<PathBuf> = ["/tmp/a\x1b[2Jb.txt", "/tmp/c", "/tmp/d"].iter().map(PathBuf::from).collect();
+        let q = drop_question(&paths, false);
+        assert_eq!(q, "send a?[2Jb.txt (+2 more) to the host? Enter: send, Esc: do not");
+        assert!(drop_question(&paths[..1], false).starts_with("send a?[2Jb.txt to the host?"));
+        assert!(drop_question(&paths, true).contains("the first 1000"));
     }
 
     #[test]
@@ -2283,13 +2411,34 @@ mod tests {
         assert_eq!(answer(&mut ui, &mut src, list.as_bytes()), (finished, [target, 0, 0, 0, 0]));
         assert!(drain_messages(&rx).is_empty());
 
-        // With files: accepted, read, finished, and the local file sent.
+        // With files: accepted, read and finished, then sent once Enter is pressed here (Esc
+        // first: nothing).
         shared.flags.store(F_FILES, Ordering::SeqCst);
-        send(&mut src, enter, [source, XDND_VERSION << 24, uri_list, 0, 0]);
-        send(&mut src, position, [source, 0, 0, 0, copy]);
-        assert_eq!(answer(&mut ui, &mut src, list.as_bytes()), (status, [target, 3, 0, 0, copy]));
-        send(&mut src, drop_, [source, 0, 0, 0, 0]);
-        assert_eq!(answer(&mut ui, &mut src, list.as_bytes()), (finished, [target, 1, copy, 0, 0]));
+        ui.view.conn.set_input_focus(ui.view.win).unwrap();
+        ui.view.conn.sync().unwrap();
+        let mut inj = Injector::on(t.clone());
+        let (enter_key, esc_key) = ((0x0d, 0x1c), (0x1b, 0x01));
+        let drop_files = |ui: &mut Ui, src: &mut Conn| {
+            send(src, enter, [source, XDND_VERSION << 24, uri_list, 0, 0]);
+            send(src, position, [source, 0, 0, 0, copy]);
+            assert_eq!(answer(ui, src, list.as_bytes()), (status, [target, 3, 0, 0, copy]));
+            send(src, drop_, [source, 0, 0, 0, 0]);
+            assert_eq!(answer(ui, src, list.as_bytes()), (finished, [target, 1, copy, 0, 0]));
+            assert!(ui.pending.is_some());
+            assert!(shared.notes.lock().unwrap().ask.as_ref().is_some_and(|(q, _)| q.starts_with("send drop me.txt to the host?")));
+        };
+        drop_files(&mut ui, &mut src);
+        for flags in [0, KEY_UP] {
+            inj.handle(&ClientMsg::Key { vk: esc_key.0, scan: esc_key.1, flags });
+        }
+        pump_until(&mut ui, |ui| ui.pending.is_none());
+        std::thread::sleep(Duration::from_millis(100));
+        ui.pump().unwrap();
+        assert!(drain_messages(&rx).iter().all(|m| !matches!(m, ClientMsg::FileBegin { .. } | ClientMsg::Key { .. })), "Esc: nothing sent, the key neither");
+        drop_files(&mut ui, &mut src);
+        for flags in [0, KEY_UP] {
+            inj.handle(&ClientMsg::Key { vk: enter_key.0, scan: enter_key.1, flags });
+        }
         let mut got = Vec::new();
         pump_until(&mut ui, |_| {
             got.extend(drain_messages(&rx));
@@ -2308,11 +2457,10 @@ mod tests {
         // The web link was not taken: said so.
         assert!(shared.notes.lock().unwrap().toast.as_ref().is_some_and(|(t, _)| t.contains("not files on this computer")));
 
+        assert!(!got.iter().any(|m| matches!(m, ClientMsg::Key { .. })), "Enter stayed here: {got:?}");
+
         // Ctrl+Alt+P asks for the host's files; neither P press nor release reaches the host.
         shared.notes(|n| *n = Notes::default());
-        ui.view.conn.set_input_focus(ui.view.win).unwrap();
-        ui.view.conn.sync().unwrap();
-        let mut inj = Injector::on(t.clone());
         let (ctrl, alt, p) = ((0xa2, 0x1d), (0xa4, 0x38), (0x50, 0x19));
         for ((vk, scan), flags) in [(ctrl, 0), (alt, 0), (p, 0), (p, KEY_UP), (alt, KEY_UP), (ctrl, KEY_UP)] {
             inj.handle(&ClientMsg::Key { vk, scan, flags });

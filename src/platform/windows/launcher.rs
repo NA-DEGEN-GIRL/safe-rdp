@@ -2080,6 +2080,9 @@ struct App {
     sharing: Cell<bool>,
     /// Set while the device list is being refilled (ignore its selection notifications).
     filling: Cell<bool>,
+    /// The host the options shown were last set for by picking it: picked again (the second
+    /// click of a double click), it keeps what the user ticked since.
+    options_for: RefCell<String>,
     last_focus: Cell<HWND>,
     st: RefCell<State>,
     notifier: Notifier,
@@ -2210,16 +2213,19 @@ const QR_TIMER: usize = 1;
 const QR_SHOW_MS: u32 = 60_000;
 /// Light modules around the code, as the standard asks.
 const QR_QUIET: usize = 4;
-/// Room for the code and, below it, the text (dips).
+/// Room for the code (dips); the text below it takes what it needs.
 const QR_AREA: i32 = 320;
-const QR_TEXT: i32 = 104;
 const QR_PAD: i32 = 16;
+/// Between the code and the text (dips).
+const QR_GAP: i32 = 8;
 
 /// The code on display; dropping it wipes its modules (`QrCode`'s `Drop`).
 struct QrWindow {
     hwnd: HWND,
     code: qr::QrCode,
     caption: String,
+    /// For the DPI of the monitor the window is on, which may not be the launcher's.
+    fonts: Fonts,
 }
 
 thread_local! {
@@ -2236,7 +2242,7 @@ fn close_qr() {
 
 /// Creates the code's window, owned by the launcher (it closes with it), hidden: it is shown
 /// only once Windows keeps it out of screenshots, screen recording and screen sharing.
-fn open_qr_window(owner: HWND, title: &str, modules: usize) -> crate::util::Result<HWND> {
+fn open_qr_window(owner: HWND, title: &str, modules: usize, caption: &str, korean: bool) -> crate::util::Result<(HWND, Fonts)> {
     let class = wide(QR_CLASS);
     let title = wide(title);
     unsafe {
@@ -2253,19 +2259,22 @@ fn open_qr_window(owner: HWND, title: &str, modules: usize) -> crate::util::Resu
         if RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
             return Err(crate::util::Error::last_os("RegisterClassExW"));
         }
-        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
         let dpi = GetDpiForWindow(owner).max(96);
-        let side = qr_module_px(QR_AREA, dpi, modules) * (modules + 2 * QR_QUIET) as i32;
-        let pad = mul_div(QR_PAD, dpi as i32, 96);
-        let mut r = RECT { left: 0, top: 0, right: side + 2 * pad, bottom: side + 2 * pad + mul_div(QR_TEXT, dpi as i32, 96) };
-        AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi);
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let mut fonts = Fonts::new(dpi, korean);
+        let (w, h) = qr_window_size(dpi, modules, caption, fonts.get(FontKind::Body));
         let mut o = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         GetWindowRect(owner, &mut o);
         let (x, y) = (o.left + (o.right - o.left - w) / 2, o.top + (o.bottom - o.top - h) / 2);
-        let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), style, x, y, w, h, owner, null_mut(), hinst, null());
+        let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), QR_STYLE, x, y, w, h, owner, null_mut(), hinst, null());
         if hwnd.is_null() {
             return Err(crate::util::Error::last_os("CreateWindowExW"));
+        }
+        // Placed on a monitor of another DPI than the launcher's: sized for that one.
+        let placed = GetDpiForWindow(hwnd).max(96);
+        if placed != dpi {
+            fonts = Fonts::new(placed, korean);
+            let (w, h) = qr_window_size(placed, modules, caption, fonts.get(FontKind::Body));
+            SetWindowPos(hwnd, null_mut(), 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
         }
         let mut affinity = 0;
         if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
@@ -2277,7 +2286,54 @@ fn open_qr_window(owner: HWND, title: &str, modules: usize) -> crate::util::Resu
             DestroyWindow(hwnd);
             return Err(crate::util::Error::msg("the window is not excluded from capture"));
         }
-        Ok(hwnd)
+        Ok((hwnd, fonts))
+    }
+}
+
+const QR_STYLE: WINDOW_STYLE = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+
+/// The code's window at `dpi`: the code with its quiet zone, and below it `caption` as many lines
+/// as it takes in `font` at the code's width.
+fn qr_window_size(dpi: u32, modules: usize, caption: &str, font: HFONT) -> (i32, i32) {
+    let side = qr_module_px(QR_AREA, dpi, modules) * (modules + 2 * QR_QUIET) as i32;
+    let pad = mul_div(QR_PAD, dpi as i32, 96);
+    let text = qr_caption_height(caption, font, side);
+    let mut r = RECT { left: 0, top: 0, right: side + 2 * pad, bottom: side + 2 * pad + mul_div(QR_GAP, dpi as i32, 96) + text };
+    unsafe { AdjustWindowRectExForDpi(&mut r, QR_STYLE, 0, 0, dpi) };
+    (r.right - r.left, r.bottom - r.top)
+}
+
+/// Height `caption` takes in `font`, wrapped at `width` pixels.
+fn qr_caption_height(caption: &str, font: HFONT, width: i32) -> i32 {
+    let w: Vec<u16> = caption.encode_utf16().collect();
+    let mut r = RECT { left: 0, top: 0, right: width, bottom: 0 };
+    unsafe {
+        let hdc = GetDC(null_mut());
+        if hdc.is_null() {
+            return 0;
+        }
+        let old = SelectObject(hdc, font);
+        DrawTextW(hdc, w.as_ptr(), w.len() as i32, &mut r, DT_CALCRECT | DT_WORDBREAK | DT_CENTER | DT_NOPREFIX);
+        SelectObject(hdc, old);
+        ReleaseDC(null_mut(), hdc);
+    }
+    r.bottom - r.top
+}
+
+/// Moved to a monitor of another DPI: fonts and size for that one, where Windows suggests.
+fn qr_dpi_changed(hwnd: HWND, dpi: u32, suggested: &RECT) {
+    let size = QR.with(|q| {
+        let mut q = q.borrow_mut();
+        let w = q.as_mut().filter(|w| w.hwnd == hwnd)?;
+        let korean = app().is_some_and(|a| a.korean);
+        w.fonts = Fonts::new(dpi.max(96), korean);
+        Some(qr_window_size(dpi.max(96), w.code.size(), &w.caption, w.fonts.get(FontKind::Body)))
+    });
+    if let Some((w, h)) = size {
+        unsafe {
+            SetWindowPos(hwnd, null_mut(), suggested.left, suggested.top, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+            InvalidateRect(hwnd, null(), 0);
+        }
     }
 }
 
@@ -2301,6 +2357,10 @@ unsafe extern "system" fn qr_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_TIMER if wp == QR_TIMER => {
                 DestroyWindow(hwnd);
+                Some(0)
+            }
+            WM_DPICHANGED => {
+                qr_dpi_changed(hwnd, loword(wp) as u32, &*(lp as *const RECT));
                 Some(0)
             }
             WM_DESTROY => {
@@ -2358,11 +2418,8 @@ fn paint_qr(hwnd: HWND) {
                     x += 1;
                 }
             }
-            if let Some(app) = app() {
-                let text = RECT { left: pad, top: pad + side + mul_div(8, dpi as i32, 96), right: cw - pad, bottom: ch - pad / 2 };
-                let font = app.fonts.borrow().get(FontKind::Body);
-                draw_text(hdc, &w.caption, &text, font, black, DT_WORDBREAK | DT_CENTER);
-            }
+            let text = RECT { left: (cw - side) / 2, top: pad + side + mul_div(QR_GAP, dpi as i32, 96), right: (cw + side) / 2, bottom: ch };
+            draw_text(hdc, &w.caption, &text, w.fonts.get(FontKind::Body), black, DT_WORDBREAK | DT_CENTER);
         });
         EndPaint(hwnd, &ps);
     }
@@ -2452,6 +2509,7 @@ fn run_window() -> crate::util::Result<()> {
         page: Cell::new(Page::Connect),
         sharing: Cell::new(false),
         filling: Cell::new(false),
+        options_for: RefCell::new(String::new()),
         last_focus: Cell::new(null_mut()),
         st: RefCell::new(State {
             banner: None,
@@ -2934,8 +2992,12 @@ impl App {
 
     fn set_page(&self, page: Page, focus: bool) {
         let old = self.page.replace(page);
-        if old == Page::Key && page != Page::Key && self.st.borrow().key_shown {
-            self.hide_key();
+        if old == Page::Key && page != Page::Key {
+            // Nothing of the key stays up once its tab is left: neither its text nor its code.
+            if self.st.borrow().key_shown {
+                self.hide_key();
+            }
+            close_qr();
         }
         // Batch the repaint (WM_SETREDRAW would also make a still-hidden window visible).
         let visible = unsafe { IsWindowVisible(self.hwnd) } != 0;
@@ -3303,7 +3365,12 @@ impl App {
             ID_IMPORT if clicked => self.import_key(),
             ID_COPY if clicked => self.copy_key(),
             ID_HIDE if clicked => self.hide_key(),
-            x if x as i32 == IDCANCEL && self.st.borrow().key_shown => self.hide_key(),
+            x if x as i32 == IDCANCEL => {
+                close_qr();
+                if self.st.borrow().key_shown {
+                    self.hide_key();
+                }
+            }
             _ => {}
         }
     }
@@ -3449,6 +3516,9 @@ impl App {
     /// A host was picked (`text`, or `device` of the list): the options it was last connected
     /// with, if any; else those ticked stay.
     fn apply_host_options(&self, text: &str, device: Option<&Device>) {
+        if std::mem::replace(&mut *self.options_for.borrow_mut(), text.to_string()) == text {
+            return;
+        }
         let o = host_options(&self.st.borrow().host_opts, text, device).cloned();
         if let Some(o) = o {
             self.apply_connect_options(&o);
@@ -3661,12 +3731,16 @@ impl App {
         };
         let stderr = child.stderr.take();
         let n = self.notifier.clone();
+        // Remembered (recent hosts, its options) under what was typed, or under the address of
+        // a device whose name cannot be kept as a host ("Beta box"): its options are found again
+        // through that device.
+        let entry = if valid_host(&typed) { typed } else { target.clone() };
         {
             let mut st = self.st.borrow_mut();
-            st.launched.retain(|(h, _)| !h.eq_ignore_ascii_case(&typed));
-            st.launched.push((typed.clone(), opts));
+            st.launched.retain(|(h, _)| !h.eq_ignore_ascii_case(&entry));
+            st.launched.push((entry.clone(), opts));
         }
-        let (host, entry) = (label.clone(), typed);
+        let host = label.clone();
         if !spawn_thread("viewer-watch", move || watch_viewer(child, stderr, host, entry, n)) {
             self.say(self.c.c_msg, &(t.launch_failed)("cannot start a thread"), Tone::Bad);
             return;
@@ -4437,9 +4511,9 @@ impl App {
             Some(a) => (t.qr_with_address)(&fp, a),
             None => (t.qr_no_address)(&fp),
         };
-        match open_qr_window(self.hwnd, t.qr_title, code.size()) {
-            Ok(hwnd) => {
-                QR.with(|q| *q.borrow_mut() = Some(QrWindow { hwnd, code, caption }));
+        match open_qr_window(self.hwnd, t.qr_title, code.size(), &caption, self.korean) {
+            Ok((hwnd, fonts)) => {
+                QR.with(|q| *q.borrow_mut() = Some(QrWindow { hwnd, code, caption, fonts }));
                 unsafe {
                     ShowWindow(hwnd, SW_SHOW);
                     SetTimer(hwnd, QR_TIMER, QR_SHOW_MS, None);

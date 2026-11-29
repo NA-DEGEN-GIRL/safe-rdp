@@ -40,6 +40,10 @@ public final class MainActivity extends Activity {
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         Native.load();
+        if (state != null && state.getString("draft") != null) {
+            draft = Host.fromIntent(new Intent().putExtra("host", state.getString("draft")));
+            draftIndex = state.containsKey("draftIndex") ? state.getInt("draftIndex") : null;
+        }
         // No other app's window over this one: a tap meant for it must not connect or delete.
         getWindow().setHideOverlayWindows(true);
         LinearLayout root = Ui.column(this);
@@ -185,6 +189,9 @@ public final class MainActivity extends Activity {
             hosts.remove(index);
             hosts.add(0, h);
             Host.save(this, hosts);
+            // Shown in the new order at once: the rows' indices are the saved ones (this list may
+            // stay in view, next to the session in split screen).
+            refresh();
         }
         Intent i = new Intent(this, SessionActivity.class);
         h.toIntent(i);
@@ -300,6 +307,20 @@ public final class MainActivity extends Activity {
             dialog.dismiss();
             startActivityForResult(new Intent(this, KeysActivity.class).putExtra("pick", true), PICK_KEY);
         });
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle out) {
+        super.onSaveInstanceState(out);
+        // A host's settings left open to import a key: back to them even if this screen was
+        // made anew meanwhile.
+        if (draft == null) return;
+        try {
+            out.putString("draft", draft.toJson().toString());
+            if (draftIndex != null) out.putInt("draftIndex", draftIndex);
+        } catch (org.json.JSONException e) {
+            // Lost then, as before.
+        }
     }
 
     @Override
