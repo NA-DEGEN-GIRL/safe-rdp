@@ -148,6 +148,10 @@ pub fn read_secret(prompt: &str) -> crate::util::Result<String> {
     use windows_sys::Win32::System::Console::*;
     unsafe {
         let h = GetStdHandle(STD_INPUT_HANDLE);
+        // A process started without one: nothing to make a `File` of.
+        if h.is_null() || h == windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE {
+            crate::bail!("there is no input to read from");
+        }
         let mut mode = 0;
         let console = GetConsoleMode(h, &mut mode) != 0;
         if console {

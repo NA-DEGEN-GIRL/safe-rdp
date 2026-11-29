@@ -321,7 +321,9 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void onEvent(byte[] e) {
-        if (recreating) return;
+        // Nor on a screen that is gone: one posted while `onDestroy` closed the session would
+        // have it listen to the clipboard again.
+        if (recreating || isDestroyed()) return;
         ByteBuffer b = ByteBuffer.wrap(e).order(ByteOrder.LITTLE_ENDIAN);
         int kind = b.get() & 0xff;
         switch (kind) {
