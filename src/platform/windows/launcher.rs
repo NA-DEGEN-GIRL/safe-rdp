@@ -20,6 +20,7 @@
 
 use super::{clipboard, keystore, service};
 use crate::keys;
+use crate::qr;
 use crate::proto::DEFAULT_PORT;
 use crate::tailscale::{self, Device, Problem};
 use crate::util::{wide, wipe};
@@ -117,6 +118,7 @@ const ID_IMPORT: u16 = 404;
 const ID_KEY_TEXT: u16 = 405;
 const ID_COPY: u16 = 406;
 const ID_HIDE: u16 = 407;
+const ID_QR: u16 = 408;
 
 /// `--quality` values in the order of the quality list ("" = the host's choice). Balanced
 /// comes last so that saved choices keep their indices.
@@ -242,6 +244,14 @@ struct Text {
     shown_title: &'static str,
     copy: &'static str,
     hide: &'static str,
+    show_qr: &'static str,
+    qr_title: &'static str,
+    /// Under the code: its key's fingerprint and the address it carries.
+    qr_with_address: fn(&str, &str) -> String,
+    /// The same for a code without an address.
+    qr_no_address: fn(&str) -> String,
+    /// Windows could not keep the code's window out of screenshots, so it was not shown.
+    qr_capture_failed: fn(&str) -> String,
     key_warning: &'static str,
     replace_confirm: &'static str,
     remove_confirm: &'static str,
@@ -402,6 +412,27 @@ static EN: Text = Text {
     shown_title: "Your key",
     copy: "Copy",
     hide: "Hide",
+    show_qr: "Show QR code",
+    qr_title: "safe-rdp key",
+    qr_with_address: |fp, a| {
+        format!(
+            "Scan it in the safe-rdp app (Keys → Scan QR code): it stores key {fp} and adds this PC ({a}) as a host. \
+             The code is the key: show it to your own phone only. It closes after a minute, or with Esc."
+        )
+    },
+    qr_no_address: |fp| {
+        format!(
+            "Scan it in the safe-rdp app (Keys → Scan QR code) to store key {fp}. This PC's Tailscale name is not known \
+             yet, so you enter it in the app. The code is the key: show it to your own phone only. It closes after a minute, \
+             or with Esc."
+        )
+    },
+    qr_capture_failed: |e| {
+        format!(
+            "The QR code is not shown: Windows could not keep its window out of screenshots and screen sharing ({e}). \
+             This needs Windows 10 version 2004 or later; use Show key instead."
+        )
+    },
     key_warning: "Enter it on your other PC (Key → Import). A copy is removed from the clipboard after one minute.",
     replace_confirm: "Replace the stored key?\n\nYour other PCs cannot connect to or from this PC until they have the new key. If this \
                       window is sharing this PC, sharing restarts with the new key and anyone connected is disconnected.",
@@ -567,6 +598,26 @@ static KO: Text = Text {
     shown_title: "보안 키",
     copy: "복사",
     hide: "숨기기",
+    show_qr: "QR 코드 보기",
+    qr_title: "safe-rdp 보안 키",
+    qr_with_address: |fp, a| {
+        format!(
+            "safe-rdp 앱(키 → QR 코드 스캔)으로 스캔하면 키 {fp}를 저장하고 이 PC({a})를 호스트로 추가합니다. 이 코드가 \
+             곧 키이므로 본인 휴대폰에만 보여 주세요. 1분 뒤 또는 Esc를 누르면 닫힙니다."
+        )
+    },
+    qr_no_address: |fp| {
+        format!(
+            "safe-rdp 앱(키 → QR 코드 스캔)으로 스캔하면 키 {fp}를 저장합니다. 이 PC의 Tailscale 이름을 아직 알 수 없어 \
+             앱에서 직접 입력해야 합니다. 이 코드가 곧 키이므로 본인 휴대폰에만 보여 주세요. 1분 뒤 또는 Esc를 누르면 닫힙니다."
+        )
+    },
+    qr_capture_failed: |e| {
+        format!(
+            "QR 코드를 표시하지 않았습니다. Windows가 이 창을 스크린샷과 화면 공유에서 제외하지 못했습니다({e}). Windows 10 \
+             2004 이상이 필요하니 '키 보기'를 사용하세요."
+        )
+    },
     key_warning: "다른 PC의 '보안 키 → 가져오기'에 입력하세요. 복사한 키는 1분 뒤 클립보드에서 지워집니다.",
     replace_confirm: "저장된 키를 바꿀까요?\n\n다른 PC에도 새 키를 넣기 전까지는 서로 접속할 수 없습니다. 이 창에서 공유 중이면 새 \
                       키로 공유를 다시 시작하며 접속한 사람의 연결이 끊어집니다.",
@@ -654,37 +705,123 @@ struct Settings {
     share: ShareOptions,
     /// Pass `--enable-sas` when installing the service.
     sas: bool,
+    /// The options each host was last connected with, most recent first (`remember_host`).
+    hosts: Vec<(String, ConnectOptions)>,
 }
+
+/// Hosts whose options are kept at most.
+const MAX_HOST_OPTIONS: usize = 32;
 
 enum Field<'a> {
     Flag(&'a mut bool),
     Choice(&'a mut usize, usize),
 }
 
-impl Settings {
-    fn fields(&mut self) -> [(&'static str, Field<'_>); 14] {
-        let (c, s) = (&mut self.connect, &mut self.share);
+impl Field<'_> {
+    /// Takes `v` if it is valid for this field.
+    fn set(&mut self, v: &str) {
+        match self {
+            Field::Flag(b) => match v {
+                "1" => **b = true,
+                "0" => **b = false,
+                _ => {}
+            },
+            Field::Choice(i, n) => {
+                if let Some(x) = v.parse::<usize>().ok().filter(|x| x < n) {
+                    **i = x;
+                }
+            }
+        }
+    }
+
+    fn value(&self) -> usize {
+        match self {
+            Field::Flag(b) => usize::from(**b),
+            Field::Choice(i, _) => **i,
+        }
+    }
+}
+
+impl ConnectOptions {
+    fn fields(&mut self) -> [(&'static str, Field<'_>); 8] {
         [
-            ("fullscreen", Field::Flag(&mut c.fullscreen)),
-            ("clipboard", Field::Flag(&mut c.clipboard)),
-            ("sound", Field::Flag(&mut c.audio)),
-            ("privacy", Field::Flag(&mut c.privacy)),
-            ("view_only", Field::Flag(&mut c.view_only)),
-            ("quality", Field::Choice(&mut c.quality, QUALITY_ARGS.len())),
-            ("scale", Field::Choice(&mut c.scale, 4)),
-            ("monitor", Field::Choice(&mut c.monitor, MONITOR_ARGS.len())),
+            ("fullscreen", Field::Flag(&mut self.fullscreen)),
+            ("clipboard", Field::Flag(&mut self.clipboard)),
+            ("sound", Field::Flag(&mut self.audio)),
+            ("privacy", Field::Flag(&mut self.privacy)),
+            ("view_only", Field::Flag(&mut self.view_only)),
+            ("quality", Field::Choice(&mut self.quality, QUALITY_ARGS.len())),
+            ("scale", Field::Choice(&mut self.scale, 4)),
+            ("monitor", Field::Choice(&mut self.monitor, MONITOR_ARGS.len())),
+        ]
+    }
+
+    /// `name=value` pairs joined by `sep`, as `parse_pairs` reads them back.
+    fn format_pairs(&self, sep: &str) -> String {
+        let mut copy = self.clone();
+        copy.fields().iter().map(|(name, f)| format!("{name}={}", f.value())).collect::<Vec<_>>().join(sep)
+    }
+}
+
+/// A host's line: `host=<host>;fullscreen=0;clipboard=1;...`. Launchers before these lines
+/// ignore them, being of a key they do not know.
+fn parse_host_line(v: &str) -> Option<(String, ConnectOptions)> {
+    let mut parts = v.split(';');
+    let host = parts.next()?.trim();
+    if !valid_host(host) {
+        return None;
+    }
+    let mut o = ConnectOptions::default();
+    let mut fields = o.fields();
+    for p in parts {
+        let Some((k, v)) = p.split_once('=') else { continue };
+        if let Some((_, f)) = fields.iter_mut().find(|(name, _)| *name == k.trim()) {
+            f.set(v.trim());
+        }
+    }
+    Some((host.to_string(), o))
+}
+
+/// Keeps `o` as the options `host` was last connected with, putting it first.
+fn remember_host(hosts: &mut Vec<(String, ConnectOptions)>, host: &str, o: &ConnectOptions) {
+    if !valid_host(host) {
+        return;
+    }
+    hosts.retain(|(h, _)| !h.eq_ignore_ascii_case(host));
+    hosts.insert(0, (host.to_string(), o.clone()));
+    hosts.truncate(MAX_HOST_OPTIONS);
+}
+
+/// The options kept for the host the field names (`text`): for that very text, else for another
+/// name or address of `device`, the device it picks.
+fn host_options<'a>(hosts: &'a [(String, ConnectOptions)], text: &str, device: Option<&Device>) -> Option<&'a ConnectOptions> {
+    let text = text.trim();
+    hosts
+        .iter()
+        .find(|(h, _)| h.eq_ignore_ascii_case(text))
+        .or_else(|| hosts.iter().find(|(h, _)| device.is_some_and(|d| d.matches(h))))
+        .map(|(_, o)| o)
+}
+
+impl Settings {
+    fn fields(&mut self) -> Vec<(&'static str, Field<'_>)> {
+        let s = &mut self.share;
+        let mut f = Vec::from(self.connect.fields());
+        f.extend([
             ("share_control", Field::Flag(&mut s.control)),
             ("share_clipboard", Field::Flag(&mut s.clipboard)),
             ("share_files", Field::Flag(&mut s.files)),
             ("share_sound", Field::Flag(&mut s.audio)),
             ("share_privacy", Field::Flag(&mut s.privacy)),
             ("service_sas", Field::Flag(&mut self.sas)),
-        ]
+        ]);
+        f
     }
 
     /// Reads `key=value` lines; unknown keys and invalid values keep their defaults.
     fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
+        let mut hosts = Vec::new();
         let mut fields = s.fields();
         let mut version = 0;
         for line in text.lines() {
@@ -694,20 +831,21 @@ impl Settings {
                 version = v.parse().unwrap_or(0);
                 continue;
             }
-            match fields.iter_mut().find(|(name, _)| *name == k).map(|(_, f)| f) {
-                Some(Field::Flag(b)) => match v {
-                    "1" => **b = true,
-                    "0" => **b = false,
-                    _ => {}
-                },
-                Some(Field::Choice(i, n)) => {
-                    if let Some(x) = v.parse::<usize>().ok().filter(|x| x < n) {
-                        **i = x;
-                    }
+            if k == "host" {
+                if let Some((h, o)) = parse_host_line(v)
+                    && !hosts.iter().any(|(old, _): &(String, _)| old.eq_ignore_ascii_case(&h))
+                    && hosts.len() < MAX_HOST_OPTIONS
+                {
+                    hosts.push((h, o));
                 }
-                None => {}
+                continue;
+            }
+            if let Some((_, f)) = fields.iter_mut().find(|(name, _)| *name == k) {
+                f.set(v);
             }
         }
+        drop(fields);
+        s.hosts = hosts;
         if version < SETTINGS_VERSION {
             // Saved by a launcher that ticked them by default: back to off until the user opts in.
             let d = ConnectOptions::default();
@@ -720,11 +858,10 @@ impl Settings {
         let mut copy = self.clone();
         let mut out = format!("version={SETTINGS_VERSION}\n");
         for (name, f) in copy.fields() {
-            let v = match f {
-                Field::Flag(b) => usize::from(*b),
-                Field::Choice(i, _) => *i,
-            };
-            out.push_str(&format!("{name}={v}\n"));
+            out.push_str(&format!("{name}={}\n", f.value()));
+        }
+        for (h, o) in &self.hosts {
+            out.push_str(&format!("host={h};{}\n", o.format_pairs(";")));
         }
         out
     }
@@ -1530,6 +1667,11 @@ struct State {
     ts_busy: bool,
     ts_updated: Option<Instant>,
     recent: Vec<String>,
+    /// The options each host was last connected with (`Settings::hosts`).
+    host_opts: Vec<(String, ConnectOptions)>,
+    /// Viewers started and not connected yet: the host field's text and the options they got,
+    /// kept for that host once it connects.
+    launched: Vec<(String, ConnectOptions)>,
     host: Option<HostProc>,
     host_gen: u64,
     /// The key file as it was just before the running host read it (`read_key_file`).
@@ -1611,6 +1753,7 @@ struct Controls {
     k_about: HWND,
     k_create: HWND,
     k_show: HWND,
+    k_qr: HWND,
     k_remove: HWND,
     k_import_title: HWND,
     k_import_text: HWND,
@@ -1812,6 +1955,7 @@ fn create_controls(parent: HWND, t: &Text) -> (Controls, HashMap<usize, Tone>) {
     let k_about = b.para(t.key_about, Body, Tone::Muted);
     let k_create = b.drawn(t.create, ID_CREATE, Bold);
     let k_show = b.button(t.show, ID_SHOW);
+    let k_qr = b.button(t.show_qr, ID_QR);
     let k_remove = b.button(t.remove, ID_REMOVE);
     let k_import_title = b.label(t.import_title, Section, Tone::Normal);
     let k_import_text = b.edit(ID_IMPORT_TEXT, ES_PASSWORD as u32, t.import_cue, Body);
@@ -1900,6 +2044,7 @@ fn create_controls(parent: HWND, t: &Text) -> (Controls, HashMap<usize, Tone>) {
         k_about,
         k_create,
         k_show,
+        k_qr,
         k_remove,
         k_import_title,
         k_import_text,
@@ -2056,6 +2201,173 @@ fn set_secret_text(h: HWND, s: &str) {
     wipe_wide(&mut w);
 }
 
+// ---------------------------------------------------------------------------------------
+// The key's QR code (Key → Show QR code)
+
+const QR_CLASS: &str = "SafeRdpLauncherQr";
+const QR_TIMER: usize = 1;
+/// The code is the key: it does not stay on the screen.
+const QR_SHOW_MS: u32 = 60_000;
+/// Light modules around the code, as the standard asks.
+const QR_QUIET: usize = 4;
+/// Room for the code and, below it, the text (dips).
+const QR_AREA: i32 = 320;
+const QR_TEXT: i32 = 104;
+const QR_PAD: i32 = 16;
+
+/// The code on display; dropping it wipes its modules (`QrCode`'s `Drop`).
+struct QrWindow {
+    hwnd: HWND,
+    code: qr::QrCode,
+    caption: String,
+}
+
+thread_local! {
+    static QR: RefCell<Option<QrWindow>> = const { RefCell::new(None) };
+}
+
+fn close_qr() {
+    let hwnd = QR.with(|q| q.borrow().as_ref().map(|w| w.hwnd));
+    if let Some(h) = hwnd {
+        // `WM_DESTROY` drops it.
+        unsafe { DestroyWindow(h) };
+    }
+}
+
+/// Creates the code's window, owned by the launcher (it closes with it), hidden: it is shown
+/// only once Windows keeps it out of screenshots, screen recording and screen sharing.
+fn open_qr_window(owner: HWND, title: &str, modules: usize) -> crate::util::Result<HWND> {
+    let class = wide(QR_CLASS);
+    let title = wide(title);
+    unsafe {
+        let hinst = GetModuleHandleW(null());
+        let wc = WNDCLASSEXW {
+            cbSize: size_of::<WNDCLASSEXW>() as u32,
+            lpfnWndProc: Some(qr_proc),
+            hInstance: hinst,
+            hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            lpszClassName: class.as_ptr(),
+            ..std::mem::zeroed()
+        };
+        // Registered by the first code shown.
+        if RegisterClassExW(&wc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return Err(crate::util::Error::last_os("RegisterClassExW"));
+        }
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU;
+        let dpi = GetDpiForWindow(owner).max(96);
+        let side = qr_module_px(QR_AREA, dpi, modules) * (modules + 2 * QR_QUIET) as i32;
+        let pad = mul_div(QR_PAD, dpi as i32, 96);
+        let mut r = RECT { left: 0, top: 0, right: side + 2 * pad, bottom: side + 2 * pad + mul_div(QR_TEXT, dpi as i32, 96) };
+        AdjustWindowRectExForDpi(&mut r, style, 0, 0, dpi);
+        let (w, h) = (r.right - r.left, r.bottom - r.top);
+        let mut o = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+        GetWindowRect(owner, &mut o);
+        let (x, y) = (o.left + (o.right - o.left - w) / 2, o.top + (o.bottom - o.top - h) / 2);
+        let hwnd = CreateWindowExW(0, class.as_ptr(), title.as_ptr(), style, x, y, w, h, owner, null_mut(), hinst, null());
+        if hwnd.is_null() {
+            return Err(crate::util::Error::last_os("CreateWindowExW"));
+        }
+        let mut affinity = 0;
+        if SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) == 0 {
+            let e = crate::util::Error::last_os("SetWindowDisplayAffinity");
+            DestroyWindow(hwnd);
+            return Err(e);
+        }
+        if GetWindowDisplayAffinity(hwnd, &mut affinity) == 0 || affinity != WDA_EXCLUDEFROMCAPTURE {
+            DestroyWindow(hwnd);
+            return Err(crate::util::Error::msg("the window is not excluded from capture"));
+        }
+        Ok(hwnd)
+    }
+}
+
+/// Whole pixels per module for a code of `modules` (plus its quiet zone) within `area` dips:
+/// modules of uneven sizes would blur the code for the camera.
+fn qr_module_px(area: i32, dpi: u32, modules: usize) -> i32 {
+    (mul_div(area, dpi as i32, 96) / (modules + 2 * QR_QUIET) as i32).max(1)
+}
+
+unsafe extern "system" fn qr_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    let handled = std::panic::catch_unwind(|| unsafe {
+        match msg {
+            WM_ERASEBKGND => Some(1),
+            WM_PAINT => {
+                paint_qr(hwnd);
+                Some(0)
+            }
+            WM_KEYDOWN if [VK_ESCAPE, VK_RETURN, VK_SPACE].contains(&(wp as u16)) => {
+                DestroyWindow(hwnd);
+                Some(0)
+            }
+            WM_TIMER if wp == QR_TIMER => {
+                DestroyWindow(hwnd);
+                Some(0)
+            }
+            WM_DESTROY => {
+                QR.with(|q| {
+                    let mut q = q.borrow_mut();
+                    if q.as_ref().is_some_and(|w| w.hwnd == hwnd) {
+                        *q = None;
+                    }
+                });
+                Some(0)
+            }
+            _ => None,
+        }
+    });
+    match handled {
+        Ok(Some(r)) => r,
+        _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+    }
+}
+
+/// Black modules on white, whatever the theme: a camera reads the code that way round.
+fn paint_qr(hwnd: HWND) {
+    unsafe {
+        let mut ps: PAINTSTRUCT = std::mem::zeroed();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        let (cw, ch) = client_size(hwnd);
+        let (white, black) = (rgb(255, 255, 255), rgb(0, 0, 0));
+        fill(hdc, &RECT { left: 0, top: 0, right: cw, bottom: ch }, white);
+        QR.with(|q| {
+            let q = q.borrow();
+            let Some(w) = q.as_ref() else { return };
+            let dpi = GetDpiForWindow(hwnd).max(96);
+            let size = w.code.size();
+            let m = qr_module_px(QR_AREA, dpi, size);
+            let pad = mul_div(QR_PAD, dpi as i32, 96);
+            let side = m * (size + 2 * QR_QUIET) as i32;
+            let (x0, y0) = ((cw - side) / 2 + m * QR_QUIET as i32, pad + m * QR_QUIET as i32);
+            for y in 0..size {
+                // A rectangle per run of dark modules.
+                let mut x = 0;
+                while x < size {
+                    let start = x;
+                    while x < size && w.code.dark(x, y) {
+                        x += 1;
+                    }
+                    if x > start {
+                        let r = RECT {
+                            left: x0 + m * start as i32,
+                            top: y0 + m * y as i32,
+                            right: x0 + m * x as i32,
+                            bottom: y0 + m * (y as i32 + 1),
+                        };
+                        fill(hdc, &r, black);
+                    }
+                    x += 1;
+                }
+            }
+            if let Some(app) = app() {
+                let text = RECT { left: pad, top: pad + side + mul_div(8, dpi as i32, 96), right: cw - pad, bottom: ch - pad / 2 };
+                let font = app.fonts.borrow().get(FontKind::Body);
+                draw_text(hdc, &w.caption, &text, font, black, DT_WORDBREAK | DT_CENTER);
+            }
+        });
+        EndPaint(hwnd, &ps);
+    }
+}
+
 fn load_icon(dpi: u32, metric: SYSTEM_METRICS_INDEX) -> HICON {
     unsafe {
         let size = GetSystemMetricsForDpi(metric, dpi);
@@ -2151,6 +2463,8 @@ fn run_window() -> crate::util::Result<()> {
             ts_busy: false,
             ts_updated: None,
             recent: Vec::new(),
+            host_opts: Vec::new(),
+            launched: Vec::new(),
             host: None,
             host_gen: 0,
             host_key: None,
@@ -2472,14 +2786,24 @@ impl App {
         }
     }
 
-    /// Keyboard shortcuts: Ctrl+Tab / Ctrl+Shift+Tab switch sections, F5 refreshes.
+    /// Keyboard shortcuts: Ctrl+Tab / Ctrl+Shift+Tab switch sections, F5 refreshes, Delete in
+    /// the open list of recent hosts takes the highlighted one off.
     fn pre_translate(&self, msg: &MSG) -> bool {
         if msg.message != WM_KEYDOWN {
             return false;
         }
         let ctrl = unsafe { GetKeyState(VK_CONTROL as i32) } < 0;
         let shift = unsafe { GetKeyState(VK_SHIFT as i32) } < 0;
+        let host = self.c.c_host;
         match msg.wParam as u16 {
+            VK_DELETE if (msg.hwnd == host || unsafe { GetParent(msg.hwnd) } == host) && unsafe { SendMessageW(host, CB_GETDROPPEDSTATE, 0, 0) } != 0 => {
+                let i = unsafe { SendMessageW(host, CB_GETCURSEL, 0, 0) };
+                if i < 0 {
+                    return false;
+                }
+                self.forget_recent(i as usize);
+                true
+            }
             VK_TAB if ctrl => {
                 let i = PAGES.iter().position(|p| *p == self.page.get()).unwrap_or(0);
                 let next = if shift { (i + PAGES.len() - 1) % PAGES.len() } else { (i + 1) % PAGES.len() };
@@ -2505,8 +2829,14 @@ impl App {
         if let Some(first) = recent.first() {
             set_text(self.c.c_host, first);
         }
-        self.st.borrow_mut().recent = recent;
+        {
+            let mut st = self.st.borrow_mut();
+            st.recent = recent;
+            st.host_opts = settings.hosts.clone();
+        }
         self.fill_recent();
+        // The host filled in, with what it was last connected with.
+        self.apply_host_options(&get_text(self.c.c_host), None);
 
         let key = key_state();
         {
@@ -2794,8 +3124,11 @@ impl App {
         put(c.k_about, x, y, cw, about_h);
         y += about_h + 16;
         put(c.k_create, x, y, 180, 38);
-        put(c.k_show, x + 192, y + 2, 136, 34);
-        put(c.k_remove, x + 340, y + 2, 136, 34);
+        // Narrower where the window is: three buttons beside Create at the smallest width.
+        let bw = ((cw - 192) / 3 - 12).min(136);
+        for (i, &hh) in [c.k_show, c.k_qr, c.k_remove].iter().enumerate() {
+            put(hh, x + 192 + (bw + 12) * i as i32, y + 2, bw, 34);
+        }
         y += 56;
         put(c.k_import_title, x, y, cw, 24);
         y += 30;
@@ -2953,12 +3286,19 @@ impl App {
         match id {
             _ if (ID_NAV..ID_NAV + 3).contains(&id) && clicked => self.set_page(PAGES[(id - ID_NAV) as usize], false),
             ID_REFRESH if clicked => self.refresh_devices(),
+            ID_HOST if code == CBN_SELCHANGE => {
+                let i = unsafe { SendMessageW(self.c.c_host, CB_GETCURSEL, 0, 0) };
+                if i >= 0 {
+                    self.recent_selected(i as usize);
+                }
+            }
             ID_CONNECT if clicked => self.connect(),
             ID_SHARE if clicked => self.toggle_sharing(),
             ID_INSTALL if clicked => self.service_op(true),
             ID_UNINSTALL if clicked => self.service_op(false),
             ID_CREATE if clicked => self.create_key(),
             ID_SHOW if clicked => self.show_stored_key(),
+            ID_QR if clicked => self.show_qr(),
             ID_REMOVE if clicked => self.remove_key(),
             ID_IMPORT if clicked => self.import_key(),
             ID_COPY if clicked => self.copy_key(),
@@ -3096,15 +3436,28 @@ impl App {
         }
     }
 
-    fn apply_settings(&self, s: &Settings) {
+    fn apply_connect_options(&self, o: &ConnectOptions) {
         let c = &self.c;
-        let o = &s.connect;
         for (h, on) in c.connect_options().iter().zip([o.fullscreen, o.clipboard, o.audio, o.privacy, o.view_only]) {
             set_checked(*h, on);
         }
         select(c.c_quality, o.quality);
         select(c.c_scale, o.scale);
         select(c.c_monitor, o.monitor);
+    }
+
+    /// A host was picked (`text`, or `device` of the list): the options it was last connected
+    /// with, if any; else those ticked stay.
+    fn apply_host_options(&self, text: &str, device: Option<&Device>) {
+        let o = host_options(&self.st.borrow().host_opts, text, device).cloned();
+        if let Some(o) = o {
+            self.apply_connect_options(&o);
+        }
+    }
+
+    fn apply_settings(&self, s: &Settings) {
+        let c = &self.c;
+        self.apply_connect_options(&s.connect);
         let o = &s.share;
         for (h, on) in c.share_options().iter().zip([o.control, o.clipboard, o.files, o.audio, o.privacy]) {
             set_checked(*h, on);
@@ -3113,7 +3466,8 @@ impl App {
     }
 
     fn save_settings(&self) {
-        let s = Settings { connect: self.connect_options(), share: self.share_options(), sas: is_checked(self.c.s_sas) };
+        let hosts = self.st.borrow().host_opts.clone();
+        let s = Settings { connect: self.connect_options(), share: self.share_options(), sas: is_checked(self.c.s_sas), hosts };
         write_data_file("launcher.txt", &s.format());
     }
 
@@ -3239,13 +3593,41 @@ impl App {
     }
 
     fn device_selected(&self, index: i32) {
-        let text = {
+        let picked = {
             let st = self.st.borrow();
-            picked_text(&st.devices, st.me.as_ref(), index.max(0) as usize)
+            let i = index.max(0) as usize;
+            picked_text(&st.devices, st.me.as_ref(), i).zip(st.devices.get(i).cloned())
         };
-        if let Some(text) = text {
+        if let Some((text, device)) = picked {
             set_text(self.c.c_host, &text);
+            self.apply_host_options(&text, Some(&device));
         }
+    }
+
+    /// Recent host `i` was picked from the host field's list.
+    fn recent_selected(&self, i: usize) {
+        let picked = {
+            let st = self.st.borrow();
+            st.recent.get(i).map(|h| (h.clone(), st.devices.iter().chain(st.me.iter()).find(|d| d.matches(h)).cloned()))
+        };
+        if let Some((text, device)) = picked {
+            self.apply_host_options(&text, device.as_ref());
+        }
+    }
+
+    /// Takes recent host `i` off the list, and the options kept for it.
+    fn forget_recent(&self, i: usize) {
+        {
+            let mut st = self.st.borrow_mut();
+            if i >= st.recent.len() {
+                return;
+            }
+            let host = st.recent.remove(i);
+            st.host_opts.retain(|(h, _)| !h.eq_ignore_ascii_case(&host));
+            write_data_file("recent.txt", &(st.recent.join("\n") + if st.recent.is_empty() { "" } else { "\n" }));
+        }
+        unsafe { SendMessageW(self.c.c_host, CB_DELETESTRING, i, 0) };
+        self.save_settings();
     }
 
     fn connect(&self) {
@@ -3268,7 +3650,8 @@ impl App {
             unsafe { SetFocus(self.c.c_host) };
             return;
         };
-        let args = viewer_args(&target, &self.connect_options());
+        let opts = self.connect_options();
+        let args = viewer_args(&target, &opts);
         let mut child = match spawn_self(&args, false) {
             Ok(c) => c,
             Err(e) => {
@@ -3278,6 +3661,11 @@ impl App {
         };
         let stderr = child.stderr.take();
         let n = self.notifier.clone();
+        {
+            let mut st = self.st.borrow_mut();
+            st.launched.retain(|(h, _)| !h.eq_ignore_ascii_case(&typed));
+            st.launched.push((typed.clone(), opts));
+        }
         let (host, entry) = (label.clone(), typed);
         if !spawn_thread("viewer-watch", move || watch_viewer(child, stderr, host, entry, n)) {
             self.say(self.c.c_msg, &(t.launch_failed)("cannot start a thread"), Tone::Bad);
@@ -3297,11 +3685,20 @@ impl App {
                     let mut st = self.st.borrow_mut();
                     add_recent(&mut st.recent, entry);
                     write_data_file("recent.txt", &(st.recent.join("\n") + "\n"));
+                    if let Some(i) = st.launched.iter().position(|(h, _)| h.eq_ignore_ascii_case(entry)) {
+                        let (_, o) = st.launched.remove(i);
+                        remember_host(&mut st.host_opts, entry, &o);
+                    }
                 }
                 self.fill_recent();
+                self.save_settings();
             }
-            ViewerUpdate::Exited { error: None, .. } => self.say(self.c.c_msg, &(t.ended)(host), Tone::Muted),
+            ViewerUpdate::Exited { error: None, .. } => {
+                self.forget_launched(entry);
+                self.say(self.c.c_msg, &(t.ended)(host), Tone::Muted)
+            }
             ViewerUpdate::Exited { connected, error: Some(e) } => {
+                self.forget_launched(entry);
                 let reason = if e.is_empty() { t.viewer_crashed } else { tidy_error(&e) };
                 if connected {
                     self.say(self.c.c_msg, &(t.lost)(host, reason), Tone::Warn);
@@ -3312,6 +3709,10 @@ impl App {
                 }
             }
         }
+    }
+
+    fn forget_launched(&self, entry: &str) {
+        self.st.borrow_mut().launched.retain(|(h, _)| !h.eq_ignore_ascii_case(entry));
     }
 
     // ----- Share
@@ -3435,6 +3836,8 @@ impl App {
     /// elsewhere. A host keeps the key it started with, so the one this window runs is stopped,
     /// and started again with the new key once it has exited. True if sharing restarts or stopped.
     fn key_replaced(&self, present: bool) -> bool {
+        // A code on display is no longer the stored key's.
+        close_qr();
         let (running, restarts) = {
             let mut st = self.st.borrow_mut();
             let running = st.host.is_some().then_some(st.host_gen);
@@ -3863,6 +4266,10 @@ impl App {
             },
         );
         enable(self.c.k_show, key == KeyState::Present);
+        enable(self.c.k_qr, key == KeyState::Present);
+        if key != KeyState::Present {
+            close_qr();
+        }
         enable(self.c.k_remove, key != KeyState::Missing);
         self.apply_visibility();
         self.layout();
@@ -4003,6 +4410,44 @@ impl App {
         self.apply_visibility();
         self.layout();
         unsafe { InvalidateRect(self.hwnd, null(), 1) };
+    }
+
+    /// Shows the key, and where this PC is reached when Tailscale has said, as a QR code for the
+    /// Android app, in a window kept out of screenshots and screen sharing.
+    fn show_qr(&self) {
+        let t = self.t;
+        close_qr();
+        let port = std::env::var("SAFE_RDP_LAUNCHER_PORT").ok();
+        let port = sharing_overrides(None, port.as_deref()).ok().and_then(|(_, p)| p).unwrap_or(DEFAULT_PORT);
+        let address = self.st.borrow().me.as_ref().and_then(|d| d.pairing_address(port));
+        let k = match keystore::load_user_key() {
+            Ok(k) => k,
+            Err(e) => return self.key_message(&(t.key_failed)(&e.to_string()), Tone::Bad),
+        };
+        let fp = keys::fingerprint(&k);
+        let mut text = keys::pairing_text(&k, address.as_deref());
+        drop(k);
+        let code = qr::encode(text.as_bytes(), qr::Ecc::M);
+        wipe_string(&mut text);
+        let code = match code {
+            Ok(c) => c,
+            Err(e) => return self.key_message(&(t.key_failed)(&e.to_string()), Tone::Bad),
+        };
+        let caption = match &address {
+            Some(a) => (t.qr_with_address)(&fp, a),
+            None => (t.qr_no_address)(&fp),
+        };
+        match open_qr_window(self.hwnd, t.qr_title, code.size()) {
+            Ok(hwnd) => {
+                QR.with(|q| *q.borrow_mut() = Some(QrWindow { hwnd, code, caption }));
+                unsafe {
+                    ShowWindow(hwnd, SW_SHOW);
+                    SetTimer(hwnd, QR_TIMER, QR_SHOW_MS, None);
+                }
+                self.key_message("", Tone::Muted);
+            }
+            Err(e) => self.key_message(&(t.qr_capture_failed)(&e.to_string()), Tone::Bad),
+        }
     }
 
     fn copy_key(&self) {
@@ -4238,6 +4683,52 @@ mod tests {
         assert!(s.connect.clipboard && s.connect.audio);
         assert!(Settings::parse(&format!("version=3\n{old}")).connect.clipboard);
         assert!(d.format().starts_with("version=2\n"));
+    }
+
+    #[test]
+    fn each_host_keeps_its_options() {
+        let mut s = Settings::default();
+        s.connect.fullscreen = true;
+        let mut view = ConnectOptions { view_only: true, quality: 2, scale: 1, monitor: 5, ..Default::default() };
+        remember_host(&mut s.hosts, "office", &view);
+        let work = ConnectOptions { clipboard: true, audio: true, ..Default::default() };
+        remember_host(&mut s.hosts, "100.64.0.9:47301", &work);
+        let text = s.format();
+        assert!(text.contains("host=office;fullscreen=0;clipboard=0;sound=0;privacy=0;view_only=1;quality=2;scale=1;monitor=5\n"), "{text}");
+        let back = Settings::parse(&text);
+        assert_eq!(back, s);
+        assert_eq!(back.hosts[0].0, "100.64.0.9:47301", "most recent first");
+        // Picked again by another spelling, or as the device it names.
+        assert_eq!(host_options(&back.hosts, " OFFICE ", None), Some(&view));
+        let d = dev("office", "100.64.0.3");
+        assert_eq!(host_options(&back.hosts, "100.64.0.3", Some(&d)), Some(&view));
+        assert_eq!(host_options(&back.hosts, "elsewhere", None), None);
+        // Used again: first, and with what it was used with this time.
+        view.fullscreen = true;
+        remember_host(&mut s.hosts, "Office", &view);
+        assert_eq!(s.hosts.len(), 2);
+        assert_eq!(s.hosts[0], ("Office".to_string(), view));
+        for i in 0..40 {
+            remember_host(&mut s.hosts, &format!("pc{i}"), &work);
+        }
+        assert_eq!(s.hosts.len(), MAX_HOST_OPTIONS);
+        assert_eq!(Settings::parse(&s.format()).hosts.len(), MAX_HOST_OPTIONS);
+        remember_host(&mut s.hosts, "-bad", &work);
+        assert_eq!(s.hosts[0].0, "pc39");
+    }
+
+    #[test]
+    fn host_lines_are_read_with_care() {
+        // A file from before these lines loads as it did; garbage in one is ignored.
+        let old = "version=2\nfullscreen=1\nclipboard=1\n";
+        assert!(Settings::parse(old).hosts.is_empty());
+        let s = Settings::parse(
+            "host=pc;quality=9;scale=2;view_only=yes;privacy=1;junk\nhost=-x;view_only=1\nhost=\nhost=PC;fullscreen=1\nhost=b c\n",
+        );
+        let want = ConnectOptions { scale: 2, privacy: true, ..Default::default() };
+        assert_eq!(s.hosts, vec![("pc".to_string(), want)], "first of a name wins; invalid names are dropped");
+        // Old settings and the global defaults are untouched by them.
+        assert_eq!(s.connect, ConnectOptions::default());
     }
 
     #[test]

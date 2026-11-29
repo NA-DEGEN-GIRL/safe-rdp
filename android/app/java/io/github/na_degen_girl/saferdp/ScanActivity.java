@@ -33,7 +33,8 @@ import java.util.List;
 /**
  * Reads a key's QR code (as `safe-rdp key qr` shows it) with the camera and stores the key. The
  * frames are decoded natively from the camera's buffers; nothing is saved, and the screen cannot
- * be captured while the code is in view.
+ * be captured while the code is in view. A pairing code also names its PC
+ * ({@code srdp1-...@host[:port]}): only that address, no key, goes back with the key's alias.
  *
  * Opening the camera and configuring its session complete later, on callbacks: each checks that
  * the screen is still in use (`paused`) and the camera still wanted, and closes what came too late.
@@ -258,9 +259,16 @@ public final class ScanActivity extends Activity implements SurfaceHolder.Callba
         final byte[] found = text;
         runOnUiThread(() -> {
             closeCamera();
+            int at = -1;
+            for (int i = 0; i < found.length && at < 0; i++) if (found[i] == '@') at = i;
+            String address = at < 0 ? null : KeysActivity.pairingAddress(found, at + 1);
+            byte[] key = at < 0 ? found : Arrays.copyOf(found, at);
+            if (at >= 0) Arrays.fill(found, (byte) 0);
             try {
-                String alias = KeysActivity.storeKey(found, getIntent().getBooleanExtra("auth", false));
-                setResult(RESULT_OK, new Intent().putExtra("alias", alias));
+                String alias = KeysActivity.storeKey(key, getIntent().getBooleanExtra("auth", false));
+                Intent result = new Intent().putExtra("alias", alias);
+                if (address != null) result.putExtra("address", address);
+                setResult(RESULT_OK, result);
                 finish();
             } catch (Exception e) {
                 fail(getString(R.string.import_failed) + ": " + Ui.why(e));

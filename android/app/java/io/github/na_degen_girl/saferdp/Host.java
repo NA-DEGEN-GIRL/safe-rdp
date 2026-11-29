@@ -93,6 +93,30 @@ final class Host {
         prefs(c).edit().putString("list", a.toString()).apply();
     }
 
+    /**
+     * A PC from a pairing QR code with the key just stored as {@code alias}: the host saved for its
+     * address gets that key, else the PC is added first in the list. True if it was added.
+     */
+    static boolean pair(Context c, String alias, String address) {
+        List<Host> hosts = load(c);
+        for (Host h : hosts) {
+            if (h.address.equalsIgnoreCase(address)) {
+                h.key = alias;
+                save(c, hosts);
+                return false;
+            }
+        }
+        Host h = new Host();
+        h.address = address;
+        h.key = alias;
+        // A MagicDNS name's first label names the PC; an address stays the title as it is.
+        int dot = address.indexOf('.');
+        if (dot > 0 && !Character.isDigit(address.charAt(0)) && !address.startsWith("[")) h.name = address.substring(0, dot);
+        hosts.add(0, h);
+        save(c, hosts);
+        return true;
+    }
+
     /** App-wide settings. */
     static boolean allowCapture(Context c) {
         return prefs(c).getBoolean("allowCapture", false);
@@ -100,5 +124,23 @@ final class Host {
 
     static void setAllowCapture(Context c, boolean on) {
         prefs(c).edit().putBoolean("allowCapture", on).apply();
+    }
+
+    /** Where the session's bar handle sits along the top: 0 left, 1 right. */
+    static float handlePosition(Context c) {
+        return prefs(c).getFloat("handle", 0.5f);
+    }
+
+    static void setHandlePosition(Context c, float at) {
+        prefs(c).edit().putFloat("handle", Math.max(0f, Math.min(1f, at))).apply();
+    }
+
+    /** The app's keyboard split in two halves on a wide screen. */
+    static boolean splitKeyboard(Context c) {
+        return prefs(c).getBoolean("splitKeyboard", false);
+    }
+
+    static void setSplitKeyboard(Context c, boolean on) {
+        prefs(c).edit().putBoolean("splitKeyboard", on).apply();
     }
 }

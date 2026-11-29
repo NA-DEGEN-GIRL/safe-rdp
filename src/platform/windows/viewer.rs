@@ -5,6 +5,8 @@
 //! Hotkeys (handled locally, never forwarded):
 //!   Ctrl+Alt+Enter  toggle full screen
 //!   Ctrl+Alt+End    send Ctrl+Alt+Del to the host (service mode only)
+//!   Ctrl+Alt+1..9   show the host's monitor 1..9, Ctrl+Alt+0 all of them (a host with
+//!                   several monitors only; otherwise they go to the host)
 //!
 //! Threads: the UI thread owns the window, the chrome and `Ui` (thread-local). Each session
 //! has a writer thread draining its `OutQueue`, a reader thread (frames, clipboard, audio,
@@ -21,7 +23,7 @@ use crate::codec::{self, Rect};
 use crate::files;
 use crate::proto::*;
 use crate::util::{Error, Result, Secret, wide};
-use crate::viewer::{self as core, Connection, EndKind, Next, OutQueue, ViewerOptions};
+use crate::viewer::{self as core, Connection, EndKind, Next, OutQueue, Pull, ViewerOptions};
 use crate::{bail, log};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -68,12 +70,6 @@ const MOD_WIN: u8 = 4;
 const PING_EVERY: Duration = Duration::from_secs(2);
 /// Silence after which the bar warns that the host is not responding.
 const QUIET_WARN_MS: u64 = 6000;
-/// Files from the host are accepted only after asking for them: the first must start
-/// within this time of the click, each next one within this time of progress on the files
-/// accepted so far. So a host cannot push files nobody asked for.
-const PULL_WINDOW_MS: u64 = 30_000;
-/// Most files one click on "Get copied files" accepts (the host sends at most this many).
-const PULL_MAX_FILES: u32 = 1000;
 const MAX_DOWNLOADS: usize = 8;
 /// Events waiting for the UI thread beyond which host-driven ones (notices, settings,
 /// toasts) are dropped; notices and settings are merged into a queued one first.
@@ -142,6 +138,13 @@ struct App {
     local_keys: AtomicBool,
     buttons: AtomicU8,
     last_move: AtomicU32,
+    /// The host's monitors, for the monitor hotkeys (`hotkey`).
+    monitors: AtomicUsize,
+    /// The remote screen is shown 1:1 (`actual_rect`) rather than fitted to the window.
+    actual: AtomicBool,
+    /// How far the 1:1 picture is scrolled (`pan_for`).
+    pan_x: AtomicI32,
+    pan_y: AtomicI32,
     /// The live session; `None` while reconnecting.
     session: Mutex<Option<Arc<Session>>>,
     events: Mutex<VecDeque<Event>>,
@@ -352,57 +355,6 @@ impl Session {
     /// Not in a view-only session (the viewer's or the host's), which changes nothing on the host.
     fn files_allowed(&self) -> bool {
         self.flags & F_FILES != 0 && !self.view_only
-    }
-}
-
-/// Which files from the host the user asked for. A click on "Get copied files" lets the
-/// first file start within `PULL_WINDOW_MS`; after that only progress on files already
-/// accepted keeps the window open (a new file alone never does), for at most
-/// `PULL_MAX_FILES` files per click. The host sends one batch at a time, so a second click
-/// during a long batch must not cut the first one off.
-#[derive(Default)]
-struct Pull {
-    /// Number of the latest click (0: never asked).
-    request: u32,
-    /// New files are accepted while `now < until`; 0 means nothing was requested.
-    until: u64,
-    files_left: u32,
-    /// The click for which the user was last told that files came too late.
-    warned: u32,
-}
-
-impl Pull {
-    /// The user asked for the host's copied files at session time `now` (ms).
-    fn request(&mut self, now: u64) {
-        self.request = self.request.wrapping_add(1).max(1);
-        self.until = self.until.max(now + PULL_WINDOW_MS);
-        self.files_left = PULL_MAX_FILES;
-    }
-
-    /// The host starts a file: the request it is accepted for, or `None` if nobody asked.
-    fn begin(&mut self, now: u64) -> Option<u32> {
-        if self.until == 0 || now >= self.until || self.files_left == 0 {
-            return None;
-        }
-        self.files_left -= 1;
-        Some(self.request)
-    }
-
-    /// Data or the end of an accepted file arrived: the next file may follow.
-    fn progress(&mut self, now: u64) {
-        if self.until != 0 {
-            self.until = self.until.max(now + PULL_WINDOW_MS);
-        }
-    }
-
-    /// A file was refused: whether to tell the user (once per click, and only when they did
-    /// ask at some point, i.e. it came too late rather than unasked).
-    fn tell_refused(&mut self) -> bool {
-        if self.request == 0 || self.warned == self.request {
-            return false;
-        }
-        self.warned = self.request;
-        true
     }
 }
 
@@ -632,6 +584,10 @@ fn run_window(target: &str, mut opts: ViewerOptions, psk: Secret<32>) -> Result<
         local_keys: AtomicBool::new(false),
         buttons: AtomicU8::new(0),
         last_move: AtomicU32::new(u32::MAX),
+        monitors: AtomicUsize::new(0),
+        actual: AtomicBool::new(false),
+        pan_x: AtomicI32::new(0),
+        pan_y: AtomicI32::new(0),
         session: Mutex::new(None),
         events: Mutex::new(VecDeque::new()),
     };
@@ -1186,6 +1142,7 @@ impl Ui {
         // Shown in the title, the bar, toasts and message boxes: no bidi tricks, bounded.
         let host_name = toolbar::clean_text(&host_name, false, MAX_HOST_NAME);
         self.host = if host_name.is_empty() { self.target.clone() } else { host_name };
+        APP.get().unwrap().monitors.store(monitors.len(), Ordering::SeqCst);
         self.monitors = monitors;
         self.prefs.monitor = monitor;
         // The hello left the quality to a host that will not say which it uses (an earlier
@@ -1515,7 +1472,7 @@ impl Ui {
 
     fn on_command(&mut self, cmd: u16) -> After {
         let session = APP.get().unwrap().session();
-        let needs_session = !matches!(cmd, toolbar::CMD_FULLSCREEN | toolbar::CMD_DISCONNECT);
+        let needs_session = !matches!(cmd, toolbar::CMD_FULLSCREEN | toolbar::CMD_DISCONNECT | toolbar::CMD_VIEW_FIT | toolbar::CMD_VIEW_ACTUAL);
         if needs_session && session.is_none() {
             self.toasts.show(Tone::Warning, tr(Txt::NotConnected), "", None);
             return After::Nothing;
@@ -1538,6 +1495,7 @@ impl Ui {
                     }
                 }
             }
+            toolbar::CMD_VIEW_FIT | toolbar::CMD_VIEW_ACTUAL => set_actual_size(self.hwnd, cmd == toolbar::CMD_VIEW_ACTUAL),
             toolbar::CMD_SEND_FILES => return After::ChooseFiles,
             toolbar::CMD_GET_FILES => {
                 if let Some(s) = session.filter(|s| s.files_allowed()) {
@@ -1656,6 +1614,7 @@ impl Ui {
             },
             privacy: if self.view_only { Feature::Hidden } else { self.feature(F_PRIVACY, Some(SET_PRIVACY), self.prefs.privacy) },
             fullscreen: self.floating,
+            actual_size: APP.get().unwrap().actual.load(Ordering::SeqCst),
             ..BarModel::default()
         };
         match &session {
@@ -2024,14 +1983,72 @@ fn dest_rect(cw: i32, ch: i32, fw: i32, fh: i32) -> RECT {
     RECT { left: x, top: y, right: x + dw, bottom: y + dh }
 }
 
-/// Where the remote image goes in the client area: below the docked bar, letterboxed.
+/// Where the remote image goes in the client area: below the docked bar, letterboxed, or 1:1
+/// and scrolled as far as the pointer says (`App::actual`).
 fn image_rect(hwnd: HWND, fw: i32, fh: i32) -> RECT {
+    let app = APP.get().unwrap();
     let (cw, ch) = client_size(hwnd);
-    let top = APP.get().unwrap().top.load(Ordering::SeqCst).clamp(0, ch.max(0));
+    let top = app.top.load(Ordering::SeqCst).clamp(0, ch.max(0));
+    if app.actual.load(Ordering::SeqCst) {
+        let area = RECT { left: 0, top, right: cw, bottom: ch };
+        return actual_rect(&area, fw, fh, (app.pan_x.load(Ordering::SeqCst), app.pan_y.load(Ordering::SeqCst)));
+    }
     let mut d = dest_rect(cw, ch - top, fw, fh);
     d.top += top;
     d.bottom += top;
     d
+}
+
+/// A `fw`x`fh` image shown 1:1 in area `a`: centred along an axis where it fits, else scrolled
+/// `pan` pixels in (kept within the image).
+fn actual_rect(a: &RECT, fw: i32, fh: i32, pan: (i32, i32)) -> RECT {
+    let place = |lo: i32, hi: i32, len: i32, pan: i32| {
+        let room = hi - lo;
+        if len <= room { lo + (room - len) / 2 } else { lo - pan.clamp(0, len - room) }
+    };
+    let (x, y) = (place(a.left, a.right, fw, pan.0), place(a.top, a.bottom, fh, pan.1));
+    RECT { left: x, top: y, right: x + fw, bottom: y + fh }
+}
+
+/// How far to scroll a 1:1 image larger than area `a` for the pointer at `p`: as far along the
+/// image as the pointer is along the area, so the pointer at an edge shows that edge, and every
+/// point of the image can be reached without scroll bars. (It then points where it would in the
+/// fitted picture.)
+fn pan_for(a: &RECT, fw: i32, fh: i32, p: (i32, i32)) -> (i32, i32) {
+    let along = |lo: i32, hi: i32, len: i32, p: i32| {
+        let room = hi - lo;
+        if len <= room || room <= 1 { 0 } else { ((p - lo).clamp(0, room - 1) as i64 * (len - room) as i64 / (room - 1) as i64) as i32 }
+    };
+    (along(a.left, a.right, fw, p.0), along(a.top, a.bottom, fh, p.1))
+}
+
+/// Scrolls the 1:1 picture for the pointer at client point `p`; true if it moved.
+fn follow_pointer(hwnd: HWND, p: (i32, i32)) -> bool {
+    let app = APP.get().unwrap();
+    if !app.actual.load(Ordering::SeqCst) {
+        return false;
+    }
+    let (cw, ch) = client_size(hwnd);
+    let top = app.top.load(Ordering::SeqCst).clamp(0, ch.max(0));
+    let (fw, fh) = (app.fb_w.load(Ordering::SeqCst) as i32, app.fb_h.load(Ordering::SeqCst) as i32);
+    let (x, y) = pan_for(&RECT { left: 0, top, right: cw, bottom: ch }, fw, fh, p);
+    let moved = app.pan_x.swap(x, Ordering::SeqCst) != x;
+    app.pan_y.swap(y, Ordering::SeqCst) != y || moved
+}
+
+/// Shows the remote screen 1:1 (`on`) or fitted to the window.
+fn set_actual_size(hwnd: HWND, on: bool) {
+    let app = APP.get().unwrap();
+    app.actual.store(on, Ordering::SeqCst);
+    if on {
+        let mut p = POINT { x: 0, y: 0 };
+        unsafe {
+            GetCursorPos(&mut p);
+            ScreenToClient(hwnd, &mut p);
+        }
+        follow_pointer(hwnd, (p.x, p.y));
+    }
+    unsafe { InvalidateRect(hwnd, null(), 0) };
 }
 
 /// Maps a client point to remote coordinates through destination rectangle `d`.
@@ -2198,6 +2215,8 @@ fn paint(hwnd: HWND) {
         let fb = app.ui_fb();
         let (fw, fh) = (fb.w as i32, fb.h as i32);
         let d = image_rect(hwnd, fw, fh);
+        // A 1:1 picture larger than the window stays below the docked bar.
+        IntersectClipRect(hdc, 0, top, cw, ch);
         let black = GetStockObject(BLACK_BRUSH);
         for r in [
             RECT { left: 0, top, right: cw, bottom: d.top },
@@ -2477,14 +2496,23 @@ fn on_key(app: &App, vk: u16, scan: u16, extended: bool, up: bool, hooked: bool)
         return true;
     }
     let session = app.session();
-    if !up && ctrl_alt && (vk == VK_RETURN || vk == VK_END) {
+    if let Some(key) = (!up && ctrl_alt).then(|| hotkey(vk, app.monitors.load(Ordering::SeqCst))).flatten() {
         lock(&app.swallowed).insert(vk);
-        if vk == VK_RETURN {
-            unsafe { PostMessageW(app.hwnd(), WM_APP_FULLSCREEN, 0, 0) };
-        } else if let Some(s) = session.as_ref().filter(|s| s.flags & F_SAS != 0 && !s.view_only) {
-            s.send(ClientMsg::Sas);
-        } else if let Some(s) = session.as_ref().filter(|s| !s.view_only) {
-            s.toast(Tone::Info, tr(Txt::SasDisabled).to_string(), String::new(), None);
+        match key {
+            Hotkey::FullScreen => unsafe {
+                PostMessageW(app.hwnd(), WM_APP_FULLSCREEN, 0, 0);
+            },
+            Hotkey::Sas => {
+                if let Some(s) = session.as_ref().filter(|s| s.flags & F_SAS != 0 && !s.view_only) {
+                    s.send(ClientMsg::Sas);
+                } else if let Some(s) = session.as_ref().filter(|s| !s.view_only) {
+                    s.toast(Tone::Info, tr(Txt::SasDisabled).to_string(), String::new(), None);
+                }
+            }
+            // As if picked from the bar's menu, which checks it against the monitors again.
+            Hotkey::Monitor(m) => unsafe {
+                PostMessageW(app.hwnd(), WM_COMMAND, (toolbar::CMD_MONITOR + m as u16) as WPARAM, 0);
+            },
         }
         return true;
     }
@@ -2527,6 +2555,34 @@ fn on_key(app: &App, vk: u16, scan: u16, extended: bool, up: bool, hooked: bool)
     s.send(ClientMsg::Key { vk, scan, flags });
     // A shared modifier goes on to the local system as well.
     !shared
+}
+
+/// What a Ctrl+Alt chord with `vk` does here rather than on the host.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hotkey {
+    FullScreen,
+    Sas,
+    /// `proto::SET_MONITOR`'s value.
+    Monitor(u8),
+}
+
+/// The local hotkey Ctrl+Alt+`vk` is, for a host with `monitors` monitors: Enter, End, and the
+/// digits (top row or keypad) while there is more than one monitor to choose from; a digit
+/// past the last monitor, or any with just one, goes to the host as it is.
+fn hotkey(vk: u16, monitors: usize) -> Option<Hotkey> {
+    let digit = match vk {
+        VK_RETURN => return Some(Hotkey::FullScreen),
+        VK_END => return Some(Hotkey::Sas),
+        0x30..=0x39 => vk - 0x30,
+        VK_NUMPAD0..=VK_NUMPAD9 => vk - VK_NUMPAD0,
+        _ => return None,
+    };
+    match digit {
+        _ if monitors < 2 => None,
+        0 => Some(Hotkey::Monitor(MONITOR_ALL)),
+        d if (d as usize) <= monitors => Some(Hotkey::Monitor(d as u8 - 1)),
+        _ => None,
+    }
 }
 
 /// A key event Windows made up itself rather than one from the keyboard. (A Unicode
@@ -2936,6 +2992,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             }
             WM_MOUSEMOVE => {
                 let (cx, cy) = point(lp);
+                if follow_pointer(hwnd, (cx, cy)) {
+                    InvalidateRect(hwnd, null(), 0);
+                }
                 if cy <= 2 && app.is_fullscreen() {
                     with_ui(|ui| {
                         if ui.bar.in_reveal_zone(cx, cy) {
@@ -3060,6 +3119,55 @@ mod tests {
     }
 
     #[test]
+    fn actual_size_scrolls_with_the_pointer() {
+        // A 1920x1080 screen in an 800x600 area below a 30 px bar.
+        let a = RECT { left: 0, top: 30, right: 800, bottom: 630 };
+        let at = |p: (i32, i32)| {
+            let d = actual_rect(&a, 1920, 1080, pan_for(&a, 1920, 1080, p));
+            assert_eq!((d.right - d.left, d.bottom - d.top), (1920, 1080), "1:1");
+            map_to_remote(&d, 1920, 1080, p.0, p.1)
+        };
+        // The pointer at an edge or corner of the area reaches the screen's.
+        assert_eq!(at((0, 30)), (0, 0));
+        assert_eq!(at((799, 629)), (1919, 1079));
+        assert_eq!(at((0, 629)), (0, 1079));
+        // In between, what it points at is where it would point in the fitted picture.
+        assert_eq!(at((400, 330)).0, 960);
+        // Beyond the area (a drag) it stays at the edge.
+        assert_eq!(pan_for(&a, 1920, 1080, (-50, 5000)), (0, 480));
+        // A smaller screen is centred and never scrolls.
+        assert_eq!(pan_for(&a, 640, 480, (799, 629)), (0, 0));
+        let d = actual_rect(&a, 640, 480, (500, 500));
+        assert_eq!((d.left, d.top, d.right, d.bottom), (80, 90, 720, 570));
+        // Wider than the area only: scrolls sideways, centred up and down.
+        let d = actual_rect(&a, 1000, 400, pan_for(&a, 1000, 400, (799, 0)));
+        assert_eq!((d.left, d.top), (-200, 130));
+        // A pan beyond the image (the screen shrank) is kept within it.
+        let d = actual_rect(&a, 1000, 700, (5000, 5000));
+        assert_eq!((d.left, d.top), (-200, -70));
+        assert_eq!(pan_for(&RECT { left: 0, top: 0, right: 1, bottom: 1 }, 100, 100, (0, 0)), (0, 0));
+    }
+
+    #[test]
+    fn local_hotkeys() {
+        assert_eq!(hotkey(VK_RETURN, 0), Some(Hotkey::FullScreen));
+        assert_eq!(hotkey(VK_END, 1), Some(Hotkey::Sas));
+        // Monitors by number, top row or keypad, only for a host with several.
+        assert_eq!(hotkey(0x31, 2), Some(Hotkey::Monitor(0)));
+        assert_eq!(hotkey(VK_NUMPAD2, 2), Some(Hotkey::Monitor(1)));
+        assert_eq!(hotkey(0x30, 3), Some(Hotkey::Monitor(MONITOR_ALL)));
+        assert_eq!(hotkey(VK_NUMPAD0, 2), Some(Hotkey::Monitor(MONITOR_ALL)));
+        assert_eq!(hotkey(0x39, 9), Some(Hotkey::Monitor(8)));
+        // Otherwise Ctrl+Alt+digit is the host's (AltGr characters on some layouts).
+        assert_eq!(hotkey(0x33, 2), None);
+        assert_eq!(hotkey(0x31, 1), None);
+        assert_eq!(hotkey(0x30, 1), None);
+        assert_eq!(hotkey(0x30, 0), None);
+        assert_eq!(hotkey(u16::from(b'A'), 4), None);
+        assert_eq!(hotkey(VK_F1, 4), None);
+    }
+
+    #[test]
     fn open_dialog_results() {
         let w = |s: &str| -> Vec<u16> { s.encode_utf16().collect() };
         let single = w("C:\\data\\report.pdf\0\0");
@@ -3180,64 +3288,6 @@ mod tests {
             rc.unnamed = true;
             assert!(!rc.failed(&refused(), true));
         }
-    }
-
-    #[test]
-    fn files_arrive_only_when_asked() {
-        let mut p = Pull::default();
-        // Nothing requested: refused even in the session's first millisecond, and no toast
-        // (nobody asked, so nothing was missed).
-        assert_eq!(p.begin(0), None);
-        assert_eq!(p.begin(5), None);
-        p.progress(5);
-        assert_eq!(p.begin(6), None);
-        assert!(!p.tell_refused());
-        p.request(1000);
-        p.begin(1000 + PULL_WINDOW_MS - 1).expect("first file within the window");
-        // A new file alone never keeps the window open...
-        assert_eq!(p.begin(1000 + PULL_WINDOW_MS), None);
-        // ...progress on an accepted file does.
-        p.progress(40_000);
-        assert!(p.begin(40_000 + PULL_WINDOW_MS - 1).is_some());
-        assert_eq!(p.begin(40_000 + PULL_WINDOW_MS), None);
-        // Too late after a request: told once per click.
-        assert!(p.tell_refused() && !p.tell_refused());
-        p.request(100_000);
-        assert!(p.tell_refused());
-    }
-
-    #[test]
-    fn a_second_click_does_not_cut_off_the_first_batch() {
-        // The host sends one batch at a time and answers a second click with a notice only.
-        let mut p = Pull::default();
-        p.request(0);
-        assert!(p.begin(10).is_some()); // a large file A
-        p.request(20_000); // clicked again while A is still arriving
-        for t in (20_000..200_000).step_by(10_000) {
-            p.progress(t); // A's data keeps coming
-        }
-        assert!(p.begin(200_001).is_some(), "B, the next file of the first batch, was refused");
-        // Long pulls keep going as long as data flows, with no overall time limit.
-        for t in (200_000..10_000_000).step_by(20_000) {
-            p.progress(t);
-        }
-        assert!(p.begin(10_000_001).is_some());
-    }
-
-    #[test]
-    fn one_click_accepts_a_bounded_pull() {
-        let mut p = Pull::default();
-        p.request(0);
-        for i in 0..PULL_MAX_FILES as u64 {
-            assert!(p.begin(i).is_some(), "file {i}");
-            p.progress(i);
-        }
-        assert_eq!(p.begin(PULL_MAX_FILES as u64), None);
-        // A new click starts a new budget.
-        p.request(2000);
-        assert!(p.begin(2001).is_some());
-        // Without progress the window closes again.
-        assert_eq!(p.begin(2000 + PULL_WINDOW_MS + 5_000), None);
     }
 
     #[test]

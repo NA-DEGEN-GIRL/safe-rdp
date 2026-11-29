@@ -33,11 +33,19 @@ final class Native {
 
     static final int OPT_VIEW_ONLY = 1, OPT_CLIPBOARD = 2, OPT_AUDIO = 4, OPT_PRIVACY = 8;
 
-    static native long open(byte[] target, byte[] alias, byte[] key, int options, int downscale, int quality, int monitor, boolean trackpad, float density);
+    /** {@code incoming}: the folder files from the host are received into, or null for none. */
+    static native long open(byte[] target, byte[] alias, byte[] key, int options, int downscale, int quality, int monitor, boolean trackpad, float density,
+            byte[] incoming);
 
     static native void surface(long s, Surface surface);
 
     static native void surfaceSize(long s, int width, int height);
+
+    /** The app's keyboard covers this many pixels at the bottom of the surface (0: none). */
+    static native void inset(long s, int pixels);
+
+    /** Sends the file open as {@code fd} under {@code name}; the session owns (and closes) the descriptor from now on. */
+    static native void sendFile(long s, int fd, byte[] name);
 
     /** kind: 0 down, 1 move, 2 up, 3 cancel. */
     static native void touch(long s, int kind, int id, float x, float y, long timeMs);
@@ -56,7 +64,7 @@ final class Native {
     static native void set(long s, int key, int value);
 
     static final int CMD_SAS = 1, CMD_REFRESH = 2, CMD_RELEASE_ALL = 3, CMD_PAUSE = 4, CMD_RESUME = 5, CMD_RESET_VIEW = 6,
-            CMD_TRACKPAD = 7, CMD_DIRECT = 8;
+            CMD_TRACKPAD = 7, CMD_DIRECT = 8, CMD_PULL = 9;
 
     static native void command(long s, int cmd);
 

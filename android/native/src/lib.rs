@@ -48,6 +48,10 @@ mod proto;
 #[cfg(target_os = "android")]
 #[path = "../../../src/viewer.rs"]
 mod viewer;
+#[cfg(target_os = "android")]
+#[path = "../../../src/files.rs"]
+#[allow(dead_code)] // the desktop's folders and the host's reserve
+mod files;
 
 #[path = "../../../src/platform/linux/keymap.rs"]
 #[allow(dead_code)] // the X11 parts

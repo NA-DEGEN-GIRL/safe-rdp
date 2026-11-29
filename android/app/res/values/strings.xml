@@ -9,7 +9,7 @@
     <string name="tailscale_missing">Install the Tailscale app and sign in to your tailnet.</string>
     <string name="add_host">Add host</string>
     <string name="keys">Keys</string>
-    <string name="no_hosts">No hosts yet. Add one by its MagicDNS name or Tailscale address.</string>
+    <string name="no_hosts">No hosts yet. Add one by its MagicDNS name or Tailscale address, or scan the QR code the PC shows (Windows launcher: Key tab, Show QR code).</string>
     <string name="key_fp">key %1$s</string>
     <string name="edit">Edit</string>
     <string name="delete">Delete</string>
@@ -35,7 +35,7 @@
     <string name="log">Log</string>
     <string name="self_test">Self-test</string>
 
-    <string name="keys_explained">Keys are kept in this phone\'s secure hardware (Android Keystore) and cannot be read back: only their fingerprint is shown. Copy a key (safe-rdp key show) or show it as a QR code (safe-rdp key qr) on the other machine.</string>
+    <string name="keys_explained">Keys are kept in this phone\'s secure hardware (Android Keystore) and cannot be read back: only their fingerprint is shown. Copy a key (safe-rdp key show) or show it as a QR code (the Windows launcher\'s Key tab, or safe-rdp key qr) on the other machine.</string>
     <string name="key_needs_auth">Unlock or fingerprint before connecting</string>
     <string name="no_screen_lock">(needs a screen lock on this phone)</string>
     <string name="import_clipboard">Import from clipboard</string>
@@ -77,9 +77,28 @@
     <string name="disconnect">Disconnect</string>
     <string name="disconnect_from">Disconnect from %1$s?</string>
 
-    <string name="scan_hint">Point the camera at the key\'s QR code (safe-rdp key qr).</string>
+    <string name="scan_hint">Point the camera at the key\'s QR code (the launcher\'s Key tab, or safe-rdp key qr).</string>
     <string name="no_camera">This device has no camera.</string>
     <string name="camera_failed">The camera failed (%1$d).</string>
     <string name="session_channel">Session</string>
     <string name="session_kept">The session stays connected for a moment</string>
+
+    <string name="add_by_qr">Add by QR</string>
+    <string name="more">More</string>
+    <string name="duplicate">Duplicate</string>
+    <string name="copy_of">%1$s (copy)</string>
+    <string name="delete_host">Delete %1$s from this list? Its key stays under Keys.</string>
+    <string name="import_key">Import…</string>
+    <string name="host_added">%1$s was added to the hosts, with key %2$s.</string>
+    <string name="host_rekeyed">The saved host %1$s now uses key %2$s.</string>
+    <string name="send_files">Send files</string>
+    <string name="get_files">Get copied files</string>
+    <string name="get_files_asked">Asked the host for the files copied there.</string>
+    <string name="sending">Sending %1$s: %2$d%%</string>
+    <string name="receiving">Receiving %1$s: %2$d%%</string>
+    <string name="file_sent">Sent %1$s.</string>
+    <string name="send_failed">Could not send %1$s: %2$s</string>
+    <string name="file_received">Saved in Downloads/safe-rdp: %1$s</string>
+    <string name="receive_failed">Could not receive %1$s: %2$s</string>
+    <string name="pull_too_late">Files from the host came too late and were refused. Copy them on the host again, then tap Get copied files.</string>
 </resources>

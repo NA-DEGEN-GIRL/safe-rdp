@@ -6,7 +6,7 @@
     <string name="tailscale_missing">Tailscale 앱을 설치하고 tailnet에 로그인하세요.</string>
     <string name="add_host">호스트 추가</string>
     <string name="keys">키</string>
-    <string name="no_hosts">아직 호스트가 없습니다. MagicDNS 이름이나 Tailscale 주소로 추가하세요.</string>
+    <string name="no_hosts">아직 호스트가 없습니다. MagicDNS 이름이나 Tailscale 주소로 추가하거나, PC가 띄운 QR 코드를 스캔하세요(Windows 런처: 키 탭, QR 코드 보기).</string>
     <string name="key_fp">키 %1$s</string>
     <string name="edit">편집</string>
     <string name="delete">삭제</string>
@@ -32,7 +32,7 @@
     <string name="log">로그</string>
     <string name="self_test">자체 검사</string>
 
-    <string name="keys_explained">키는 이 폰의 보안 하드웨어(Android Keystore)에 보관되며 다시 읽어 낼 수 없습니다. 지문만 표시됩니다. 다른 컴퓨터에서 키를 복사하거나(safe-rdp key show) QR 코드로 띄우세요(safe-rdp key qr).</string>
+    <string name="keys_explained">키는 이 폰의 보안 하드웨어(Android Keystore)에 보관되며 다시 읽어 낼 수 없습니다. 지문만 표시됩니다. 다른 컴퓨터에서 키를 복사하거나(safe-rdp key show) QR 코드로 띄우세요(Windows 런처의 키 탭, 또는 safe-rdp key qr).</string>
     <string name="key_needs_auth">연결 전에 잠금 해제나 지문 확인</string>
     <string name="no_screen_lock">(이 폰에 화면 잠금이 있어야 합니다)</string>
     <string name="import_clipboard">클립보드에서 가져오기</string>
@@ -74,9 +74,28 @@
     <string name="disconnect">연결 끊기</string>
     <string name="disconnect_from">%1$s 연결을 끊을까요?</string>
 
-    <string name="scan_hint">키의 QR 코드에 카메라를 비추세요 (safe-rdp key qr).</string>
+    <string name="scan_hint">키의 QR 코드에 카메라를 비추세요 (런처의 키 탭, 또는 safe-rdp key qr).</string>
     <string name="no_camera">이 기기에는 카메라가 없습니다.</string>
     <string name="camera_failed">카메라 오류 (%1$d).</string>
     <string name="session_channel">세션</string>
     <string name="session_kept">세션 연결을 잠시 유지합니다</string>
+
+    <string name="add_by_qr">QR로 추가</string>
+    <string name="more">더 보기</string>
+    <string name="duplicate">복제</string>
+    <string name="copy_of">%1$s (사본)</string>
+    <string name="delete_host">목록에서 %1$s 항목을 삭제할까요? 키는 키 화면에 그대로 남습니다.</string>
+    <string name="import_key">가져오기…</string>
+    <string name="host_added">%1$s 호스트를 키 %2$s와 함께 추가했습니다.</string>
+    <string name="host_rekeyed">저장된 호스트 %1$s이(가) 이제 키 %2$s를 씁니다.</string>
+    <string name="send_files">파일 보내기</string>
+    <string name="get_files">복사한 파일 받기</string>
+    <string name="get_files_asked">호스트에서 복사한 파일을 요청했습니다.</string>
+    <string name="sending">보내는 중: %1$s %2$d%%</string>
+    <string name="receiving">받는 중: %1$s %2$d%%</string>
+    <string name="file_sent">보냈습니다: %1$s</string>
+    <string name="send_failed">보내지 못했습니다: %1$s (%2$s)</string>
+    <string name="file_received">다운로드/safe-rdp에 저장했습니다: %1$s</string>
+    <string name="receive_failed">받지 못했습니다: %1$s (%2$s)</string>
+    <string name="pull_too_late">호스트의 파일이 너무 늦게 도착해 거부했습니다. 호스트에서 다시 복사한 뒤 복사한 파일 받기를 누르세요.</string>
 </resources>

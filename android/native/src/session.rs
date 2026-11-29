@@ -3,11 +3,16 @@
 //!
 //! Threads: the control thread connects and then reads the host's messages (decoding into the
 //! framebuffer, as the Linux viewer's network thread does); a writer thread per connection sends
-//! the `OutQueue`; the render thread draws (render.rs). Input comes from Java's UI thread.
+//! the `OutQueue`; the render thread draws (render.rs); an upload thread sends the files Java
+//! hands over. Input comes from Java's UI thread.
+//!
+//! Files from the host are taken only when asked for (`CMD_PULL`, `viewer::Pull`) and saved,
+//! checked, in the app's own folder (`files::Incoming`); Java then moves each one to Downloads.
 
 use crate::audio::AudioReceiver;
 use crate::channel::{self, Psk};
 use crate::codec;
+use crate::files;
 use crate::keymap;
 use crate::log;
 use crate::platform::mem::LockedBuf;
@@ -15,9 +20,11 @@ use crate::proto::*;
 use crate::render::{Renderer, Screen, union};
 use crate::touch::{Action, Mode, Touch};
 use crate::util::{Error, Result};
-use crate::viewer::{self, Connection, EndKind, Next, OutQueue, RateMeter, TileDecoder, ViewerOptions};
-use std::collections::VecDeque;
+use crate::viewer::{self, Connection, EndKind, Next, OutQueue, Pull, RateMeter, TileDecoder, ViewerOptions};
+use std::collections::{HashMap, VecDeque};
+use std::fs::File;
 use std::net::{Shutdown, TcpStream};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
@@ -45,6 +52,17 @@ pub const CMD_RESUME: i32 = 5;
 pub const CMD_RESET_VIEW: i32 = 6;
 pub const CMD_TRACKPAD: i32 = 7;
 pub const CMD_DIRECT: i32 = 8;
+/// Asks for the files copied on the host.
+pub const CMD_PULL: i32 = 9;
+
+/// `Event::FileDone` kinds.
+pub const FILE_SENT: u8 = 0;
+pub const FILE_RECEIVED: u8 = 1;
+/// The host sent files after the request had run out (once per request).
+pub const FILE_TOO_LATE: u8 = 2;
+
+/// Files from the host received at once at most.
+const MAX_DOWNLOADS: usize = 8;
 
 /// What Java is told, encoded as `[kind, fields...]` (little-endian) for `Native.nextEvent`.
 pub enum Event {
@@ -56,6 +74,10 @@ pub enum Event {
     State(u8, u32),
     Stats(String),
     Haptic,
+    /// A file going up or coming down: bytes done of `total`. No name: none is under way.
+    Transfer { up: bool, done: u64, total: u64, name: String },
+    /// A file sent (the host's answer) or received (`detail`: where it was saved), or not.
+    FileDone { kind: u8, ok: bool, name: String, detail: String },
 }
 
 impl Event {
@@ -92,9 +114,31 @@ impl Event {
                 b.extend(t.as_bytes());
             }
             Event::Haptic => b.push(8),
+            Event::Transfer { up, done, total, name } => {
+                b.extend([9, *up as u8]);
+                b.extend(done.to_le_bytes());
+                b.extend(total.to_le_bytes());
+                b.extend(name.as_bytes());
+            }
+            Event::FileDone { kind, ok, name, detail } => {
+                b.extend([10, *kind, *ok as u8]);
+                b.extend((name.len() as u16).to_le_bytes());
+                b.extend(name.as_bytes());
+                b.extend(detail.as_bytes());
+            }
         }
         b
     }
+}
+
+/// Files Java handed over to be sent, one after another.
+#[derive(Default)]
+struct Uploads {
+    queue: VecDeque<(File, String)>,
+    running: bool,
+    next_id: u32,
+    /// Sent files waiting for the host's `FileResult`.
+    sent: HashMap<u32, String>,
 }
 
 /// The pre-shared key, however it is held.
@@ -156,10 +200,15 @@ pub struct Session {
     unacked: AtomicU64,
     held_clipboard: Mutex<Option<String>>,
     last_notice: Mutex<Option<Instant>>,
+    /// Where files from the host are received (None: not at all).
+    incoming: Option<PathBuf>,
+    started: Instant,
+    pull: Mutex<Pull>,
+    uploads: Mutex<Uploads>,
 }
 
 impl Session {
-    pub fn start(target: String, key: Key, opts: ViewerOptions, mode: Mode, density: f32) -> Result<Arc<Session>> {
+    pub fn start(target: String, key: Key, opts: ViewerOptions, mode: Mode, density: f32, incoming: Option<PathBuf>) -> Result<Arc<Session>> {
         let density = if density.is_finite() { density.clamp(0.5, 8.0) } else { 1.0 };
         let screen = Arc::new(Screen::new(density));
         let renderer = Renderer::new();
@@ -183,6 +232,10 @@ impl Session {
             unacked: AtomicU64::new(u64::MAX),
             held_clipboard: Mutex::new(None),
             last_notice: Mutex::new(None),
+            incoming,
+            started: Instant::now(),
+            pull: Mutex::new(Pull::default()),
+            uploads: Mutex::new(Uploads::default()),
         });
         let me = s.clone();
         let spawned = std::thread::Builder::new().name("session".into()).spawn(move || {
@@ -206,6 +259,16 @@ impl Session {
         self.view_only || self.flags.load(Ordering::SeqCst) & F_VIEW_ONLY != 0
     }
 
+    /// Files both ways: not in a view-only session, which changes nothing on the host.
+    fn files_allowed(&self) -> bool {
+        self.flags.load(Ordering::SeqCst) & F_FILES != 0 && !self.is_view_only()
+    }
+
+    /// Session time for `Pull`.
+    fn ms(&self) -> u64 {
+        self.started.elapsed().as_millis() as u64
+    }
+
     /// Queues an event for Java. Of the kinds a host can send over and over only the newest
     /// waits, so a flood neither grows the queue nor stacks dialogs.
     fn emit(&self, e: Event) {
@@ -221,6 +284,7 @@ impl Session {
             | (Event::Stats(_), Event::Stats(_))
             | (Event::Haptic, Event::Haptic) => true,
             (Event::State(a, _), Event::State(b, _)) => a == b,
+            (Event::Transfer { up: a, .. }, Event::Transfer { up: b, .. }) => a == b,
             _ => false,
         };
         if let Some(i) = q.iter().position(same) {
@@ -465,6 +529,8 @@ impl Session {
             log!("the remote screen ({w}x{h}) is too large for this phone; asking for 1/{n}");
             lock(&self.opts).downscale = n as u8;
             self.send(ClientMsg::Set { key: SET_DOWNSCALE, value: n as u32 });
+            // Java shows the scale in effect.
+            self.emit(Event::State(SET_DOWNSCALE, n as u32));
         }
         max_tex
     }
@@ -484,125 +550,287 @@ impl Session {
         let (mut frames, mut bytes) = (0u64, 0u64);
         let mut meter = RateMeter::new(Instant::now());
         let mut rtt_ms = None;
-        loop {
-            let rec = reader.recv().map_err(|e| (viewer::classify_link_error(&e), e))?;
-            bytes += rec.len() as u64 + 20;
-            match ServerMsg::decode(rec).map_err(fatal)? {
-                ServerMsg::Tiles(p) => {
-                    let hdr = codec::parse_header(p).map_err(fatal)?;
-                    // The renderer learns the GPU's texture limit only once it has a surface.
-                    let known = self.screen.max_texture.load(Ordering::SeqCst).max(0) as usize;
-                    if (hdr.width, hdr.height) != size || known != *max_tex {
-                        if (hdr.width, hdr.height) != size {
-                            size = (hdr.width, hdr.height);
-                            let mut input = lock(&self.input);
-                            let v = {
-                                let mut v = lock(&self.screen.view);
-                                v.set_remote(hdr.width as f32, hdr.height as f32);
-                                v.clone()
-                            };
-                            let (px, py) = input.touch.pointer();
-                            input.touch.set_pointer(&v, px, py);
-                            // The pointer drawn too, or it stays off the smaller screen until a touch.
-                            lock(&self.screen.pointer).at = input.touch.pointer();
+        // Dropped with the connection: what was not complete is deleted.
+        let mut downloads: HashMap<u32, files::Incoming> = HashMap::new();
+        let r = (|| -> std::result::Result<(), ReadEnd> {
+            loop {
+                let rec = reader.recv().map_err(|e| (viewer::classify_link_error(&e), e))?;
+                bytes += rec.len() as u64 + 20;
+                match ServerMsg::decode(rec).map_err(fatal)? {
+                    ServerMsg::Tiles(p) => {
+                        let hdr = codec::parse_header(p).map_err(fatal)?;
+                        // The renderer learns the GPU's texture limit only once it has a surface.
+                        let known = self.screen.max_texture.load(Ordering::SeqCst).max(0) as usize;
+                        if (hdr.width, hdr.height) != size || known != *max_tex {
+                            if (hdr.width, hdr.height) != size {
+                                size = (hdr.width, hdr.height);
+                                let mut input = lock(&self.input);
+                                let v = {
+                                    let mut v = lock(&self.screen.view);
+                                    v.set_remote(hdr.width as f32, hdr.height as f32);
+                                    v.clone()
+                                };
+                                let (px, py) = input.touch.pointer();
+                                input.touch.set_pointer(&v, px, py);
+                                // The pointer drawn too, or it stays off the smaller screen until a touch.
+                                lock(&self.screen.pointer).at = input.touch.pointer();
+                            }
+                            *max_tex = self.fit_screen(hdr.width, hdr.height);
                         }
-                        *max_tex = self.fit_screen(hdr.width, hdr.height);
-                    }
-                    if hdr.width * hdr.height <= MAX_PIXELS {
-                        self.tiles(&mut dec, p, hdr.width, hdr.height).map_err(fatal)?;
-                    }
-                    if hdr.last {
-                        frames += 1;
-                        self.renderer.redraw();
-                        // Under the lock `CMD_RESUME` changes `paused` under: a frame noted after
-                        // it had looked would be acknowledged at some later return, long out of
-                        // date, and the host would hold its frames back.
-                        let held = lock(&self.held_clipboard);
-                        if self.paused.load(Ordering::SeqCst) {
-                            self.unacked.store(hdr.frame as u64, Ordering::SeqCst);
-                        } else {
-                            drop(held);
-                            out.send(ClientMsg::Ack(hdr.frame));
+                        if hdr.width * hdr.height <= MAX_PIXELS {
+                            self.tiles(&mut dec, p, hdr.width, hdr.height).map_err(fatal)?;
                         }
-                    }
-                }
-                ServerMsg::Cursor(c) => {
-                    lock(&self.screen.pointer).shape = c;
-                    self.renderer.redraw();
-                    self.emit(Event::Cursor(c));
-                }
-                ServerMsg::Clipboard(t) => {
-                    if lock(&self.opts).clipboard {
-                        // Out of sight it waits: it must not replace what the user copies in another
-                        // app meanwhile. `CMD_RESUME` changes `paused` under the same lock.
-                        let mut held = lock(&self.held_clipboard);
-                        if self.paused.load(Ordering::SeqCst) {
-                            *held = Some(t);
-                        } else {
-                            drop(held);
-                            self.emit(Event::Clipboard(t));
-                        }
-                    }
-                }
-                ServerMsg::Notice(t) => {
-                    *lock(&self.last_notice) = Some(Instant::now());
-                    self.emit(Event::Notice(printable(&t)));
-                }
-                ServerMsg::Audio { rate, channels, codec, data, .. } => {
-                    // Only sound that is asked for, from a host that offers it: turned off here,
-                    // it stops whether or not the host stops sending it.
-                    if !lock(&self.opts).audio || self.flags.load(Ordering::SeqCst) & F_AUDIO == 0 {
-                        sound = None;
-                    } else if let Some(s) = sound.as_mut()
-                        && !self.paused.load(Ordering::SeqCst)
-                        && let Err(e) = s.play(rate, channels, codec, data)
-                        && !std::mem::replace(&mut sound_warned, true)
-                    {
-                        log!("cannot play the host's sound: {e}");
-                    }
-                }
-                ServerMsg::State { key, value } => {
-                    if matches!(key, SET_AUDIO | SET_PRIVACY) {
-                        // Sound and the privacy screen stay the user's choice, as in the Windows
-                        // viewer: the host may confirm or end them, never start them.
-                        let asked = {
-                            let mut o = lock(&self.opts);
-                            let wanted = if key == SET_AUDIO { &mut o.audio } else { &mut o.privacy };
-                            let asked = *wanted;
-                            *wanted &= value != STATE_UNAVAILABLE;
-                            asked
-                        };
-                        if key == SET_AUDIO {
-                            if asked && value != 0 && value != STATE_UNAVAILABLE {
-                                // A repeated "on" keeps what plays.
-                                sound.get_or_insert_with(AudioReceiver::default);
+                        if hdr.last {
+                            frames += 1;
+                            self.renderer.redraw();
+                            // Under the lock `CMD_RESUME` changes `paused` under: a frame noted after
+                            // it had looked would be acknowledged at some later return, long out of
+                            // date, and the host would hold its frames back.
+                            let held = lock(&self.held_clipboard);
+                            if self.paused.load(Ordering::SeqCst) {
+                                self.unacked.store(hdr.frame as u64, Ordering::SeqCst);
                             } else {
-                                sound = None;
+                                drop(held);
+                                out.send(ClientMsg::Ack(hdr.frame));
                             }
-                        }
-                        if !asked && value != 0 {
-                            // Nor is Java told that what nobody asked for is unavailable: a host
-                            // could have it show that as often as it likes.
-                            if value != STATE_UNAVAILABLE {
-                                out.send(ClientMsg::Set { key, value: 0 });
-                            }
-                            continue;
                         }
                     }
-                    self.emit(Event::State(key, value));
+                    ServerMsg::Cursor(c) => {
+                        lock(&self.screen.pointer).shape = c;
+                        self.renderer.redraw();
+                        self.emit(Event::Cursor(c));
+                    }
+                    ServerMsg::Clipboard(t) => {
+                        if lock(&self.opts).clipboard {
+                            // Out of sight it waits: it must not replace what the user copies in another
+                            // app meanwhile. `CMD_RESUME` changes `paused` under the same lock.
+                            let mut held = lock(&self.held_clipboard);
+                            if self.paused.load(Ordering::SeqCst) {
+                                *held = Some(t);
+                            } else {
+                                drop(held);
+                                self.emit(Event::Clipboard(t));
+                            }
+                        }
+                    }
+                    ServerMsg::Notice(t) => {
+                        *lock(&self.last_notice) = Some(Instant::now());
+                        self.emit(Event::Notice(printable(&t)));
+                    }
+                    ServerMsg::Audio { rate, channels, codec, data, .. } => {
+                        // Only sound that is asked for, from a host that offers it: turned off here,
+                        // it stops whether or not the host stops sending it.
+                        if !lock(&self.opts).audio || self.flags.load(Ordering::SeqCst) & F_AUDIO == 0 {
+                            sound = None;
+                        } else if let Some(s) = sound.as_mut()
+                            && !self.paused.load(Ordering::SeqCst)
+                            && let Err(e) = s.play(rate, channels, codec, data)
+                            && !std::mem::replace(&mut sound_warned, true)
+                        {
+                            log!("cannot play the host's sound: {e}");
+                        }
+                    }
+                    ServerMsg::State { key, value } => {
+                        if matches!(key, SET_AUDIO | SET_PRIVACY) {
+                            // Sound and the privacy screen stay the user's choice, as in the Windows
+                            // viewer: the host may confirm or end them, never start them.
+                            let asked = {
+                                let mut o = lock(&self.opts);
+                                let wanted = if key == SET_AUDIO { &mut o.audio } else { &mut o.privacy };
+                                let asked = *wanted;
+                                *wanted &= value != STATE_UNAVAILABLE;
+                                asked
+                            };
+                            if key == SET_AUDIO {
+                                if asked && value != 0 && value != STATE_UNAVAILABLE {
+                                    // A repeated "on" keeps what plays.
+                                    sound.get_or_insert_with(AudioReceiver::default);
+                                } else {
+                                    sound = None;
+                                }
+                            }
+                            if !asked && value != 0 {
+                                // Nor is Java told that what nobody asked for is unavailable: a host
+                                // could have it show that as often as it likes.
+                                if value != STATE_UNAVAILABLE {
+                                    out.send(ClientMsg::Set { key, value: 0 });
+                                }
+                                continue;
+                            }
+                        }
+                        self.emit(Event::State(key, value));
+                    }
+                    ServerMsg::Pong(t) => rtt_ms = Some((epoch.elapsed().as_micros() as u64).saturating_sub(t) / 1000),
+                    ServerMsg::FileBegin { id, size, name } => self.download_begin(&mut downloads, id, size, &name),
+                    ServerMsg::FileData { id, data } => {
+                        if let Some(inc) = downloads.get_mut(&id) {
+                            lock(&self.pull).progress(self.ms());
+                            if let Err(e) = inc.write(data) {
+                                let name = inc.name.clone();
+                                downloads.remove(&id);
+                                self.emit(Event::FileDone { kind: FILE_RECEIVED, ok: false, name, detail: e.to_string() });
+                            }
+                            self.download_progress(&downloads);
+                        }
+                    }
+                    ServerMsg::FileEnd { id, sha256 } => {
+                        if let Some(inc) = downloads.remove(&id) {
+                            lock(&self.pull).progress(self.ms());
+                            let name = inc.name.clone();
+                            let done = match inc.finish(&sha256) {
+                                Ok(path) => {
+                                    let saved = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name);
+                                    Event::FileDone { kind: FILE_RECEIVED, ok: true, name: saved, detail: path.to_string_lossy().into_owned() }
+                                }
+                                Err(e) => Event::FileDone { kind: FILE_RECEIVED, ok: false, name, detail: e.to_string() },
+                            };
+                            self.emit(done);
+                            self.download_progress(&downloads);
+                        }
+                    }
+                    ServerMsg::FileResult { id, ok, message } => {
+                        if let Some(name) = lock(&self.uploads).sent.remove(&id) {
+                            self.emit(Event::FileDone { kind: FILE_SENT, ok, name, detail: printable(&message) });
+                        }
+                    }
+                    _ => {}
                 }
-                ServerMsg::Pong(t) => rtt_ms = Some((epoch.elapsed().as_micros() as u64).saturating_sub(t) / 1000),
-                _ => {}
+                // Away, sound stops at once: a quiet host sends no sound at all, so this cannot wait
+                // for the next packet. (The next one played reopens the output.)
+                if self.paused.load(Ordering::SeqCst)
+                    && let Some(s) = sound.as_mut()
+                {
+                    s.stop();
+                }
+                if let Some((fps, mbps)) = meter.update(Instant::now(), frames, bytes) {
+                    self.emit(Event::Stats(viewer::stats_text(rtt_ms, fps, mbps)));
+                }
             }
-            // Away, sound stops at once: a quiet host sends no sound at all, so this cannot wait
-            // for the next packet. (The next one played reopens the output.)
-            if self.paused.load(Ordering::SeqCst)
-                && let Some(s) = sound.as_mut()
-            {
-                s.stop();
+        })();
+        if !downloads.is_empty() {
+            drop(downloads);
+            self.emit(Event::Transfer { up: false, done: 0, total: 0, name: String::new() });
+        }
+        r
+    }
+
+    /// The host starts sending a file: taken only if it was asked for.
+    fn download_begin(&self, downloads: &mut HashMap<u32, files::Incoming>, id: u32, size: u64, name: &str) {
+        let Some(dir) = self.incoming.as_ref().filter(|_| self.files_allowed()) else { return };
+        if downloads.contains_key(&id) || downloads.len() >= MAX_DOWNLOADS {
+            log!("ignored a file from the host: too many transfers at once");
+            return;
+        }
+        if lock(&self.pull).begin(self.ms()).is_none() {
+            log!("ignored a file the host sent without being asked");
+            if lock(&self.pull).tell_refused() {
+                self.emit(Event::FileDone { kind: FILE_TOO_LATE, ok: false, name: String::new(), detail: String::new() });
             }
-            if let Some((fps, mbps)) = meter.update(Instant::now(), frames, bytes) {
-                self.emit(Event::Stats(viewer::stats_text(rtt_ms, fps, mbps)));
+            return;
+        }
+        // Saved and shown without bidi tricks (`a\u{202e}fdp.exe`).
+        let name: String = name.chars().filter(|&c| !deceptive(c)).collect();
+        let name = name.trim();
+        match files::Incoming::begin(dir, id, size, name) {
+            Ok(inc) => {
+                downloads.insert(id, inc);
+                self.download_progress(downloads);
+            }
+            Err(e) => self.emit(Event::FileDone { kind: FILE_RECEIVED, ok: false, name: name.to_string(), detail: e.to_string() }),
+        }
+    }
+
+    fn download_progress(&self, downloads: &HashMap<u32, files::Incoming>) {
+        let e = match downloads.values().next() {
+            Some(i) => Event::Transfer { up: false, done: i.received(), total: i.size, name: i.name.clone() },
+            None => Event::Transfer { up: false, done: 0, total: 0, name: String::new() },
+        };
+        self.emit(e);
+    }
+
+    /// Queues `file` to be sent as `name`.
+    pub fn send_file(self: &Arc<Self>, file: File, name: String) -> Result<()> {
+        if !self.files_allowed() {
+            return Err("this host takes no files from this viewer".into());
+        }
+        let mut u = lock(&self.uploads);
+        u.queue.push_back((file, name));
+        if !u.running {
+            let me = self.clone();
+            std::thread::Builder::new().name("upload".into()).spawn(move || me.uploader())?;
+            u.running = true;
+        }
+        Ok(())
+    }
+
+    fn uploader(&self) {
+        loop {
+            let (file, name, id) = {
+                let mut u = lock(&self.uploads);
+                let Some((file, name)) = u.queue.pop_front() else {
+                    u.running = false;
+                    drop(u);
+                    self.emit(Event::Transfer { up: true, done: 0, total: 0, name: String::new() });
+                    return;
+                };
+                u.next_id = u.next_id.wrapping_add(1).max(1);
+                (file, name, u.next_id)
+            };
+            match self.upload(file, name.clone(), id) {
+                Ok(true) => {}
+                Ok(false) => {
+                    // The connection is gone: what waits is not sent either.
+                    let left: Vec<String> = lock(&self.uploads).queue.drain(..).map(|(_, n)| n).collect();
+                    for n in std::iter::once(name).chain(left) {
+                        self.emit(Event::FileDone { kind: FILE_SENT, ok: false, name: n, detail: "the connection was lost".into() });
+                    }
+                }
+                Err(e) => self.emit(Event::FileDone { kind: FILE_SENT, ok: false, name, detail: e.to_string() }),
+            }
+        }
+    }
+
+    /// Sends one file in bulk messages. Ok(false): no connection, or it ended meanwhile.
+    fn upload(&self, file: File, name: String, id: u32) -> Result<bool> {
+        let mut f = files::Outgoing::from_file(file, name, id)?;
+        let Some(out) = lock(&self.out).clone() else { return Ok(false) };
+        let (name, size) = (f.name.clone(), f.size);
+        self.emit(Event::Transfer { up: true, done: 0, total: size, name: name.clone() });
+        if !out.send_bulk(ClientMsg::FileBegin { id, size, name: name.clone() }) {
+            return Ok(false);
+        }
+        // Registered before the data goes out, so a fast FileResult finds it.
+        {
+            let mut u = lock(&self.uploads);
+            if u.sent.len() >= 1024 {
+                u.sent.clear();
+            }
+            u.sent.insert(id, name.clone());
+        }
+        let mut buf = Vec::new();
+        let r = (|| -> Result<bool> {
+            while f.next_chunk(&mut buf)? {
+                for part in buf.chunks(viewer::FILE_MSG_CHUNK) {
+                    if !out.send_bulk(ClientMsg::FileData { id, data: part.to_vec() }) {
+                        return Ok(false);
+                    }
+                }
+                self.emit(Event::Transfer { up: true, done: f.sent(), total: size, name: name.clone() });
+            }
+            Ok(true)
+        })();
+        crate::util::wipe(&mut buf);
+        match r {
+            Ok(true) => Ok(out.send_bulk(ClientMsg::FileEnd { id, sha256: f.finish() })),
+            Ok(false) => {
+                lock(&self.uploads).sent.remove(&id);
+                Ok(false)
+            }
+            Err(e) => {
+                // Make the host discard what it has (the checksum cannot match), quietly.
+                lock(&self.uploads).sent.remove(&id);
+                out.send_bulk(ClientMsg::FileEnd { id, sha256: [0; 32] });
+                Err(e)
             }
         }
     }
@@ -809,6 +1037,10 @@ impl Session {
                 lock(&self.screen.view).reset();
                 self.renderer.redraw();
             }
+            CMD_PULL if self.files_allowed() => {
+                lock(&self.pull).request(self.ms());
+                self.send(ClientMsg::FilePull);
+            }
             CMD_TRACKPAD | CMD_DIRECT => {
                 let mut input = lock(&self.input);
                 input.reset();
@@ -834,6 +1066,18 @@ impl Session {
             return;
         }
         lock(&self.screen.view).set_surface(w as f32, h as f32);
+        self.renderer.redraw();
+    }
+
+    /// The app's keyboard covers `px` pixels at the bottom of the surface (0: it went away). The
+    /// pointer is brought into sight above it.
+    pub fn inset(&self, px: i32) {
+        let input = lock(&self.input);
+        let mut view = lock(&self.screen.view);
+        view.set_inset(px.max(0) as f32);
+        let (x, y) = input.touch.pointer();
+        view.follow(x, y, 48.0 * self.screen.density);
+        drop((view, input));
         self.renderer.redraw();
     }
 }

@@ -1,8 +1,10 @@
 //! Touch gestures to mouse input. Two ways to work the remote pointer:
 //!
 //! * Trackpad (default): the phone is a touchpad. One finger moves the pointer from where it is,
-//!   a tap clicks, a long press holds the left button down until the finger lifts (to drag).
-//!   The view scrolls along when the pointer nears an edge.
+//!   a tap clicks, a long press holds the left button down until the finger lifts (to drag), and
+//!   so does a finger put down again right after a tap (tap and drag). A tap's button goes up a
+//!   moment late for that (`DOUBLE_TAP_MS`); two taps are a double click. The view scrolls along
+//!   when the pointer nears an edge.
 //! * Direct: the pointer goes where the finger touches. A tap clicks there, dragging drags with
 //!   the left button, a long press right-clicks.
 //!
@@ -37,6 +39,8 @@ pub const BTN_MIDDLE: u8 = 2;
 const TAP_MS: u64 = 300;
 /// A press held this long without moving is a long press.
 pub const LONG_MS: u64 = 500;
+/// Trackpad: a finger put down this soon after a tap carries on with the tap's button held.
+pub const DOUBLE_TAP_MS: u64 = 250;
 /// Movement (dp) a finger may make and still be tapping.
 const SLOP_DP: f32 = 8.0;
 /// A pinch is told from a two-finger drag by the distance between the fingers changing this much.
@@ -65,7 +69,8 @@ enum Two {
 #[derive(Clone, Copy, Debug)]
 enum Gesture {
     None,
-    One { start: u64, moved: bool, held: bool, long: bool },
+    /// `again`: put down within `DOUBLE_TAP_MS` of a tap, whose button it holds (trackpad).
+    One { start: u64, moved: bool, held: bool, long: bool, again: bool },
     Multi { start: u64, kind: Two, moved: bool, most: usize, centre: (f32, f32), dist: f32 },
     /// Some fingers lifted from a multi-finger gesture: the rest do nothing until all are up.
     Spent,
@@ -82,11 +87,23 @@ pub struct Touch {
     /// Wheel movement not sent yet (a fraction of a unit).
     wheel: (f32, f32),
     last_move: u64,
+    /// Trackpad: the left button is down from a tap that ended at this time; `tick` lets it go
+    /// once no finger came down again in time.
+    tap_held: Option<u64>,
 }
 
 impl Touch {
     pub fn new(mode: Mode, density: f32) -> Touch {
-        Touch { mode, density: density.max(0.5), fingers: Vec::new(), gesture: Gesture::None, pointer: (0.0, 0.0), wheel: (0.0, 0.0), last_move: 0 }
+        Touch {
+            mode,
+            density: density.max(0.5),
+            fingers: Vec::new(),
+            gesture: Gesture::None,
+            pointer: (0.0, 0.0),
+            wheel: (0.0, 0.0),
+            last_move: 0,
+            tap_held: None,
+        }
     }
 
     pub fn pointer(&self) -> (f32, f32) {
@@ -123,7 +140,16 @@ impl Touch {
         self.fingers.push(Finger { id, x, y, start: (x, y) });
         match (self.fingers.len(), self.gesture) {
             (1, _) => {
-                self.gesture = Gesture::One { start: t, moved: false, held: false, long: false };
+                // The button a tap holds: taken over in time, else let go first.
+                let again = match self.tap_held.take() {
+                    Some(at) if t.saturating_sub(at) < DOUBLE_TAP_MS && self.mode == Mode::Trackpad => true,
+                    Some(_) => {
+                        out.push(Action::Button(BTN_LEFT, false));
+                        false
+                    }
+                    None => false,
+                };
+                self.gesture = Gesture::One { start: t, moved: false, held: again, long: false, again };
                 self.last_move = t;
                 if self.mode == Mode::Direct {
                     let (rx, ry) = view.to_remote(x, y);
@@ -170,9 +196,9 @@ impl Touch {
         self.fingers[i].y = y;
         let far = (x - f.start.0).hypot(y - f.start.1) > slop;
         match self.gesture {
-            Gesture::One { start, moved, held, long } => {
+            Gesture::One { start, moved, held, long, again } => {
                 let moved = moved || far;
-                self.gesture = Gesture::One { start, moved, held, long };
+                self.gesture = Gesture::One { start, moved, held, long, again };
                 if !moved {
                     return out;
                 }
@@ -191,7 +217,7 @@ impl Touch {
                     Mode::Direct => {
                         if !held {
                             out.push(Action::Button(BTN_LEFT, true));
-                            self.gesture = Gesture::One { start, moved, held: true, long };
+                            self.gesture = Gesture::One { start, moved, held: true, long, again };
                         }
                         let (rx, ry) = view.to_remote(x, y);
                         self.set_pointer(view, rx, ry);
@@ -251,10 +277,18 @@ impl Touch {
         let f = self.fingers.remove(i);
         let left = self.fingers.len();
         match self.gesture {
-            Gesture::One { start, moved, held, long } => {
+            Gesture::One { start, moved, held, long, again } => {
+                let tap = !moved && !long && t.saturating_sub(start) < TAP_MS;
                 if held {
                     out.push(Action::Button(BTN_LEFT, false));
-                } else if !moved && !long && t.saturating_sub(start) < TAP_MS {
+                    if again && tap {
+                        // The second tap of two: a double click.
+                        self.click(&mut out, BTN_LEFT);
+                    }
+                } else if tap && self.mode == Mode::Trackpad {
+                    out.push(Action::Button(BTN_LEFT, true));
+                    self.tap_held = Some(t);
+                } else if tap {
                     self.click(&mut out, BTN_LEFT);
                 }
                 self.gesture = Gesture::None;
@@ -291,21 +325,29 @@ impl Touch {
         out
     }
 
-    /// Time passing with fingers down: a long press takes effect.
+    /// Time passing: a long press takes effect, a tap's held button goes up.
     pub fn tick(&mut self, t: u64) -> Vec<Action> {
         let mut out = Vec::new();
-        if let Gesture::One { start, moved: false, held, long: false } = self.gesture
+        if let Some(at) = self.tap_held
+            && self.fingers.is_empty()
+            && t.saturating_sub(at) >= DOUBLE_TAP_MS
+        {
+            self.tap_held = None;
+            out.push(Action::Button(BTN_LEFT, false));
+        }
+        // Not where the button is held already (a finger put down again after a tap).
+        if let Gesture::One { start, moved: false, held: false, long: false, again } = self.gesture
             && t.saturating_sub(start) >= LONG_MS
         {
             out.push(Action::Haptic);
             match self.mode {
                 Mode::Trackpad => {
                     out.push(Action::Button(BTN_LEFT, true));
-                    self.gesture = Gesture::One { start, moved: false, held: true, long: true };
+                    self.gesture = Gesture::One { start, moved: false, held: true, long: true, again };
                 }
                 Mode::Direct => {
                     self.click(&mut out, BTN_RIGHT);
-                    self.gesture = Gesture::One { start, moved: false, held, long: true };
+                    self.gesture = Gesture::One { start, moved: false, held: false, long: true, again };
                 }
             }
         }
@@ -316,6 +358,9 @@ impl Touch {
     pub fn cancel(&mut self) -> Vec<Action> {
         let mut out = Vec::new();
         if let Gesture::One { held: true, .. } = self.gesture {
+            out.push(Action::Button(BTN_LEFT, false));
+        }
+        if self.tap_held.take().is_some() {
             out.push(Action::Button(BTN_LEFT, false));
         }
         self.fingers.clear();
@@ -342,11 +387,55 @@ mod tests {
         let (mut t, mut v) = setup(Mode::Trackpad);
         assert_eq!(t.down(&mut v, 0, 500.0, 300.0, 0), []);
         assert_eq!(t.moved(&mut v, 0, 503.0, 302.0, 50), [], "jitter within the slop is not a move");
-        assert_eq!(t.up(&mut v, 0, 100), [Button(BTN_LEFT, true), Button(BTN_LEFT, false)]);
+        // The button goes up once no finger comes down again in time.
+        assert_eq!(t.up(&mut v, 0, 100), [Button(BTN_LEFT, true)]);
+        assert_eq!(t.tick(100 + DOUBLE_TAP_MS - 1), []);
+        assert_eq!(t.tick(100 + DOUBLE_TAP_MS), [Button(BTN_LEFT, false)]);
+        assert_eq!(t.tick(1000), [], "once");
         assert_eq!(t.pointer(), (100.0, 100.0));
         // Too long a press without a long press firing (no tick) is no tap either.
         t.down(&mut v, 1, 500.0, 300.0, 1000);
         assert_eq!(t.up(&mut v, 1, 1400), []);
+        // A finger put down too late lets the tap's button go first, without its tick.
+        t.down(&mut v, 0, 500.0, 300.0, 2000);
+        t.up(&mut v, 0, 2050);
+        assert_eq!(t.down(&mut v, 0, 500.0, 300.0, 2050 + DOUBLE_TAP_MS), [Button(BTN_LEFT, false)]);
+    }
+
+    #[test]
+    fn trackpad_double_tap_clicks_twice_and_tap_and_drag_drags() {
+        let (mut t, mut v) = setup(Mode::Trackpad);
+        t.down(&mut v, 0, 500.0, 300.0, 0);
+        assert_eq!(t.up(&mut v, 0, 80), [Button(BTN_LEFT, true)]);
+        assert_eq!(t.down(&mut v, 0, 520.0, 310.0, 200), [], "the tap's button is taken over");
+        assert_eq!(
+            t.up(&mut v, 0, 260),
+            [Button(BTN_LEFT, false), Button(BTN_LEFT, true), Button(BTN_LEFT, false)],
+            "two clicks: a double click"
+        );
+        assert_eq!(t.tick(2000), []);
+
+        // Tap, then down again and move: one press, dragged, let go when the finger lifts.
+        t.down(&mut v, 0, 500.0, 300.0, 3000);
+        t.up(&mut v, 0, 3080);
+        t.down(&mut v, 0, 500.0, 300.0, 3200);
+        let a = t.moved(&mut v, 0, 540.0, 300.0, 4000);
+        assert!(matches!(a[..], [Move(..)]), "{a:?}");
+        assert_eq!(t.tick(4000), [], "no long press on top of the held button");
+        assert_eq!(t.up(&mut v, 0, 4100), [Button(BTN_LEFT, false)]);
+        assert_eq!(t.tick(9000), []);
+
+        // A held tap is let go when the touch stream is taken away.
+        t.down(&mut v, 0, 500.0, 300.0, 10_000);
+        t.up(&mut v, 0, 10_050);
+        assert_eq!(t.cancel(), [Button(BTN_LEFT, false)]);
+        assert_eq!(t.tick(20_000), []);
+
+        // Direct mode clicks at once, as before.
+        let (mut t, mut v) = setup(Mode::Direct);
+        t.down(&mut v, 0, 300.0, 200.0, 0);
+        assert_eq!(t.up(&mut v, 0, 80), [Button(BTN_LEFT, true), Button(BTN_LEFT, false)]);
+        assert_eq!(t.down(&mut v, 0, 300.0, 200.0, 100), [Move(300, 200)]);
     }
 
     #[test]

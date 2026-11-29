@@ -54,6 +54,15 @@ impl Device {
             || s.parse::<IpAddr>().is_ok_and(|ip| self.ips.contains(&ip))
     }
 
+    /// Where another device reaches this one's host listening on `port`, for a pairing code:
+    /// the MagicDNS name (it outlives an address change), else the IPv4 address, with `:port`
+    /// only when it is not the default.
+    pub fn pairing_address(&self, port: u16) -> Option<String> {
+        let host = if self.dns_name.is_empty() { self.ips.iter().find(|ip| ip.is_ipv4())?.to_string() } else { self.dns_name.clone() };
+        let a = if port == crate::proto::DEFAULT_PORT { host } else { format!("{host}:{port}") };
+        crate::keys::valid_pairing_address(&a).then_some(a)
+    }
+
     /// Operating system name for display.
     pub fn os_label(&self) -> &str {
         match self.os.to_ascii_lowercase().as_str() {
@@ -348,6 +357,19 @@ mod tests {
         assert_eq!(desktop.os_label(), "Windows");
         assert_eq!(desktop.dns_name, "desktop-example1.tail0a1b2c.ts.net");
         assert!(peer(&st, "workstation").is_none(), "self is not a peer");
+    }
+
+    #[test]
+    fn pairing_addresses() {
+        let st = parse_status(FIXTURE).unwrap();
+        let me = st.self_device().unwrap();
+        assert_eq!(me.pairing_address(crate::proto::DEFAULT_PORT).as_deref(), Some("workstation.tail0a1b2c.ts.net"));
+        assert_eq!(me.pairing_address(47301).as_deref(), Some("workstation.tail0a1b2c.ts.net:47301"));
+        let mut bare = me.clone();
+        bare.dns_name.clear();
+        assert_eq!(bare.pairing_address(crate::proto::DEFAULT_PORT).as_deref(), Some("100.64.10.1"));
+        bare.ips.retain(|ip| ip.is_ipv6());
+        assert_eq!(bare.pairing_address(crate::proto::DEFAULT_PORT), None, "an IPv6 address is not given");
     }
 
     #[test]

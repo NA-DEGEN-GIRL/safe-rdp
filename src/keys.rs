@@ -27,8 +27,45 @@ pub fn format_key(k: &Secret<32>) -> String {
     s
 }
 
+/// Longest address `pairing_text` adds: with the key it stays within what `key qr` and the
+/// launcher put in a QR code (version 10 at level M holds 213 bytes).
+pub const MAX_PAIRING_ADDRESS: usize = 128;
+
+/// Whether `a` can follow the key in a pairing code: a host name or IPv4 address and an optional
+/// `:port`, in plain host characters only (no '@', no spaces), so the app splits it off as it is.
+pub fn valid_pairing_address(a: &str) -> bool {
+    let (host, port) = match a.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (a, None),
+    };
+    !host.is_empty()
+        && a.len() <= MAX_PAIRING_ADDRESS
+        && !host.starts_with(['-', '.'])
+        && host.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.')
+        && port.is_none_or(|p| p.parse::<u16>().is_ok_and(|p| p != 0) && p.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// What the Android app scans: the key, followed by `@<address>` when where to reach this PC is
+/// known (`srdp1-<hex>@pc.example.ts.net`), so that one scan stores the key and adds the host. The
+/// address is no secret; one `valid_pairing_address` refuses is left out. For the caller to wipe,
+/// and written where it stays, as `format_key` does.
+pub fn pairing_text(k: &Secret<32>, address: Option<&str>) -> String {
+    let address = address.filter(|a| valid_pairing_address(a));
+    let mut s = String::with_capacity(KEY_PREFIX.len() + 64 + 1 + address.map_or(0, str::len));
+    s.push_str(KEY_PREFIX);
+    hex_push(&mut s, &k.0);
+    if let Some(a) = address {
+        s.push('@');
+        s.push_str(a);
+    }
+    s
+}
+
+/// Reads key text; a pairing code's `@<address>` (`pairing_text`) is no part of the key and is
+/// ignored, so the text of a scanned code can be pasted as it is.
 pub fn parse_key(s: &str) -> Result<Secret<32>> {
     let s = s.trim();
+    let s = s.split_once('@').map_or(s, |(key, _)| key);
     let Some(hex) = s.strip_prefix(KEY_PREFIX) else {
         bail!("not a safe-rdp key (expected '{KEY_PREFIX}...'; create one with `safe-rdp keygen`)");
     };
@@ -77,6 +114,29 @@ mod tests {
         assert_eq!(parse_key(&format!("  {s}\r\n")).unwrap().0, k.0);
         assert!(parse_key("hunter2").is_err());
         assert!(parse_key("srdp1-abcd").is_err());
+    }
+
+    #[test]
+    fn pairing_codes_carry_the_key_and_an_address() {
+        let k = generate().unwrap();
+        let plain = format_key(&k);
+        assert_eq!(pairing_text(&k, None), plain);
+        let code = pairing_text(&k, Some("pc.example.ts.net"));
+        assert_eq!(code, format!("{plain}@pc.example.ts.net"));
+        assert_eq!(parse_key(&code).unwrap().0, k.0);
+        assert_eq!(pairing_text(&k, Some("100.64.0.7:47301")), format!("{plain}@100.64.0.7:47301"));
+        // What the app could not take as an address is left out rather than sent.
+        for bad in ["", "pc example", "a@b", "-pc", ".pc", "pc:", "pc:0", "pc:70000", "pc:+80", "fd7a::1", "pc/x", "ü.example"] {
+            assert!(!valid_pairing_address(bad), "{bad}");
+            assert_eq!(pairing_text(&k, Some(bad)), plain, "{bad}");
+        }
+        let long = "a".repeat(MAX_PAIRING_ADDRESS + 1);
+        assert_eq!(pairing_text(&k, Some(&long)), plain);
+        // The longest one still fits the QR codes that show it.
+        let longest = "a".repeat(MAX_PAIRING_ADDRESS - 6) + ":47301";
+        let code = pairing_text(&k, Some(&longest));
+        assert!(code.ends_with(&longest));
+        assert!(crate::qr::encode(code.as_bytes(), crate::qr::Ecc::M).is_ok());
     }
 
     #[test]

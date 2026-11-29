@@ -9,6 +9,7 @@ import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
 import android.widget.ArrayAdapter;
+import android.widget.Button;
 import android.widget.CheckBox;
 import android.widget.EditText;
 import android.widget.LinearLayout;
@@ -24,12 +25,16 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 
-/** The saved hosts, Tailscale's state and the way to the keys. */
+/** The saved hosts (the one connected to last first), Tailscale's state and the way to the keys. */
 public final class MainActivity extends Activity {
     private static final String TAILSCALE = "com.tailscale.ipn";
+    private static final int PICK_KEY = 1;
     private LinearLayout list;
     private TextView net;
     private View openTailscale;
+    /** The host being edited while a key is imported for it, and its place (null: a new one). */
+    private Host draft;
+    private Integer draftIndex;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -52,7 +57,8 @@ public final class MainActivity extends Activity {
         list = Ui.column(this);
         root.addView(list, Ui.wide());
         LinearLayout buttons = Ui.row(this);
-        buttons.addView(Ui.button(this, getString(R.string.add_host), v -> edit(null)), Ui.weighted());
+        buttons.addView(Ui.button(this, getString(R.string.add_host), v -> edit(null, null)), Ui.weighted());
+        buttons.addView(Ui.button(this, getString(R.string.add_by_qr), v -> startActivity(new Intent(this, KeysActivity.class).putExtra("scan", true))), Ui.weighted());
         buttons.addView(Ui.button(this, getString(R.string.keys), v -> startActivity(new Intent(this, KeysActivity.class))), Ui.weighted());
         root.addView(buttons, Ui.wide());
         ScrollView scroll = new ScrollView(this);
@@ -103,40 +109,82 @@ public final class MainActivity extends Activity {
         for (int i = 0; i < hosts.size(); i++) {
             final int index = i;
             Host h = hosts.get(i);
-            LinearLayout item = Ui.column(this);
-            Ui.pad(item, 12);
-            item.addView(Ui.title(this, h.title()));
+            LinearLayout text = Ui.column(this);
+            text.addView(Ui.title(this, h.title()));
             String detail = h.name.isEmpty() ? "" : h.address + "  ";
             String fp = getString(R.string.key_fp, h.key.isEmpty() ? "-" : KeyVault.fingerprint(h.key));
             detail += h.key.isEmpty() || present(h.key) ? fp : getString(R.string.key_missing, fp);
-            item.addView(Ui.text(this, detail, 13));
+            text.addView(Ui.text(this, detail, 13));
+            LinearLayout item = Ui.row(this);
+            Ui.pad(item, 12);
+            item.addView(text, Ui.weighted());
+            Button more = Ui.button(this, "⋮", v -> menu(v, index));
+            more.setContentDescription(getString(R.string.more));
+            more.setBackgroundColor(android.graphics.Color.TRANSPARENT);
+            more.setMinWidth(0);
+            more.setMinimumWidth(Ui.dp(this, 48));
+            item.addView(more);
             item.setBackgroundResource(android.R.drawable.list_selector_background);
-            item.setOnClickListener(v -> connect(h));
+            item.setOnClickListener(v -> connect(index));
             item.setOnLongClickListener(v -> {
-                PopupMenu m = new PopupMenu(this, v);
-                m.getMenu().add(0, 1, 0, R.string.edit);
-                m.getMenu().add(0, 2, 0, R.string.delete);
-                m.setOnMenuItemClickListener(mi -> {
-                    if (mi.getItemId() == 1) edit(index);
-                    else {
-                        List<Host> all = Host.load(this);
-                        all.remove(index);
-                        Host.save(this, all);
-                        refresh();
-                    }
-                    return true;
-                });
-                m.show();
+                menu(v, index);
                 return true;
             });
             list.addView(item, Ui.wide());
         }
     }
 
-    private void connect(Host h) {
+    /** Edit, duplicate or delete saved host {@code index}. */
+    private void menu(View anchor, int index) {
+        PopupMenu m = new PopupMenu(this, anchor);
+        m.getMenu().add(0, 1, 0, R.string.edit);
+        m.getMenu().add(0, 2, 1, R.string.duplicate);
+        m.getMenu().add(0, 3, 2, R.string.delete);
+        m.setOnMenuItemClickListener(mi -> {
+            List<Host> all = Host.load(this);
+            if (index >= all.size()) return true;
+            Host h = all.get(index);
+            if (mi.getItemId() == 1) {
+                edit(index, null);
+            } else if (mi.getItemId() == 2) {
+                // The same PC with other settings (view only, say): edited right away, saved as a new host.
+                try {
+                    Host copy = Host.fromJson(h.toJson());
+                    copy.name = getString(R.string.copy_of, h.title());
+                    edit(null, copy);
+                } catch (org.json.JSONException e) {
+                    Ui.alert(this, h.title(), Ui.why(e));
+                }
+            } else {
+                new AlertDialog.Builder(this)
+                        .setMessage(getString(R.string.delete_host, h.title()))
+                        .setNegativeButton(android.R.string.cancel, null)
+                        .setPositiveButton(R.string.delete, (d, w) -> {
+                            List<Host> now = Host.load(this);
+                            if (index < now.size()) now.remove(index);
+                            Host.save(this, now);
+                            refresh();
+                        })
+                        .show();
+            }
+            return true;
+        });
+        m.show();
+    }
+
+    /** Connects to saved host {@code index}, which moves to the top of the list. */
+    private void connect(int index) {
+        List<Host> hosts = Host.load(this);
+        if (index >= hosts.size()) return;
+        Host h = hosts.get(index);
         if (h.key.isEmpty()) {
             Ui.alert(this, h.title(), getString(R.string.choose_key_first));
             return;
+        }
+        if (index > 0) {
+            hosts.remove(index);
+            hosts.add(0, h);
+            Host.save(this, hosts);
         }
         Intent i = new Intent(this, SessionActivity.class);
         h.toIntent(i);
@@ -148,10 +196,14 @@ public final class MainActivity extends Activity {
         return 0;
     }
 
-    /** Adds a host (null) or edits saved host {@code index}. */
-    private void edit(Integer index) {
+    /**
+     * Adds a host ({@code index} null) or edits saved host {@code index}; the form shows
+     * {@code shown} if given (a copy, or the form as it was before a key was imported).
+     */
+    private void edit(Integer index, Host shown) {
         List<Host> hosts = Host.load(this);
-        Host h = index == null ? new Host() : hosts.get(index);
+        if (index != null && index >= hosts.size()) return;
+        Host h = shown != null ? shown : index == null ? new Host() : hosts.get(index);
         LinearLayout form = Ui.column(this);
         Ui.pad(form, 16);
         EditText address = new EditText(this);
@@ -186,7 +238,11 @@ public final class MainActivity extends Activity {
         key.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, labels));
         key.setSelection(Math.max(0, aliases.indexOf(h.key)));
         form.addView(Ui.text(this, getString(R.string.key), 13));
-        form.addView(key, Ui.wide());
+        LinearLayout keyRow = Ui.row(this);
+        keyRow.addView(key, Ui.weighted());
+        Button importKey = Ui.button(this, getString(R.string.import_key), null);
+        keyRow.addView(importKey);
+        form.addView(keyRow, Ui.wide());
 
         final int[] qualityValues = {255, 0, 1, 2};
         Spinner quality = new Spinner(this);
@@ -210,27 +266,54 @@ public final class MainActivity extends Activity {
         ScrollView scroll = new ScrollView(this);
         scroll.addView(form);
         final List<String> keys = aliases;
-        new AlertDialog.Builder(this)
+        // The form's values into `h`.
+        Runnable read = () -> {
+            h.address = address.getText().toString().replaceAll("\\s+", "");
+            h.name = name.getText().toString().replaceAll("[\\r\\n]+", " ").trim();
+            h.key = keys.isEmpty() ? "" : keys.get(key.getSelectedItemPosition());
+            h.quality = qualityValues[quality.getSelectedItemPosition()];
+            h.downscale = scale.getSelectedItemPosition() + 1;
+            h.trackpad = trackpad.isChecked();
+            h.viewOnly = viewOnly.isChecked();
+            h.clipboard = clipboard.isChecked();
+            h.audio = audio.isChecked();
+            h.privacy = privacy.isChecked();
+        };
+        AlertDialog dialog = new AlertDialog.Builder(this)
                 .setTitle(index == null ? R.string.add_host : R.string.edit)
                 .setView(scroll)
                 .setNegativeButton(android.R.string.cancel, null)
                 .setPositiveButton(R.string.save, (d, w) -> {
-                    h.address = address.getText().toString().replaceAll("\\s+", "");
-                    h.name = name.getText().toString().replaceAll("[\\r\\n]+", " ").trim();
+                    read.run();
                     if (h.address.isEmpty()) return;
-                    h.key = keys.isEmpty() ? "" : keys.get(key.getSelectedItemPosition());
-                    h.quality = qualityValues[quality.getSelectedItemPosition()];
-                    h.downscale = scale.getSelectedItemPosition() + 1;
-                    h.trackpad = trackpad.isChecked();
-                    h.viewOnly = viewOnly.isChecked();
-                    h.clipboard = clipboard.isChecked();
-                    h.audio = audio.isChecked();
-                    h.privacy = privacy.isChecked();
                     if (index == null) hosts.add(h);
+                    else hosts.set(index, h);
                     Host.save(this, hosts);
                     refresh();
                 })
                 .show();
+        importKey.setOnClickListener(v -> {
+            // Back to this form, with the key chosen, once one is stored.
+            read.run();
+            draft = h;
+            draftIndex = index;
+            dialog.dismiss();
+            startActivityForResult(new Intent(this, KeysActivity.class).putExtra("pick", true), PICK_KEY);
+        });
+    }
+
+    @Override
+    protected void onActivityResult(int code, int result, Intent data) {
+        if (code != PICK_KEY || draft == null) return;
+        Host h = draft;
+        draft = null;
+        if (result == RESULT_OK && data != null && data.getStringExtra("alias") != null) {
+            h.key = data.getStringExtra("alias");
+            // A pairing code names its PC too.
+            String address = data.getStringExtra("address");
+            if (h.address.isEmpty() && address != null) h.address = address;
+        }
+        edit(draftIndex, h);
     }
 
     private CheckBox check(LinearLayout form, int label, boolean on) {

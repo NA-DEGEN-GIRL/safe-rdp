@@ -2,7 +2,7 @@
 //! exchange (used by the platform viewers and by `probe`), plus the session helpers the
 //! platform viewers share: a prioritised send queue, the reconnect policy and link statistics.
 
-// Until the X11 viewer is implemented only the Windows viewer uses this module.
+// The Windows viewer uses all of it; the X11 and Android viewers each leave some parts unused.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use crate::channel::{self, Deadline, Psk, RecordReader, RecordWriter};
@@ -658,10 +658,126 @@ pub fn percent(done: u64, total: u64) -> u32 {
     if total == 0 { 100 } else { (done.min(total) as u128 * 100 / total as u128) as u32 }
 }
 
+/// Files from the host are accepted only after asking for them: the first must start within
+/// this time of the request, each next one within this time of progress on the files accepted
+/// so far. So a host cannot push files nobody asked for.
+pub const PULL_WINDOW_MS: u64 = 30_000;
+/// Most files one request accepts (the host sends at most this many).
+pub const PULL_MAX_FILES: u32 = 1000;
+
+/// Which files from the host the user asked for. A request ("Get copied files") lets the first
+/// file start within `PULL_WINDOW_MS`; after that only progress on files already accepted keeps
+/// the window open (a new file alone never does), for at most `PULL_MAX_FILES` files per
+/// request. The host sends one batch at a time, so a second request during a long batch must
+/// not cut the first one off.
+#[derive(Default)]
+pub struct Pull {
+    /// Number of the latest request (0: never asked).
+    request: u32,
+    /// New files are accepted while `now < until`; 0 means nothing was requested.
+    until: u64,
+    files_left: u32,
+    /// The request for which the user was last told that files came too late.
+    warned: u32,
+}
+
+impl Pull {
+    /// The user asked for the host's copied files at session time `now` (ms).
+    pub fn request(&mut self, now: u64) {
+        self.request = self.request.wrapping_add(1).max(1);
+        self.until = self.until.max(now + PULL_WINDOW_MS);
+        self.files_left = PULL_MAX_FILES;
+    }
+
+    /// The host starts a file: the request it is accepted for, or `None` if nobody asked.
+    pub fn begin(&mut self, now: u64) -> Option<u32> {
+        if self.until == 0 || now >= self.until || self.files_left == 0 {
+            return None;
+        }
+        self.files_left -= 1;
+        Some(self.request)
+    }
+
+    /// Data or the end of an accepted file arrived: the next file may follow.
+    pub fn progress(&mut self, now: u64) {
+        if self.until != 0 {
+            self.until = self.until.max(now + PULL_WINDOW_MS);
+        }
+    }
+
+    /// A file was refused: whether to tell the user (once per request, and only when they did
+    /// ask at some point, i.e. it came too late rather than unasked).
+    pub fn tell_refused(&mut self) -> bool {
+        if self.request == 0 || self.warned == self.request {
+            return false;
+        }
+        self.warned = self.request;
+        true
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::util::Secret;
+
+    #[test]
+    fn files_arrive_only_when_asked() {
+        let mut p = Pull::default();
+        // Nothing requested: refused even in the session's first millisecond, and no message
+        // (nobody asked, so nothing was missed).
+        assert_eq!(p.begin(0), None);
+        assert_eq!(p.begin(5), None);
+        p.progress(5);
+        assert_eq!(p.begin(6), None);
+        assert!(!p.tell_refused());
+        p.request(1000);
+        p.begin(1000 + PULL_WINDOW_MS - 1).expect("first file within the window");
+        // A new file alone never keeps the window open...
+        assert_eq!(p.begin(1000 + PULL_WINDOW_MS), None);
+        // ...progress on an accepted file does.
+        p.progress(40_000);
+        assert!(p.begin(40_000 + PULL_WINDOW_MS - 1).is_some());
+        assert_eq!(p.begin(40_000 + PULL_WINDOW_MS), None);
+        // Too late after a request: told once per request.
+        assert!(p.tell_refused() && !p.tell_refused());
+        p.request(100_000);
+        assert!(p.tell_refused());
+    }
+
+    #[test]
+    fn a_second_request_does_not_cut_off_the_first_batch() {
+        // The host sends one batch at a time and answers a second request with a notice only.
+        let mut p = Pull::default();
+        p.request(0);
+        assert!(p.begin(10).is_some()); // a large file A
+        p.request(20_000); // asked again while A is still arriving
+        for t in (20_000..200_000).step_by(10_000) {
+            p.progress(t); // A's data keeps coming
+        }
+        assert!(p.begin(200_001).is_some(), "B, the next file of the first batch, was refused");
+        // Long pulls keep going as long as data flows, with no overall time limit.
+        for t in (200_000..10_000_000).step_by(20_000) {
+            p.progress(t);
+        }
+        assert!(p.begin(10_000_001).is_some());
+    }
+
+    #[test]
+    fn one_request_accepts_a_bounded_pull() {
+        let mut p = Pull::default();
+        p.request(0);
+        for i in 0..PULL_MAX_FILES as u64 {
+            assert!(p.begin(i).is_some(), "file {i}");
+            p.progress(i);
+        }
+        assert_eq!(p.begin(PULL_MAX_FILES as u64), None);
+        // A new request starts a new budget.
+        p.request(2000);
+        assert!(p.begin(2001).is_some());
+        // Without progress the window closes again.
+        assert_eq!(p.begin(2000 + PULL_WINDOW_MS + 5_000), None);
+    }
     use std::sync::Arc;
 
     #[test]

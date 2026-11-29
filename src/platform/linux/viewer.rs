@@ -1,9 +1,18 @@
 //! Viewer: an X11 window that shows the remote screen, scaled to fit and letterboxed, and
 //! forwards keyboard and mouse.
 //!
+//! A lost connection is made again, as the other viewers do (`viewer::should_reconnect`): the
+//! window stays, showing the last picture and how reconnecting goes.
+//!
 //! Hotkeys (handled locally, never forwarded):
 //!   Ctrl+Alt+Enter  toggle full screen (the keyboard is grabbed while full screen and focused)
 //!   Ctrl+Alt+End    send Ctrl+Alt+Del to the host (service mode only)
+//!   Ctrl+Alt+1..4   show the host's monitor 1..4; Ctrl+Alt+0 all of them
+//!   Ctrl+Alt+P      get the files copied on the host (saved in Downloads/safe-rdp)
+//!   Ctrl+Alt+S      sound on/off
+//!   Ctrl+Alt+Q      next picture quality (lossless, balanced, low)
+//!   Ctrl+Alt+B      privacy mode on/off (the host's screen blanked)
+//! Files dropped on the window (from a file manager) are sent to the host.
 
 use super::clipboard::Clipboard;
 use super::keymap::{
@@ -12,16 +21,18 @@ use super::keymap::{
 use super::mem::LockedBuf;
 use super::x11::{self, Conn, Event, Ext, ShmSegment, Target, Wake, Waker};
 use crate::audio::AudioReceiver;
-use crate::channel::{self, RecordReader};
+use crate::channel::RecordReader;
 use crate::codec::{self, Rect};
+use crate::files;
 use crate::log;
 use crate::proto::*;
-use crate::util::{Result, Secret};
-use crate::viewer::{FrameLock, Next, OutQueue, ResizePacer, TileDecoder, ViewerOptions};
-use std::collections::HashSet;
+use crate::util::{Error, Result, Secret};
+use crate::viewer::{self as core, Connection, EndKind, FrameLock, Next, OutQueue, ResizePacer, TileDecoder, ViewerOptions};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::{Shutdown, TcpStream};
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 const XK_HANGUL: u32 = 0xff31;
@@ -33,6 +44,170 @@ const NOTIFY_WHILE_GRABBED: u8 = 3;
 /// Largest remote screen accepted (two 8K screens side by side), bounding what a host can make
 /// the viewer allocate.
 const MAX_PIXELS: usize = 2 * 7680 * 4320;
+const MAX_DOWNLOADS: usize = 8;
+/// How long a short message stays in the title and over the picture.
+const TOAST: Duration = Duration::from_secs(4);
+/// Most of a dropped `text/uri-list` read: some thousand paths.
+const MAX_DROP_LIST: usize = 256 << 10;
+/// How long closing the window waits for the session thread: one in the middle of a reconnect
+/// attempt may take its handshake's time, and the process ends anyway.
+const CLOSE_WAIT: Duration = Duration::from_secs(2);
+
+// evdev codes of the hotkeys besides those in `keymap`.
+const KEY_1: u16 = 2;
+const KEY_9: u16 = 10;
+const KEY_0: u16 = 11;
+const KEY_Q: u16 = 16;
+const KEY_P: u16 = 25;
+const KEY_S: u16 = 31;
+const KEY_B: u16 = 48;
+
+/// What a Ctrl+Alt hotkey does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Hotkey {
+    FullScreen,
+    Sas,
+    /// A zero-based monitor index, or `MONITOR_ALL`.
+    Monitor(u8),
+    GetFiles,
+    Sound,
+    Quality,
+    Privacy,
+}
+
+/// The hotkey Ctrl+Alt+`evdev` is, if any.
+fn hotkey(evdev: u16) -> Option<Hotkey> {
+    Some(match evdev {
+        KEY_ENTER | KEY_KPENTER => Hotkey::FullScreen,
+        KEY_END => Hotkey::Sas,
+        KEY_1..=KEY_9 => Hotkey::Monitor((evdev - KEY_1) as u8),
+        KEY_0 => Hotkey::Monitor(MONITOR_ALL),
+        KEY_P => Hotkey::GetFiles,
+        KEY_S => Hotkey::Sound,
+        KEY_Q => Hotkey::Quality,
+        KEY_B => Hotkey::Privacy,
+        _ => return None,
+    })
+}
+
+/// The quality after `q` (a `QUALITY_*`; the host's own choice counts as balanced, its default).
+fn next_quality(q: u8) -> u32 {
+    match q as u32 {
+        QUALITY_LOSSLESS => QUALITY_BALANCED,
+        QUALITY_LOW => QUALITY_LOSSLESS,
+        _ => QUALITY_LOW,
+    }
+}
+
+fn quality_name(q: u32) -> &'static str {
+    match q {
+        QUALITY_LOSSLESS => "lossless",
+        QUALITY_LOW => "low",
+        _ => "balanced",
+    }
+}
+
+fn monitor_name(m: u8) -> String {
+    if m == MONITOR_ALL { "all monitors".into() } else { format!("monitor {}", m as u32 + 1) }
+}
+
+/// What the window shows while reconnecting, after `why` the connection was lost (or the last
+/// attempt failed): the host's words cut short, without control characters.
+fn reconnect_note(why: &str) -> String {
+    let why: String = printable(why).chars().take(120).collect();
+    if why.is_empty() { "reconnecting...".into() } else { format!("reconnecting ({why})...") }
+}
+
+/// A setting's state as the host confirms it (`ServerMsg::State`), applied to `opts` (what the
+/// next hello asks for): what to answer, and what to tell the user. Sound and the privacy
+/// screen stay the user's choice, as in the other viewers: the host may confirm or end them,
+/// never start them, and is not believed when it says that something nobody asked for is
+/// unavailable (it could have that shown as often as it likes).
+fn on_state(opts: &mut ViewerOptions, key: u8, value: u32) -> (Option<ClientMsg>, Option<String>) {
+    match key {
+        SET_AUDIO | SET_PRIVACY => {
+            let (wanted, what) = if key == SET_AUDIO { (&mut opts.audio, "sound") } else { (&mut opts.privacy, "privacy mode") };
+            let asked = *wanted;
+            if value == STATE_UNAVAILABLE {
+                *wanted = false;
+                let note = if key == SET_AUDIO { "the host does not share its sound" } else { "the host does not offer privacy mode" };
+                return (None, asked.then(|| note.into()));
+            }
+            if !asked && value != 0 {
+                return (Some(ClientMsg::Set { key, value: 0 }), None);
+            }
+            if asked && value == 0 {
+                *wanted = false;
+                return (None, Some(format!("{what} off")));
+            }
+            (None, None)
+        }
+        SET_MONITOR if value <= MONITOR_ALL as u32 => {
+            let shown = value as u8;
+            let other = opts.monitor != MONITOR_DEFAULT && opts.monitor != shown;
+            opts.monitor = shown;
+            (None, other.then(|| format!("showing {}", monitor_name(shown))))
+        }
+        _ => (None, None),
+    }
+}
+
+/// `%XX` escapes decoded; `None` for a malformed one.
+fn percent_decode(s: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            let digit = |c: u8| (c as char).to_digit(16);
+            out.push((digit(hex[0])? * 16 + digit(hex[1])?) as u8);
+            i += 3;
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// The local path a `file:` URI names: of this machine only (no host, or `localhost`), absolute
+/// and without NULs.
+fn file_uri_path(uri: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let rest = uri.strip_prefix(b"file:")?;
+    let path = match rest.strip_prefix(b"//") {
+        Some(r) => {
+            let slash = r.iter().position(|&c| c == b'/')?;
+            if !(slash == 0 || r[..slash].eq_ignore_ascii_case(b"localhost")) {
+                return None;
+            }
+            &r[slash..]
+        }
+        None => rest,
+    };
+    let path = percent_decode(path)?;
+    if path.first() != Some(&b'/') || path.contains(&0) {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_vec(path)))
+}
+
+/// The local files a dropped `text/uri-list` names (RFC 2483: a URI a line, `#` for comments),
+/// and how many entries were not local files (another machine's, a web page).
+fn dropped_files(list: &[u8]) -> (Vec<PathBuf>, usize) {
+    let (mut paths, mut refused) = (Vec::new(), 0);
+    for line in list.split(|&c| c == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line).trim_ascii();
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        match file_uri_path(line) {
+            Some(p) => paths.push(p),
+            None => refused += 1,
+        }
+    }
+    (paths, refused)
+}
 
 fn check_size(w: usize, h: usize) -> Result<()> {
     if w * h > MAX_PIXELS {
@@ -113,13 +288,71 @@ struct Framebuffer {
     resizes: ResizePacer,
 }
 
-/// State shared between the network thread and the window thread.
+/// The connection of the moment.
+struct Link {
+    out: Arc<OutQueue>,
+    /// Shut down to end the connection's reader (`None` in tests).
+    stream: Option<TcpStream>,
+}
+
+/// What the window shows besides the picture, in its title and over the picture's corner.
+#[derive(Default)]
+struct Notes {
+    /// The connection was lost: how reconnecting goes. Shown first.
+    link: Option<String>,
+    /// A file being sent or received.
+    progress: Option<String>,
+    /// A short message, until the time given.
+    toast: Option<(String, Instant)>,
+}
+
+impl Notes {
+    fn current(&self, now: Instant) -> Option<&str> {
+        let toast = self.toast.as_ref().filter(|(_, until)| now < *until).map(|(t, _)| t.as_str());
+        self.link.as_deref().or(self.progress.as_deref()).or(toast)
+    }
+
+    /// When the shown text changes by itself (a toast running out), if it does.
+    fn changes_in(&self, now: Instant) -> Option<Duration> {
+        self.toast.as_ref().and_then(|(_, until)| until.checked_duration_since(now))
+    }
+}
+
+/// Files dropped on the window, being sent one after the other.
+#[derive(Default)]
+struct Uploads {
+    queue: VecDeque<PathBuf>,
+    running: bool,
+    next_id: u32,
+    /// Sent files waiting for the host's `FileResult`.
+    sent: HashMap<u32, String>,
+}
+
+/// State shared between the session thread (connecting, then reading the host's messages),
+/// the window thread and the helpers (clipboard, uploads).
 struct Shared {
     fb: FrameLock<Framebuffer>,
     cursor: AtomicU8,
     cursor_changed: AtomicBool,
+    /// Why the session ended, once it has; `closed_cv` wakes a reconnect waiting.
     closed: Mutex<Option<String>>,
+    closed_cv: Condvar,
     waker: Waker,
+    /// What the next hello asks for: the user's choices, also those made during the session.
+    opts: Mutex<ViewerOptions>,
+    link: Mutex<Option<Link>>,
+    /// The host's flags and monitors of the latest connection.
+    flags: AtomicU32,
+    monitors: AtomicU8,
+    /// Counts connections: on a new one the window thread forgets the keys and buttons it sent.
+    connections: AtomicU32,
+    /// The quality the host last reported (`QUALITY_DEFAULT`: none).
+    quality: AtomicU8,
+    last_notice: Mutex<Option<Instant>>,
+    notes: Mutex<Notes>,
+    pull: Mutex<core::Pull>,
+    uploads: Mutex<Uploads>,
+    start: Instant,
 }
 
 impl Shared {
@@ -130,17 +363,94 @@ impl Shared {
             cursor: AtomicU8::new(Cursor::Arrow as u8),
             cursor_changed: AtomicBool::new(false),
             closed: Mutex::new(None),
+            closed_cv: Condvar::new(),
             waker,
+            opts: Mutex::new(ViewerOptions::default()),
+            link: Mutex::new(None),
+            flags: AtomicU32::new(0),
+            monitors: AtomicU8::new(1),
+            connections: AtomicU32::new(0),
+            quality: AtomicU8::new(QUALITY_DEFAULT),
+            last_notice: Mutex::new(None),
+            notes: Mutex::new(Notes::default()),
+            pull: Mutex::new(core::Pull::default()),
+            uploads: Mutex::new(Uploads::default()),
+            start: Instant::now(),
         }
     }
 
+    /// Ends the session with `reason` (the first one counts), and the connection of the moment.
     fn close(&self, reason: String) {
         let mut c = self.closed.lock().unwrap();
         if c.is_none() {
             *c = Some(reason);
         }
+        if let Some(l) = self.link.lock().unwrap().as_ref() {
+            l.out.close();
+            if let Some(s) = &l.stream {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
         drop(c);
+        self.closed_cv.notify_all();
         self.waker.wake();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.lock().unwrap().is_some()
+    }
+
+    /// Waits `d` unless the session ends first; true if it did.
+    fn wait_closed(&self, d: Duration) -> bool {
+        let c = self.closed.lock().unwrap();
+        self.closed_cv.wait_timeout_while(c, d, |c| c.is_none()).unwrap().0.is_some()
+    }
+
+    /// Makes `link` the connection of the moment, unless the session has ended (under the same
+    /// lock `close` takes: a connection made meanwhile would not be shut down).
+    fn install(&self, link: Link, flags: u32, monitors: usize) -> bool {
+        let c = self.closed.lock().unwrap();
+        if c.is_some() {
+            return false;
+        }
+        *self.link.lock().unwrap() = Some(link);
+        self.flags.store(flags, Ordering::SeqCst);
+        self.monitors.store(monitors.min(255) as u8, Ordering::SeqCst);
+        self.connections.fetch_add(1, Ordering::SeqCst);
+        true
+    }
+
+    fn uninstall(&self) {
+        self.link.lock().unwrap().take();
+    }
+
+    fn out(&self) -> Option<Arc<OutQueue>> {
+        self.link.lock().unwrap().as_ref().map(|l| l.out.clone())
+    }
+
+    /// Sends `m` on the connection of the moment; while there is none it is dropped.
+    fn send(&self, m: ClientMsg) -> bool {
+        self.out().is_some_and(|o| o.send(m))
+    }
+
+    fn flags(&self) -> u32 {
+        self.flags.load(Ordering::SeqCst)
+    }
+
+    /// Milliseconds since the session started, the clock of `Pull`.
+    fn ms(&self) -> u64 {
+        self.start.elapsed().as_millis() as u64
+    }
+
+    fn notes(&self, f: impl FnOnce(&mut Notes)) {
+        f(&mut self.notes.lock().unwrap());
+        self.waker.wake();
+    }
+
+    /// Shows `text` for a few seconds (and logs it).
+    fn toast(&self, text: String) {
+        log!("{text}");
+        self.notes(|n| n.toast = Some((text, Instant::now() + TOAST)));
     }
 
     /// The framebuffer, locked on the window thread / on the network thread (`FrameLock`).
@@ -182,7 +492,8 @@ impl Sound {
     }
 }
 
-/// Applies one message from the host; returns the acknowledgement to send, if any.
+/// Applies a picture, cursor, clipboard or sound message from the host; returns the
+/// acknowledgement to send, if any.
 fn on_server_msg(
     shared: &Shared,
     dec: &mut TileDecoder,
@@ -251,35 +562,316 @@ fn on_server_msg(
                 c.set(t);
             }
         }
-        ServerMsg::Notice(t) => log!("host: {}", printable(&t)),
         ServerMsg::Audio { rate, channels, codec, data, .. } => {
             if let Some(s) = sound {
                 s.play(rate, channels, codec, data);
             }
         }
-        ServerMsg::State { key, value: STATE_UNAVAILABLE } => match key {
-            SET_AUDIO => log!("the host does not share its sound"),
-            SET_PRIVACY => log!("the host does not offer privacy mode"),
-            _ => {}
-        },
         _ => {}
     }
     Ok(None)
 }
 
-fn net_loop(
-    reader: &mut RecordReader<TcpStream>,
-    shared: &Shared,
-    out: &OutQueue,
-    clip: Option<&Clipboard>,
-    mut sound: Option<Sound>,
-) -> Result<()> {
-    let mut dec = TileDecoder::new()?;
+/// Files the host sends after `FilePull`, saved into `dir` (the Downloads folder's safe-rdp
+/// folder, looked up for each file). Partial files are deleted when dropped: an unfinished one
+/// with the connection.
+#[derive(Default)]
+struct Downloads {
+    active: HashMap<u32, files::Incoming>,
+    dir: Option<PathBuf>,
+}
+
+impl Downloads {
+    fn begin(&mut self, shared: &Shared, id: u32, size: u64, name: &str) {
+        // Not in a view-only session, the user's or the host's.
+        let flags = shared.flags();
+        let allowed = flags & F_FILES != 0 && flags & F_VIEW_ONLY == 0 && !shared.opts.lock().unwrap().view_only;
+        if !allowed || self.active.contains_key(&id) || self.active.len() >= MAX_DOWNLOADS {
+            log!("ignored a file from the host: not allowed, or too many transfers at once");
+            return;
+        }
+        let accepted = shared.pull.lock().unwrap().begin(shared.ms()).is_some();
+        if !accepted {
+            log!("ignored a file the host sent without being asked");
+            if shared.pull.lock().unwrap().tell_refused() {
+                shared.toast("files from the host came too late: press Ctrl+Alt+P again".into());
+            }
+            return;
+        }
+        let dir = match &self.dir {
+            Some(d) => Ok(d.clone()),
+            None => files::transfer_dir(),
+        };
+        let shown = printable(name);
+        match dir.and_then(|dir| files::Incoming::begin(&dir, id, size, name)) {
+            Ok(inc) => {
+                self.active.insert(id, inc);
+                self.progress(shared);
+            }
+            Err(e) => shared.toast(format!("cannot receive {shown}: {e}")),
+        }
+    }
+
+    fn data(&mut self, shared: &Shared, id: u32, data: &[u8]) {
+        let Some(inc) = self.active.get_mut(&id) else { return };
+        shared.pull.lock().unwrap().progress(shared.ms());
+        if let Err(e) = inc.write(data) {
+            let name = printable(&inc.name);
+            self.active.remove(&id);
+            shared.toast(format!("cannot receive {name}: {e}"));
+        }
+        self.progress(shared);
+    }
+
+    fn end(&mut self, shared: &Shared, id: u32, sha256: &[u8; 32]) {
+        let Some(inc) = self.active.remove(&id) else { return };
+        shared.pull.lock().unwrap().progress(shared.ms());
+        let name = printable(&inc.name);
+        match inc.finish(sha256) {
+            Ok(path) => shared.toast(format!("received {}", printable(&path.display().to_string()))),
+            Err(e) => shared.toast(format!("cannot receive {name}: {e}")),
+        }
+        self.progress(shared);
+    }
+
+    fn progress(&self, shared: &Shared) {
+        let p = self.active.values().next().map(|i| format!("receiving {} ({} %)", printable(&i.name), core::percent(i.received(), i.size)));
+        shared.notes(|n| n.progress = p);
+    }
+}
+
+impl Drop for Downloads {
+    fn drop(&mut self) {
+        if !self.active.is_empty() {
+            log!("{} unfinished file(s) from the host discarded", self.active.len());
+        }
+    }
+}
+
+/// How a connection's reading ended: a link problem is classified as the other viewers do; a
+/// message that cannot be decoded is the host's fault, and reconnecting would not help.
+type ReadEnd = (EndKind, Error);
+
+fn fatal(e: Error) -> ReadEnd {
+    (EndKind::Fatal, e)
+}
+
+/// Reads the host's messages until the connection ends.
+fn net_loop(reader: &mut RecordReader<TcpStream>, shared: &Shared, out: &OutQueue, clip: Option<&Clipboard>) -> std::result::Result<(), ReadEnd> {
+    let mut dec = TileDecoder::new().map_err(fatal)?;
+    let mut sound: Option<Sound> = None;
+    let mut downloads = Downloads::default();
     loop {
-        let rec = reader.recv()?;
-        if let Some(reply) = on_server_msg(shared, &mut dec, ServerMsg::decode(rec)?, clip, sound.as_mut())? {
+        let rec = reader.recv().map_err(|e| (core::classify_link_error(&e), e))?;
+        let msg = ServerMsg::decode(rec).map_err(fatal)?;
+        let reply = match msg {
+            ServerMsg::Notice(t) => {
+                *shared.last_notice.lock().unwrap() = Some(Instant::now());
+                shared.toast(format!("host: {}", printable(&t)));
+                None
+            }
+            ServerMsg::State { key, value } => {
+                if key == SET_QUALITY && value <= QUALITY_LOW {
+                    shared.quality.store(value as u8, Ordering::SeqCst);
+                }
+                let (reply, note) = on_state(&mut shared.opts.lock().unwrap(), key, value);
+                if let Some(n) = note {
+                    shared.toast(n);
+                }
+                reply
+            }
+            ServerMsg::FileBegin { id, size, name } => {
+                downloads.begin(shared, id, size, &name);
+                None
+            }
+            ServerMsg::FileData { id, data } => {
+                downloads.data(shared, id, data);
+                None
+            }
+            ServerMsg::FileEnd { id, sha256 } => {
+                downloads.end(shared, id, &sha256);
+                None
+            }
+            ServerMsg::FileResult { id, ok, message } => {
+                file_result(shared, id, ok, &message);
+                None
+            }
+            msg => {
+                if matches!(msg, ServerMsg::Audio { .. }) {
+                    // Only sound that is asked for, from a host that offers it: turned off, it
+                    // stops whether or not the host stops sending it.
+                    if !shared.opts.lock().unwrap().audio || shared.flags() & F_AUDIO == 0 {
+                        sound = None;
+                    } else if sound.is_none() {
+                        sound = Some(Sound::default());
+                    }
+                }
+                on_server_msg(shared, &mut dec, msg, clip, sound.as_mut()).map_err(fatal)?
+            }
+        };
+        if let Some(reply) = reply {
             let _ = out.send(reply);
         }
+    }
+}
+
+fn file_result(shared: &Shared, id: u32, ok: bool, message: &str) {
+    let Some(name) = shared.uploads.lock().unwrap().sent.remove(&id) else {
+        log!("file result for an unknown transfer {id}");
+        return;
+    };
+    let message = printable(message);
+    if ok {
+        shared.toast(format!("sent {name} ({message})"));
+    } else {
+        shared.toast(format!("the host did not take {name}: {message}"));
+    }
+}
+
+/// Queues dropped files for the host, starting the uploader thread if needed.
+fn queue_upload(shared: &Arc<Shared>, paths: Vec<PathBuf>) {
+    let mut u = shared.uploads.lock().unwrap();
+    u.queue.extend(paths);
+    if !u.running {
+        u.running = true;
+        let s = shared.clone();
+        if std::thread::Builder::new().name("upload".into()).spawn(move || uploader(&s)).is_err() {
+            u.running = false;
+            u.queue.clear();
+        }
+    }
+}
+
+fn uploader(shared: &Shared) {
+    loop {
+        let (path, id) = {
+            let mut u = shared.uploads.lock().unwrap();
+            let Some(path) = u.queue.pop_front() else {
+                u.running = false;
+                return;
+            };
+            u.next_id = u.next_id.wrapping_add(1).max(1);
+            (path, u.next_id)
+        };
+        let shown = printable(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string()));
+        let r = match shared.out() {
+            Some(out) => send_file(shared, &out, &path, id),
+            None => Ok(false),
+        };
+        shared.notes(|n| n.progress = None);
+        match r {
+            Ok(true) => {}
+            Ok(false) => {
+                shared.uploads.lock().unwrap().queue.clear();
+                shared.toast(format!("cannot send {shown}: the connection was lost"));
+            }
+            Err(e) => shared.toast(format!("cannot send {shown}: {e}")),
+        }
+    }
+}
+
+/// Sends one file in bulk messages on `out`. Ok(false): that connection ended meanwhile.
+fn send_file(shared: &Shared, out: &OutQueue, path: &Path, id: u32) -> Result<bool> {
+    let mut f = files::Outgoing::open(path, id)?;
+    let (name, size) = (printable(&f.name), f.size);
+    if !out.send_bulk(ClientMsg::FileBegin { id, size, name: f.name.clone() }) {
+        return Ok(false);
+    }
+    // Registered before the data goes out, so a fast FileResult finds it.
+    {
+        let mut u = shared.uploads.lock().unwrap();
+        if u.sent.len() >= 1024 {
+            u.sent.clear();
+        }
+        u.sent.insert(id, name.clone());
+    }
+    let mut buf = Vec::new();
+    let r = (|| -> Result<bool> {
+        while f.next_chunk(&mut buf)? {
+            for part in buf.chunks(core::FILE_MSG_CHUNK) {
+                if !out.send_bulk(ClientMsg::FileData { id, data: part.to_vec() }) {
+                    return Ok(false);
+                }
+            }
+            let p = format!("sending {name} ({} %)", core::percent(f.sent(), size));
+            shared.notes(|n| n.progress = Some(p));
+        }
+        Ok(true)
+    })();
+    crate::util::wipe(&mut buf);
+    match r {
+        Ok(true) => Ok(out.send_bulk(ClientMsg::FileEnd { id, sha256: f.finish() })),
+        Ok(false) => Ok(false),
+        Err(e) => {
+            // Make the host discard what it has (the checksum cannot match), quietly.
+            shared.uploads.lock().unwrap().sent.remove(&id);
+            out.send_bulk(ClientMsg::FileEnd { id, sha256: [0; 32] });
+            Err(e)
+        }
+    }
+}
+
+/// One connection, until it ends: how and why.
+fn connection(shared: &Shared, conn: Connection, clip: Option<&Clipboard>) -> (EndKind, String) {
+    let Connection { stream, mut reader, mut writer, flags, monitors, .. } = conn;
+    let out = Arc::new(OutQueue::default());
+    let installed = match stream.try_clone() {
+        Ok(s) => shared.install(Link { out: out.clone(), stream: Some(s) }, flags, monitors.len()),
+        Err(e) => return (EndKind::Network, e.to_string()),
+    };
+    if !installed {
+        let _ = stream.shutdown(Shutdown::Both);
+        return (EndKind::Closed, String::new());
+    }
+    // Shared with the Windows viewer: acks keep only the newest, and a host that stops reading
+    // ends the connection instead of making the queue grow without end.
+    let (queue, ender) = (out.clone(), stream.try_clone());
+    // What made the writer stop, when that came first: the reader then only saw the shutdown.
+    let failed = Arc::new(Mutex::new(None));
+    let failure = failed.clone();
+    let writer_thread = std::thread::Builder::new().name("send".into()).spawn(move || {
+        let r = (|| -> Result<()> {
+            loop {
+                let m = match queue.next(Duration::from_secs(5)) {
+                    Next::Msg(m) => m,
+                    Next::Idle => ClientMsg::Ping(0),
+                    Next::Closed => return Ok(()),
+                };
+                let mut b = Vec::with_capacity(16);
+                m.encode(&mut b);
+                writer.send(&b)?;
+            }
+        })();
+        if let Err(e) = r {
+            *failure.lock().unwrap() = Some(e);
+        }
+        // The reader stops with it: nothing more would reach the host (also once the queue
+        // gave up on a host that stopped reading).
+        if let Ok(s) = ender {
+            let _ = s.shutdown(Shutdown::Both);
+        }
+    });
+    let r = match &writer_thread {
+        Ok(_) => net_loop(&mut reader, shared, &out, clip),
+        Err(e) => Err(fatal(Error::msg(e.to_string()))),
+    };
+    let written = failed.lock().unwrap().take();
+    out.close();
+    let _ = stream.shutdown(Shutdown::Both);
+    if let Ok(h) = writer_thread {
+        let _ = h.join();
+    }
+    shared.uninstall();
+    shared.notes(|n| n.progress = None);
+    match r {
+        Ok(()) => (EndKind::Closed, "the host closed the connection".into()),
+        Err((EndKind::Fatal, e)) => (EndKind::Fatal, e.to_string()),
+        Err(_) if out.stalled() => (EndKind::Network, core::STALLED.into()),
+        Err((kind, e)) => match written {
+            Some(w) => (core::classify_link_error(&w), w.to_string()),
+            None if kind == EndKind::Closed => (kind, "the host closed the connection".into()),
+            None => (kind, e.to_string()),
+        },
     }
 }
 
@@ -366,6 +958,53 @@ struct Atoms {
     wm_delete: u32,
     net_wm_state: u32,
     fullscreen: u32,
+    utf8: u32,
+    net_wm_name: u32,
+    xdnd: XdndAtoms,
+}
+
+/// The atoms of drag and drop (XDND).
+struct XdndAtoms {
+    aware: u32,
+    enter: u32,
+    position: u32,
+    status: u32,
+    leave: u32,
+    drop: u32,
+    finished: u32,
+    selection: u32,
+    type_list: u32,
+    action_copy: u32,
+    uri_list: u32,
+    /// Where the dropped list is delivered.
+    property: u32,
+}
+
+/// The XDND version this window speaks.
+const XDND_VERSION: u32 = 5;
+
+/// A drag over the window.
+#[derive(Clone, Copy)]
+struct Drag {
+    source: u32,
+    /// The drag offers a `text/uri-list`.
+    files: bool,
+}
+
+/// Text drawn over the picture: the font's widest character, ascent and descent, and the
+/// graphics context that draws it.
+struct TextFont {
+    gc: u32,
+    width: u16,
+    ascent: u16,
+    descent: u16,
+}
+
+/// Sets the window's title, as UTF-8 and in Latin-1 for window managers that know only that.
+fn set_title(conn: &mut Conn, atoms: &Atoms, win: u32, title: &str) -> Result<()> {
+    let latin1: Vec<u8> = title.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect();
+    conn.change_property(win, x11::ATOM_WM_NAME, x11::ATOM_STRING, 8, &latin1)?;
+    conn.change_property(win, atoms.net_wm_name, atoms.utf8, 8, title.as_bytes())
 }
 
 /// The window and everything needed to draw into it.
@@ -397,6 +1036,14 @@ struct View {
     /// this holds: a grab kept after the focus moved would send what is typed into another
     /// local window to the remote.
     focused: bool,
+    /// The title from the host's name; a note follows it.
+    title: String,
+    /// The note shown (`Notes`), and the window area it covers.
+    note: Option<String>,
+    note_area: (u16, u16),
+    /// `None` until a note is first drawn; `Some(None)` where the server has no "fixed" font
+    /// (notes then show in the title only).
+    text: Option<Option<TextFont>>,
 }
 
 impl View {
@@ -418,19 +1065,36 @@ impl View {
             | x11::FOCUS_CHANGE_MASK;
         let black = conn.setup.black;
         let win = conn.create_window(root, x, y, cw, ch, 1, x11::CW_BACK_PIXEL | x11::CW_EVENT_MASK, &[black, mask])?;
+        let utf8 = conn.atom("UTF8_STRING")?;
+        let net_wm_name = conn.atom("_NET_WM_NAME")?;
+        let xdnd = XdndAtoms {
+            aware: conn.atom("XdndAware")?,
+            enter: conn.atom("XdndEnter")?,
+            position: conn.atom("XdndPosition")?,
+            status: conn.atom("XdndStatus")?,
+            leave: conn.atom("XdndLeave")?,
+            drop: conn.atom("XdndDrop")?,
+            finished: conn.atom("XdndFinished")?,
+            selection: conn.atom("XdndSelection")?,
+            type_list: conn.atom("XdndTypeList")?,
+            action_copy: conn.atom("XdndActionCopy")?,
+            uri_list: conn.atom("text/uri-list")?,
+            property: conn.atom("SAFE_RDP_DROP")?,
+        };
         let atoms = Atoms {
             wm_protocols: conn.atom("WM_PROTOCOLS")?,
             wm_delete: conn.atom("WM_DELETE_WINDOW")?,
             net_wm_state: conn.atom("_NET_WM_STATE")?,
             fullscreen: conn.atom("_NET_WM_STATE_FULLSCREEN")?,
+            utf8,
+            net_wm_name,
+            xdnd,
         };
-        let utf8 = conn.atom("UTF8_STRING")?;
-        let net_wm_name = conn.atom("_NET_WM_NAME")?;
-        let latin1: Vec<u8> = title.chars().map(|c| if (c as u32) < 256 { c as u8 } else { b'?' }).collect();
-        conn.change_property(win, x11::ATOM_WM_NAME, x11::ATOM_STRING, 8, &latin1)?;
-        conn.change_property(win, net_wm_name, utf8, 8, title.as_bytes())?;
+        set_title(&mut conn, &atoms, win, title)?;
         conn.change_property(win, x11::ATOM_WM_CLASS, x11::ATOM_STRING, 8, b"safe-rdp\0safe-rdp\0")?;
         conn.change_property(win, atoms.wm_protocols, x11::ATOM_ATOM, 32, &atoms.wm_delete.to_le_bytes())?;
+        // Files can be dropped here (whether they are taken depends on the connection).
+        conn.change_property(win, atoms.xdnd.aware, x11::ATOM_ATOM, 32, &XDND_VERSION.to_le_bytes())?;
         let has_wm = wm_running(&mut conn)?;
         let gc = conn.create_gc(win, black)?;
         let shm = if conn.setup.format.is_bgrx() { conn.shm().unwrap_or(None) } else { None };
@@ -453,6 +1117,10 @@ impl View {
             saved_geometry: None,
             want_grab: false,
             focused: !has_wm,
+            title: title.to_string(),
+            note: None,
+            note_area: (0, 0),
+            text: None,
         };
         if fullscreen {
             if has_wm {
@@ -606,14 +1274,61 @@ impl View {
         if full {
             self.clear_borders()?;
         }
-        self.put(region)
+        self.put(region)?;
+        self.draw_note()
     }
 
     /// Redraws a window area from the canvas (after Expose).
     fn expose(&mut self, (x0, y0, x1, y1): (usize, usize, usize, usize)) -> Result<()> {
         self.clear_borders()?;
         let (dx, dy, _, _) = self.dest;
-        self.put((x0.saturating_sub(dx), y0.saturating_sub(dy), x1.saturating_sub(dx), y1.saturating_sub(dy)))
+        self.put((x0.saturating_sub(dx), y0.saturating_sub(dy), x1.saturating_sub(dx), y1.saturating_sub(dy)))?;
+        self.draw_note()
+    }
+
+    /// Shows `note` after the title and over the picture's top left corner (or nothing).
+    fn set_note(&mut self, note: Option<String>) -> Result<()> {
+        let title = match &note {
+            Some(n) => format!("{} - {n}", self.title),
+            None => self.title.clone(),
+        };
+        set_title(&mut self.conn, &self.atoms, self.win, &title)?;
+        let (w, h) = std::mem::take(&mut self.note_area);
+        self.note = note;
+        if w > 0 && h > 0 {
+            // What the old note covered comes back from the canvas.
+            self.conn.clear_area(self.win, 0, 0, w, h)?;
+            self.expose((0, 0, w as usize, h as usize))?;
+        } else {
+            self.draw_note()?;
+        }
+        Ok(())
+    }
+
+    /// Draws the note over the picture: in full screen the title is not seen.
+    fn draw_note(&mut self) -> Result<()> {
+        let Some(note) = &self.note else { return Ok(()) };
+        if self.text.is_none() {
+            let font = self.conn.open_font("fixed")?;
+            self.text = Some(match self.conn.query_font(font)? {
+                Some((width, ascent, descent)) if width > 0 => {
+                    let gc = self.conn.create_text_gc(self.win, self.conn.setup.white, self.conn.setup.black, font)?;
+                    Some(TextFont { gc, width, ascent, descent })
+                }
+                _ => None,
+            });
+        }
+        let Some(Some(f)) = &self.text else { return Ok(()) };
+        // The core font's own encoding, Latin-1 (others become '?'), and what fits one request.
+        let line: Vec<u8> = note.chars().take(200).map(|c| if (c as u32) < 256 && !c.is_control() { c as u8 } else { b'?' }).collect();
+        let pad = 6u16;
+        let w = (line.len() as u16).saturating_mul(f.width).saturating_add(2 * pad).min(self.size.0.min(u16::MAX as usize) as u16);
+        let h = f.ascent + f.descent + 2 * 3;
+        let (gc, ascent) = (f.gc, f.ascent);
+        self.conn.fill_rectangle(self.win, self.gc, 0, 0, w, h)?;
+        self.conn.image_text8(self.win, gc, pad as i16, (3 + ascent) as i16, &line)?;
+        self.note_area = (w, h);
+        Ok(())
     }
 
     fn set_cursor(&mut self, c: Cursor) -> Result<()> {
@@ -697,9 +1412,14 @@ impl View {
 /// Keyboard, mouse and window-event handling on top of the view.
 struct Ui {
     view: View,
-    out: Arc<OutQueue>,
-    view_only: bool,
-    sas: bool,
+    shared: Arc<Shared>,
+    /// View only by the user's choice (`view_only` adds the host's).
+    own_view_only: bool,
+    /// `Shared::connections` as last seen.
+    connection: u32,
+    drag: Option<Drag>,
+    /// A drop whose file list was asked for: the source to tell when it arrives.
+    dropping: Option<u32>,
     /// Local Ctrl/Alt keys held (evdev codes).
     mods: HashSet<u16>,
     /// Hotkey keys whose release must not reach the host either.
@@ -715,12 +1435,14 @@ struct Ui {
 }
 
 impl Ui {
-    fn new(view: View, out: Arc<OutQueue>, view_only: bool, sas: bool) -> Result<Ui> {
+    fn new(view: View, shared: Arc<Shared>, view_only: bool) -> Result<Ui> {
         let mut ui = Ui {
             view,
-            out,
-            view_only,
-            sas,
+            shared,
+            own_view_only: view_only,
+            connection: 0,
+            drag: None,
+            dropping: None,
             mods: HashSet::new(),
             swallowed: HashSet::new(),
             sent: HashSet::new(),
@@ -738,7 +1460,80 @@ impl Ui {
     }
 
     fn send(&self, m: ClientMsg) {
-        let _ = self.out.send(m);
+        self.shared.send(m);
+    }
+
+    /// View only, by the user's choice or the host's (`F_VIEW_ONLY`).
+    fn view_only(&self) -> bool {
+        self.own_view_only || self.shared.flags() & F_VIEW_ONLY != 0
+    }
+
+    /// Files may go both ways: the host offers it, and this session changes things there.
+    fn files_allowed(&self) -> bool {
+        self.shared.flags() & F_FILES != 0 && !self.view_only()
+    }
+
+    /// Changes a host setting, for the next hello too; the host confirms it with a `State`.
+    fn set(&mut self, key: u8, value: u32) {
+        {
+            let mut o = self.shared.opts.lock().unwrap();
+            match key {
+                SET_QUALITY => o.quality = value as u8,
+                SET_MONITOR => o.monitor = value as u8,
+                SET_AUDIO => o.audio = value == 1,
+                SET_PRIVACY => o.privacy = value == 1,
+                _ => {}
+            }
+        }
+        self.send(ClientMsg::Set { key, value });
+    }
+
+    fn hotkey(&mut self, h: Hotkey) -> Result<()> {
+        let (flags, shared) = (self.shared.flags(), self.shared.clone());
+        let toast = |t: String| shared.toast(t);
+        match h {
+            Hotkey::FullScreen => return self.view.toggle_fullscreen(),
+            // Meant for another window, like the keys typed there.
+            _ if self.typed_elsewhere() => {}
+            Hotkey::Sas if flags & F_SAS != 0 && !self.view_only() => self.send(ClientMsg::Sas),
+            Hotkey::Sas => log!("Ctrl+Alt+Del forwarding is not enabled on the host"),
+            Hotkey::Monitor(m) => {
+                let n = self.shared.monitors.load(Ordering::SeqCst);
+                if n < 2 {
+                    toast("the host has one monitor".into());
+                } else if m != MONITOR_ALL && m >= n {
+                    toast(format!("the host has {n} monitors"));
+                } else {
+                    toast(format!("showing {}", monitor_name(m)));
+                    self.set(SET_MONITOR, m as u32);
+                }
+            }
+            Hotkey::GetFiles if self.files_allowed() => {
+                self.shared.pull.lock().unwrap().request(self.shared.ms());
+                toast("asking the host for the files copied there...".into());
+                self.send(ClientMsg::FilePull);
+            }
+            Hotkey::GetFiles => toast("this session cannot transfer files".into()),
+            Hotkey::Sound if flags & F_AUDIO != 0 => {
+                let on = !self.shared.opts.lock().unwrap().audio;
+                toast(format!("sound {}", if on { "on" } else { "off" }));
+                self.set(SET_AUDIO, on as u32);
+            }
+            Hotkey::Sound => toast("the host does not share its sound".into()),
+            Hotkey::Quality => {
+                let q = next_quality(self.shared.quality.load(Ordering::SeqCst));
+                self.shared.quality.store(q as u8, Ordering::SeqCst);
+                toast(format!("quality: {}", quality_name(q)));
+                self.set(SET_QUALITY, q);
+            }
+            Hotkey::Privacy if flags & F_PRIVACY != 0 && !self.view_only() => {
+                let on = !self.shared.opts.lock().unwrap().privacy;
+                toast(format!("privacy mode {}", if on { "on" } else { "off" }));
+                self.set(SET_PRIVACY, on as u32);
+            }
+            Hotkey::Privacy => toast("the host does not offer privacy mode to this session".into()),
+        }
+        Ok(())
     }
 
     /// Finds the keys the local layout uses for Hangul and Hanja (often Right Alt / Right Ctrl).
@@ -770,7 +1565,7 @@ impl Ui {
         self.swallowed.clear();
         self.sent.clear();
         self.buttons = 0;
-        if !self.view_only {
+        if !self.view_only() {
             self.send(ClientMsg::ReleaseAll);
         }
     }
@@ -798,22 +1593,13 @@ impl Ui {
         // A repeat of a key the host has down is no hotkey and does not stay local: held back,
         // its release would be too, and the key would stay down on the host.
         let held = self.sent.contains(&evdev);
-        if press && !held && ctrl && alt && matches!(evdev, KEY_ENTER | KEY_KPENTER | KEY_END) {
+        if press && !held && ctrl && alt
+            && let Some(h) = hotkey(evdev)
+        {
             self.swallowed.insert(evdev);
-            if evdev == KEY_END {
-                if self.typed_elsewhere() {
-                    // Meant for another window, like the keys below.
-                } else if self.sas && !self.view_only {
-                    self.send(ClientMsg::Sas);
-                } else {
-                    log!("Ctrl+Alt+Del forwarding is not enabled on the host");
-                }
-            } else {
-                self.view.toggle_fullscreen()?;
-            }
-            return Ok(());
+            return self.hotkey(h);
         }
-        if self.view_only {
+        if self.view_only() {
             return Ok(());
         }
         if self.typed_elsewhere() && (press || !held) {
@@ -854,7 +1640,7 @@ impl Ui {
     }
 
     fn on_button(&mut self, press: bool, button: u8, x: i16, y: i16) {
-        if self.view_only {
+        if self.view_only() {
             return;
         }
         let wheel = match button {
@@ -899,7 +1685,7 @@ impl Ui {
             }
             Event::Key { press, keycode, .. } => self.on_key(press, keycode)?,
             Event::Button { press, button, x, y } => self.on_button(press, button, x, y),
-            Event::Motion { x, y } if !self.view_only && !matches!(next, Some(Event::Motion { .. })) => {
+            Event::Motion { x, y } if !self.view_only() && !matches!(next, Some(Event::Motion { .. })) => {
                 let p = self.remote_point(x, y);
                 if self.last_move != Some(p) {
                     self.last_move = Some(p);
@@ -952,10 +1738,98 @@ impl Ui {
             {
                 self.closed = Some("closed".into());
             }
+            Event::ClientMessage { window, kind, format: 32, data } if window == self.view.win => self.on_xdnd(kind, &data)?,
+            Event::SelectionNotify { requestor, selection, property, .. }
+                if requestor == self.view.win && selection == self.view.atoms.xdnd.selection =>
+            {
+                self.dropped(property)?
+            }
             Event::Mapping { request: 1, .. } => self.load_keymap()?,
             _ => {}
         }
         Ok(())
+    }
+
+    /// Drag and drop (XDND): files dragged from a file manager are offered to the host. Any
+    /// program on the display can send these messages, as it can type into other windows with
+    /// XTEST: X11 trusts its clients alike.
+    fn on_xdnd(&mut self, kind: u32, data: &[u8; 20]) -> Result<()> {
+        let a = &self.view.atoms.xdnd;
+        let l = |i: usize| u32::from_le_bytes(data[4 * i..4 * i + 4].try_into().unwrap());
+        let (source, win) = (l(0), self.view.win);
+        if kind == a.enter {
+            let (more, offered) = (l(1) & 1 != 0, [l(2), l(3), l(4)]);
+            let uri_list = a.uri_list;
+            let files = offered.contains(&uri_list)
+                || (more
+                    && self.view.conn.try_get_property(source, a.type_list, x11::ATOM_ATOM, 4 * 64, false)?.is_ok_and(|p| {
+                        p.value.as_chunks::<4>().0.iter().any(|t| u32::from_le_bytes(*t) == uri_list)
+                    }));
+            self.drag = Some(Drag { source, files });
+        } else if kind == a.position {
+            let accept = self.drag.is_some_and(|d| d.source == source && d.files) && self.files_allowed();
+            let (status, copy) = (a.status, a.action_copy);
+            // Positions wanted everywhere (bit 1), the copy accepted or nothing (bit 0).
+            self.xdnd_send(source, status, [win, 2 | accept as u32, 0, 0, if accept { copy } else { x11::NONE }])?;
+        } else if kind == a.leave {
+            self.drag = None;
+        } else if kind == a.drop {
+            let accept = self.drag.take().is_some_and(|d| d.source == source && d.files) && self.files_allowed();
+            if accept {
+                let (selection, uri_list, property) = (a.selection, a.uri_list, a.property);
+                self.view.conn.convert_selection(win, selection, uri_list, property, l(2))?;
+                self.dropping = Some(source);
+            } else {
+                let finished = a.finished;
+                self.xdnd_send(source, finished, [win, 0, 0, 0, 0])?;
+                if !self.files_allowed() {
+                    self.shared.toast("this session cannot transfer files".into());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The dropped file list arrived in `property` (`NONE`: the source could not give it).
+    fn dropped(&mut self, property: u32) -> Result<()> {
+        let Some(source) = self.dropping.take() else { return Ok(()) };
+        let (win, a) = (self.view.win, &self.view.atoms.xdnd);
+        let (finished, copy, uri_list, prop) = (a.finished, a.action_copy, a.uri_list, a.property);
+        let list = if property == x11::NONE {
+            None
+        } else {
+            let p = self.view.conn.get_property(win, prop, x11::ANY_PROPERTY_TYPE, MAX_DROP_LIST, true)?;
+            if p.bytes_after > 0 {
+                self.view.conn.delete_property(win, prop)?;
+            }
+            (p.kind == uri_list && p.bytes_after == 0).then_some(p.value)
+        };
+        let ok = list.is_some();
+        self.xdnd_send(source, finished, [win, ok as u32, if ok { copy } else { x11::NONE }, 0, 0])?;
+        let Some(list) = list else {
+            self.shared.toast("the dropped files could not be read (too many at once?)".into());
+            return Ok(());
+        };
+        let (paths, refused) = dropped_files(&list);
+        if refused > 0 {
+            self.shared.toast(format!("{refused} dropped item(s) are not files on this computer"));
+        }
+        if !paths.is_empty() {
+            queue_upload(&self.shared, paths);
+        }
+        Ok(())
+    }
+
+    fn xdnd_send(&mut self, to: u32, kind: u32, data: [u32; 5]) -> Result<()> {
+        let mut ev = [0u8; 32];
+        ev[0] = 33; // ClientMessage
+        ev[1] = 32;
+        ev[4..8].copy_from_slice(&to.to_le_bytes());
+        ev[8..12].copy_from_slice(&kind.to_le_bytes());
+        for (i, v) in data.iter().enumerate() {
+            ev[12 + 4 * i..16 + 4 * i].copy_from_slice(&v.to_le_bytes());
+        }
+        self.view.conn.send_event(to, 0, &ev)
     }
 
     /// Handles every event received so far.
@@ -970,30 +1844,41 @@ impl Ui {
         Ok(())
     }
 
-    /// Applies frames and cursor changes from the network thread.
+    /// Applies frames, cursor changes, a new connection and notes from the other threads.
     fn sync_remote(&mut self, shared: &Shared) -> Result<()> {
+        let connection = shared.connections.load(Ordering::SeqCst);
+        if connection != self.connection {
+            // A new session on the host: nothing is held down there.
+            self.connection = connection;
+            self.sent.clear();
+            self.buttons = 0;
+            self.last_move = None;
+        }
         self.view.present(shared)?;
         if shared.cursor_changed.swap(false, Ordering::SeqCst) {
             self.view.set_cursor(Cursor::from_u8(shared.cursor.load(Ordering::SeqCst)))?;
         }
+        let note = shared.notes.lock().unwrap().current(Instant::now()).map(str::to_string);
+        if note != self.view.note {
+            self.view.set_note(note)?;
+        }
         Ok(())
     }
 
-    /// Runs until the window is closed or the connection ends.
+    /// Runs until the window is closed or the session ends.
     fn run(&mut self, shared: &Shared, wake: &Wake) -> Result<()> {
         loop {
             self.pump()?;
-            if self.closed.is_none() && self.out.stalled() {
-                self.closed = Some(crate::viewer::STALLED.into());
-            }
-            if self.closed.is_some() || shared.closed.lock().unwrap().is_some() {
+            if self.closed.is_some() || shared.is_closed() {
                 return Ok(());
             }
             self.sync_remote(shared)?;
             if self.view.conn.has_buffered_event() {
                 continue;
             }
-            let ready = x11::wait_readable(&[self.view.conn.fd(), wake.fd()], -1)?;
+            // Woken when a toast runs out too.
+            let timeout = shared.notes.lock().unwrap().changes_in(Instant::now()).map_or(-1, |d| d.as_millis().min(60_000) as i32 + 1);
+            let ready = x11::wait_readable(&[self.view.conn.fd(), wake.fd()], timeout)?;
             if ready[1] {
                 wake.drain();
             }
@@ -1020,97 +1905,133 @@ fn title(host_name: &str, target: &str) -> String {
     if name.is_empty() || name == target { format!("safe-rdp - {target}") } else { format!("safe-rdp - {name} ({target})") }
 }
 
-pub fn run(target: &str, opts: ViewerOptions, psk: Secret<32>) -> Result<()> {
+/// Runs connections, and reconnects, until the session ends (`Shared::close`).
+fn control(shared: &Shared, target: &str, psk: &Secret<32>, mut conn: Connection, clip: Option<&Clipboard>) {
+    let mut reconnected = false;
+    loop {
+        let announced = conn.flags & F_INSTANCE != 0;
+        let started = Instant::now();
+        let (kind, reason) = connection(shared, conn, clip);
+        if shared.is_closed() {
+            return;
+        }
+        let since_notice = shared.last_notice.lock().unwrap().map(|t| t.elapsed());
+        if !core::should_reconnect(kind, started.elapsed(), reconnected, since_notice) {
+            return shared.close(reason);
+        }
+        log!("connection lost: {reason}");
+        shared.notes(|n| n.link = Some(reconnect_note(&reason)));
+        let since = Instant::now();
+        let (mut attempt, mut unanswered) = (0, false);
+        conn = loop {
+            if shared.wait_closed(core::reconnect_delay(attempt)) {
+                return;
+            }
+            let named = announced && !unanswered;
+            let attempt_opts = {
+                let o = shared.opts.lock().unwrap();
+                ViewerOptions { reconnect: true, instance_in_hello: named, ..*o }
+            };
+            match core::connect(target, &attempt_opts, psk).and_then(|c| check_size(c.width, c.height).map(|()| c)) {
+                Ok(c) => break c,
+                Err(e) => {
+                    let text = e.to_string();
+                    log!("reconnect failed: {text}");
+                    attempt += 1;
+                    unanswered |= text == core::HELLO_UNANSWERED;
+                    // Turned away without the instance: the host knows instances after all, and
+                    // the live session may be ours. Named, the next try can take it back.
+                    let name_again = announced && !named && text.starts_with(core::REFUSED);
+                    if name_again {
+                        unanswered = false;
+                    }
+                    if !(name_again || core::retryable(&e)) || since.elapsed() >= core::RECONNECT_FOR {
+                        return shared.close(text);
+                    }
+                    shared.notes(|n| n.link = Some(reconnect_note(&text)));
+                }
+            }
+        };
+        log!("reconnected");
+        shared.notes(|n| n.link = None);
+        reconnected = true;
+    }
+}
+
+pub fn run(target: &str, mut opts: ViewerOptions, psk: Secret<32>) -> Result<()> {
     // Fail before contacting the host if there is no display.
     let conn = Conn::connect(&Target::from_env()?)?;
-    let crate::viewer::Connection { stream, mut reader, mut writer, width: w, height: h, flags, host_name, .. } =
-        crate::viewer::connect(target, &opts, &psk)?;
-    drop(psk);
-    check_size(w, h)?;
-    let view_only = opts.view_only || flags & F_VIEW_ONLY != 0;
+    // The same for all of this viewer's connections: a reconnect can take back its own session.
+    opts.instance = core::new_instance()?;
+    let first = core::connect(target, &opts, &psk)?;
+    check_size(first.width, first.height)?;
+    let (w, h, flags) = (first.width, first.height, first.flags);
     if let Some(warning) = capture_warning(opts.allow_capture) {
         log!("{warning}");
     }
+    let view_only = opts.view_only;
+    let (fullscreen, clipboard) = (opts.fullscreen, opts.clipboard);
+    let title = title(&first.host_name, target);
 
     let wake = Wake::new()?;
-    let shared = Shared::new(w, h, wake.waker()?);
-    // Shared with the Windows viewer: acks keep only the newest, and a host that stops reading
-    // ends the session instead of making the queue grow without end.
-    let out = Arc::new(OutQueue::default());
-    let r = std::thread::scope(|s| -> Result<()> {
-        let shared = &shared;
-        let queue = &*out;
-        s.spawn(move || {
-            let r = (|| -> Result<()> {
-                loop {
-                    let m = match queue.next(Duration::from_secs(5)) {
-                        Next::Msg(m) => m,
-                        Next::Idle => ClientMsg::Ping(0),
-                        Next::Closed => return Ok(()),
-                    };
-                    let mut b = Vec::with_capacity(16);
-                    m.encode(&mut b);
-                    writer.send(&b)?;
-                }
-            })();
-            if let Err(e) = r {
-                shared.close(format!("connection lost: {e}"));
-            }
-        });
+    let shared = Arc::new(Shared::new(w, h, wake.waker()?));
+    *shared.opts.lock().unwrap() = opts;
 
-        let clip = if opts.clipboard && flags & F_CLIPBOARD != 0 {
-            let out = out.clone();
-            // A view-only viewer still gets the host's clipboard, but changes nothing there.
-            match Clipboard::spawn(move |t| {
-                if !view_only {
-                    let _ = out.send(ClientMsg::Clipboard(t));
-                }
-            }) {
-                Ok(c) => Some(c),
-                Err(e) => {
-                    log!("clipboard sharing unavailable: {e}");
-                    None
-                }
+    let clip = if clipboard && flags & F_CLIPBOARD != 0 {
+        let s = shared.clone();
+        // A view-only viewer still gets the host's clipboard, but changes nothing there.
+        match Clipboard::spawn(move |t| {
+            if !view_only && s.flags() & (F_VIEW_ONLY | F_CLIPBOARD) == F_CLIPBOARD {
+                s.send(ClientMsg::Clipboard(t));
             }
-        } else {
-            if opts.clipboard {
-                log!("host has clipboard sharing disabled");
+        }) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                log!("clipboard sharing unavailable: {e}");
+                None
             }
-            None
-        };
-        // Played on the network thread; the player stops when the connection ends.
-        let sound = opts.audio.then(Sound::default);
-        s.spawn(move || {
+        }
+    } else {
+        if clipboard {
+            log!("host has clipboard sharing disabled");
+        }
+        None
+    };
+
+    // The key stays with the session thread while reconnects may need it, and is wiped with it.
+    let session = {
+        let shared = shared.clone();
+        let target = target.to_string();
+        std::thread::Builder::new().name("session".into()).spawn(move || {
             // A panic (a framebuffer that cannot be allocated, say) ends the session with a
             // reason, rather than leaving the window on the last frame.
-            let net = std::panic::AssertUnwindSafe(|| net_loop(&mut reader, shared, queue, clip.as_ref(), sound));
-            let r = std::panic::catch_unwind(net);
-            shared.close(match r {
-                Err(_) => "the viewer failed while handling the host's data (out of memory?)".into(),
-                Ok(Err(e)) if e.to_string() != channel::CLOSED => format!("connection lost: {e}"),
-                Ok(_) => "the host closed the connection".into(),
-            });
-        });
-
-        let ui = View::create(conn, &title(&host_name, target), w, h, opts.fullscreen)
-            .and_then(|view| Ui::new(view, out.clone(), view_only, flags & F_SAS != 0));
-        let r = ui.and_then(|mut ui| {
-            let r = ui.run(shared, &wake);
-            if let Some(reason) = ui.closed.take() {
-                shared.close(reason);
+            let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| control(&shared, &target, &psk, first, clip.as_ref())));
+            if r.is_err() {
+                shared.close("the viewer failed while handling the host's data (out of memory?)".into());
             }
-            let _ = ui.view.conn.destroy_window(ui.view.win);
-            let _ = ui.view.conn.sync();
-            r
-        });
-        if let Err(e) = &r {
-            shared.close(format!("display error: {e}"));
+        })?
+    };
+
+    let ui = View::create(conn, &title, w, h, fullscreen).and_then(|view| Ui::new(view, shared.clone(), view_only));
+    let r = ui.and_then(|mut ui| {
+        let r = ui.run(&shared, &wake);
+        if let Some(reason) = ui.closed.take() {
+            shared.close(reason);
         }
-        // Unblock the network threads: the reader sees the socket close, the writer its queue.
-        let _ = stream.shutdown(Shutdown::Both);
-        out.close();
+        let _ = ui.view.conn.destroy_window(ui.view.win);
+        let _ = ui.view.conn.sync();
         r
     });
+    // Ends the connection of the moment too: its reader sees the socket close, its writer the
+    // queue.
+    shared.close(match &r {
+        Err(e) => format!("display error: {e}"),
+        Ok(()) => "closed".into(),
+    });
+    let until = Instant::now() + CLOSE_WAIT;
+    while !session.is_finished() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(10));
+    }
     // Wipe the remote screen contents before returning.
     shared.ui_fb().px = LockedBuf::new(0);
     r?;
@@ -1130,6 +2051,302 @@ mod tests {
 
     /// The FocusIn/FocusOut mode of a grab itself.
     const NOTIFY_GRAB: u8 = 1;
+
+    #[test]
+    fn hotkeys_and_what_they_do() {
+        assert_eq!(hotkey(KEY_ENTER), Some(Hotkey::FullScreen));
+        assert_eq!(hotkey(KEY_KPENTER), Some(Hotkey::FullScreen));
+        assert_eq!(hotkey(KEY_END), Some(Hotkey::Sas));
+        assert_eq!(hotkey(KEY_1), Some(Hotkey::Monitor(0)));
+        assert_eq!(hotkey(KEY_9), Some(Hotkey::Monitor(8)));
+        assert_eq!(hotkey(KEY_0), Some(Hotkey::Monitor(MONITOR_ALL)));
+        assert_eq!(hotkey(KEY_P), Some(Hotkey::GetFiles));
+        assert_eq!(hotkey(KEY_S), Some(Hotkey::Sound));
+        assert_eq!(hotkey(KEY_Q), Some(Hotkey::Quality));
+        assert_eq!(hotkey(KEY_B), Some(Hotkey::Privacy));
+        // 5..9 and other letters reach the host.
+        for evdev in [6, 10, 30, 44, KEY_LEFTCTRL, KEY_LEFTALT] {
+            assert_eq!(hotkey(evdev), None, "{evdev}");
+        }
+        assert_eq!(next_quality(QUALITY_LOSSLESS as u8), QUALITY_BALANCED);
+        assert_eq!(next_quality(QUALITY_BALANCED as u8), QUALITY_LOW);
+        assert_eq!(next_quality(QUALITY_LOW as u8), QUALITY_LOSSLESS);
+        // The host's own choice is its default, balanced.
+        assert_eq!(next_quality(QUALITY_DEFAULT), QUALITY_LOW);
+        assert_eq!(monitor_name(1), "monitor 2");
+        assert_eq!(monitor_name(MONITOR_ALL), "all monitors");
+    }
+
+    #[test]
+    fn host_states_confirm_or_end_what_was_asked_for() {
+        let mut o = ViewerOptions { audio: true, ..Default::default() };
+        // Confirmed: nothing to say.
+        assert_eq!(on_state(&mut o, SET_AUDIO, 1), (None, None));
+        assert!(o.audio);
+        // Ended by the host.
+        assert_eq!(on_state(&mut o, SET_AUDIO, 0), (None, Some("sound off".into())));
+        assert!(!o.audio);
+        // Started by the host: turned off again, quietly.
+        assert_eq!(on_state(&mut o, SET_AUDIO, 1), (Some(ClientMsg::Set { key: SET_AUDIO, value: 0 }), None));
+        assert!(!o.audio);
+        // Unavailable: said only to who asked.
+        assert_eq!(on_state(&mut o, SET_PRIVACY, STATE_UNAVAILABLE), (None, None));
+        o.privacy = true;
+        let (reply, note) = on_state(&mut o, SET_PRIVACY, STATE_UNAVAILABLE);
+        assert!(reply.is_none() && note.is_some_and(|n| n.contains("privacy")));
+        assert!(!o.privacy, "not asked again on the next hello");
+        // The monitor shown is what the next hello asks for; one other than asked is told.
+        assert_eq!(on_state(&mut o, SET_MONITOR, 1), (None, None));
+        assert_eq!(o.monitor, 1);
+        assert_eq!(on_state(&mut o, SET_MONITOR, 1), (None, None));
+        assert_eq!(on_state(&mut o, SET_MONITOR, MONITOR_ALL as u32), (None, Some("showing all monitors".into())));
+        assert_eq!(o.monitor, MONITOR_ALL);
+        assert_eq!(on_state(&mut o, SET_MONITOR, STATE_UNAVAILABLE), (None, None));
+        assert_eq!(o.monitor, MONITOR_ALL);
+        assert_eq!(on_state(&mut o, SET_QUALITY, 2), (None, None));
+    }
+
+    #[test]
+    fn reconnect_notes_are_short_and_plain() {
+        assert_eq!(reconnect_note(""), "reconnecting...");
+        assert_eq!(reconnect_note("connection reset"), "reconnecting (connection reset)...");
+        let n = reconnect_note(&format!("evil\x1b[2J\n{}", "x".repeat(500)));
+        assert!(!n.contains('\x1b') && !n.contains('\n') && n.chars().count() < 160, "{n}");
+    }
+
+    #[test]
+    fn notes_show_the_link_first_and_toasts_for_a_while() {
+        let now = Instant::now();
+        let mut n = Notes::default();
+        assert_eq!(n.current(now), None);
+        n.toast = Some(("sound on".into(), now + TOAST));
+        assert_eq!(n.current(now), Some("sound on"));
+        assert_eq!(n.changes_in(now), Some(TOAST));
+        assert_eq!(n.current(now + TOAST), None);
+        n.progress = Some("sending a.txt (5 %)".into());
+        assert_eq!(n.current(now), Some("sending a.txt (5 %)"));
+        n.link = Some(reconnect_note("timed out"));
+        assert_eq!(n.current(now), Some("reconnecting (timed out)..."));
+    }
+
+    #[test]
+    fn dropped_uri_lists_name_local_files_only() {
+        let list = b"# from a file manager\r\nfile:///home/u/a%20b.txt\r\nfile://localhost/tmp/x\r\nfile:/tmp/y\r\n\
+            file://other-pc/home/u/secret\r\nhttps://example.com/f\r\nfile:///tmp/bad%zz\r\nfile:///tmp/nul%00x\r\n\
+            file://LOCALHOST/tmp/%C3%A9\r\nfile:relative\r\n\r\n";
+        let (paths, refused) = dropped_files(list);
+        let want: Vec<PathBuf> = ["/home/u/a b.txt", "/tmp/x", "/tmp/y", "/tmp/é"].iter().map(PathBuf::from).collect();
+        assert_eq!(paths, want);
+        assert_eq!(refused, 5);
+        // Not UTF-8: taken as the bytes it is.
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(file_uri_path(b"file:///tmp/%ff").unwrap().as_os_str().as_bytes(), b"/tmp/\xff");
+        assert_eq!(percent_decode(b"%4"), None);
+        assert_eq!(percent_decode(b"a%2Fb").unwrap(), b"a/b");
+        assert_eq!(dropped_files(b""), (Vec::new(), 0));
+    }
+
+    /// Files from the host are taken only after a request, saved complete and checked.
+    #[test]
+    fn host_files_come_only_when_asked_for() {
+        let wake = Wake::new().unwrap();
+        let shared = Shared::new(8, 8, wake.waker().unwrap());
+        let dir = std::env::temp_dir().join(format!("srdp-viewer-pull-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut d = Downloads { active: HashMap::new(), dir: Some(dir.clone()) };
+        let data = b"from the host".to_vec();
+        let sha = crate::crypto::sha256(&[&data]);
+        // A host that offers no files gets nothing taken, asked or not.
+        shared.pull.lock().unwrap().request(shared.ms());
+        d.begin(&shared, 1, data.len() as u64, "a.txt");
+        assert!(d.active.is_empty());
+        shared.flags.store(F_FILES, Ordering::SeqCst);
+        // Nobody asked (a fresh session): refused.
+        let unasked = Shared::new(8, 8, wake.waker().unwrap());
+        unasked.flags.store(F_FILES, Ordering::SeqCst);
+        d.begin(&unasked, 2, data.len() as u64, "b.txt");
+        assert!(d.active.is_empty());
+        // Asked: taken, and saved once complete.
+        d.begin(&shared, 3, data.len() as u64, "c.txt");
+        d.data(&shared, 3, &data);
+        d.end(&shared, 3, &sha);
+        assert_eq!(std::fs::read(dir.join("c.txt")).unwrap(), data);
+        // Saved under another name, never over the first; a wrong checksum leaves nothing.
+        d.begin(&shared, 4, data.len() as u64, "c.txt");
+        d.data(&shared, 4, &data);
+        d.end(&shared, 4, &[0; 32]);
+        // A name that is a path is refused.
+        d.begin(&shared, 5, 1, "../evil");
+        assert!(d.active.is_empty());
+        // Unfinished at the end of the connection: discarded.
+        d.begin(&shared, 6, data.len() as u64, "d.txt");
+        d.data(&shared, 6, &data[..3]);
+        drop(d);
+        // A view-only session takes none.
+        shared.opts.lock().unwrap().view_only = true;
+        let mut d = Downloads { active: HashMap::new(), dir: Some(dir.clone()) };
+        d.begin(&shared, 7, 1, "e.txt");
+        assert!(d.active.is_empty());
+        let mut names: Vec<String> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
+        names.sort();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names, ["c.txt"]);
+    }
+
+    #[test]
+    fn file_results_name_the_file_sent() {
+        let wake = Wake::new().unwrap();
+        let shared = Shared::new(8, 8, wake.waker().unwrap());
+        shared.uploads.lock().unwrap().sent.insert(9, "a.txt".into());
+        file_result(&shared, 9, false, "disk\x1b full");
+        let toast = shared.notes.lock().unwrap().toast.clone().unwrap().0;
+        assert_eq!(toast, "the host did not take a.txt: disk? full");
+        // An unknown one (or the same twice) says nothing.
+        file_result(&shared, 9, true, "x");
+        assert_eq!(shared.notes.lock().unwrap().toast.clone().unwrap().0, toast);
+    }
+
+    /// Files dragged from another program are sent to the host (only when the session may
+    /// send files); Ctrl+Alt+P asks for the host's files and stays local; notes show in the
+    /// title and over the picture, and go again.
+    #[test]
+    #[ignore = "needs Xvfb; run on the Linux test host with --ignored"]
+    fn drops_hotkeys_and_notes() {
+        let vd = VirtualDisplay::spawn(Some(86), 400, 300, None).unwrap();
+        let t = vd.target();
+        let view = View::create(Conn::connect(&t).unwrap(), "safe-rdp - drop", 640, 480, false).unwrap();
+        let rx = Arc::new(OutQueue::default());
+        let shared = linked(rx.clone());
+        let mut ui = Ui::new(view, shared.clone(), false).unwrap();
+        let target = ui.view.win;
+        ui.view.conn.sync().unwrap();
+
+        // A drag source: another client with a window and the XdndSelection.
+        let mut src = Conn::connect(&t).unwrap();
+        let root = src.root();
+        let source = src.create_window(root, 0, 0, 10, 10, 1, 0, &[]).unwrap();
+        let atom = |c: &mut Conn, n: &str| c.atom(n).unwrap();
+        let (enter, position, drop_, status, finished) =
+            (atom(&mut src, "XdndEnter"), atom(&mut src, "XdndPosition"), atom(&mut src, "XdndDrop"), atom(&mut src, "XdndStatus"), atom(&mut src, "XdndFinished"));
+        let (selection, uri_list, copy) = (atom(&mut src, "XdndSelection"), atom(&mut src, "text/uri-list"), atom(&mut src, "XdndActionCopy"));
+        src.set_selection_owner(source, selection, x11::CURRENT_TIME).unwrap();
+        let send = |c: &mut Conn, kind: u32, data: [u32; 5]| {
+            let mut ev = [0u8; 32];
+            ev[0] = 33;
+            ev[1] = 32;
+            ev[4..8].copy_from_slice(&target.to_le_bytes());
+            ev[8..12].copy_from_slice(&kind.to_le_bytes());
+            for (i, v) in data.iter().enumerate() {
+                ev[12 + 4 * i..16 + 4 * i].copy_from_slice(&v.to_le_bytes());
+            }
+            c.send_event(target, 0, &ev).unwrap();
+            c.sync().unwrap();
+        };
+        // The source's next XDND answer, pumping the viewer meanwhile.
+        let answer = |ui: &mut Ui, src: &mut Conn, list: &[u8]| -> (u32, [u32; 5]) {
+            let mut got = None;
+            pump_until(ui, |_| {
+                while let Some(e) = src.wait_event(Duration::from_millis(5)).unwrap() {
+                    match e {
+                        Event::ClientMessage { kind, data, .. } => {
+                            let l = |i: usize| u32::from_le_bytes(data[4 * i..4 * i + 4].try_into().unwrap());
+                            got = Some((kind, [l(0), l(1), l(2), l(3), l(4)]));
+                        }
+                        Event::SelectionRequest { time, requestor, selection, target: kind, property } => {
+                            src.change_property(requestor, property, kind, 8, list).unwrap();
+                            let mut ev = [0u8; 32];
+                            ev[0] = 31; // SelectionNotify
+                            for (i, v) in [time, requestor, selection, kind, property].iter().enumerate() {
+                                ev[4 + 4 * i..8 + 4 * i].copy_from_slice(&v.to_le_bytes());
+                            }
+                            src.send_event(requestor, 0, &ev).unwrap();
+                            src.sync().unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+                got.is_some()
+            });
+            got.unwrap()
+        };
+        let dir = std::env::temp_dir().join(format!("srdp-viewer-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("drop me.txt");
+        std::fs::write(&file, b"dropped").unwrap();
+        let list = format!("file://{}\r\nhttps://example.com/\r\n", file.display().to_string().replace(' ', "%20"));
+
+        // No files in this session: the drop is turned down.
+        send(&mut src, enter, [source, XDND_VERSION << 24, uri_list, 0, 0]);
+        send(&mut src, position, [source, 0, 0, 0, copy]);
+        assert_eq!(answer(&mut ui, &mut src, list.as_bytes()), (status, [target, 2, 0, 0, 0]));
+        send(&mut src, drop_, [source, 0, 0, 0, 0]);
+        assert_eq!(answer(&mut ui, &mut src, list.as_bytes()), (finished, [target, 0, 0, 0, 0]));
+        assert!(drain_messages(&rx).is_empty());
+
+        // With files: accepted, read, finished, and the local file sent.
+        shared.flags.store(F_FILES, Ordering::SeqCst);
+        send(&mut src, enter, [source, XDND_VERSION << 24, uri_list, 0, 0]);
+        send(&mut src, position, [source, 0, 0, 0, copy]);
+        assert_eq!(answer(&mut ui, &mut src, list.as_bytes()), (status, [target, 3, 0, 0, copy]));
+        send(&mut src, drop_, [source, 0, 0, 0, 0]);
+        assert_eq!(answer(&mut ui, &mut src, list.as_bytes()), (finished, [target, 1, copy, 0, 0]));
+        let mut got = Vec::new();
+        pump_until(&mut ui, |_| {
+            got.extend(drain_messages(&rx));
+            got.iter().any(|m| matches!(m, ClientMsg::FileEnd { .. }))
+        });
+        let sha = crate::crypto::sha256(&[b"dropped"]);
+        assert_eq!(
+            got,
+            [
+                ClientMsg::FileBegin { id: 1, size: 7, name: "drop me.txt".into() },
+                ClientMsg::FileData { id: 1, data: b"dropped".to_vec() },
+                ClientMsg::FileEnd { id: 1, sha256: sha },
+            ]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // The web link was not taken: said so.
+        assert!(shared.notes.lock().unwrap().toast.as_ref().is_some_and(|(t, _)| t.contains("not files on this computer")));
+
+        // Ctrl+Alt+P asks for the host's files; neither P press nor release reaches the host.
+        shared.notes(|n| *n = Notes::default());
+        ui.view.conn.set_input_focus(ui.view.win).unwrap();
+        ui.view.conn.sync().unwrap();
+        let mut inj = Injector::on(t.clone());
+        let (ctrl, alt, p) = ((0xa2, 0x1d), (0xa4, 0x38), (0x50, 0x19));
+        for ((vk, scan), flags) in [(ctrl, 0), (alt, 0), (p, 0), (p, KEY_UP), (alt, KEY_UP), (ctrl, KEY_UP)] {
+            inj.handle(&ClientMsg::Key { vk, scan, flags });
+        }
+        let mut got = Vec::new();
+        pump_until(&mut ui, |_| {
+            got.extend(drain_messages(&rx));
+            got.iter().filter(|m| matches!(m, ClientMsg::Key { .. })).count() == 4
+        });
+        assert!(got.contains(&ClientMsg::FilePull), "{got:?}");
+        assert!(!got.iter().any(|m| matches!(m, ClientMsg::Key { scan: 0x19, .. })), "{got:?}");
+        assert!(shared.pull.lock().unwrap().begin(shared.ms()).is_some(), "files are taken now");
+
+        // The note: in the title and drawn in the corner, then gone.
+        let lit = |ui: &mut Ui| {
+            let mut px = vec![0u8; 200 * 20 * 4];
+            ui.view.conn.get_image(ui.view.win, 0, 0, 200, 20, &mut px).unwrap();
+            px.as_chunks::<4>().0.iter().filter(|p| p[..3] != [0, 0, 0]).count()
+        };
+        ui.sync_remote(&shared).unwrap();
+        ui.view.conn.sync().unwrap();
+        assert!(ui.view.note.as_deref().is_some_and(|n| n.contains("asking the host")));
+        let name = ui.view.atoms.net_wm_name;
+        let utf8 = ui.view.atoms.utf8;
+        let title = ui.view.conn.get_property(target, name, utf8, 1024, false).unwrap();
+        assert!(String::from_utf8_lossy(&title.value).starts_with("safe-rdp - drop - asking the host"), "{:?}", title.value);
+        assert!(lit(&mut ui) > 50, "the note is drawn");
+        shared.notes(|n| *n = Notes::default());
+        ui.sync_remote(&shared).unwrap();
+        ui.view.conn.sync().unwrap();
+        assert_eq!(lit(&mut ui), 0, "and wiped again");
+        let title = ui.view.conn.get_property(target, name, utf8, 1024, false).unwrap();
+        assert_eq!(title.value, b"safe-rdp - drop");
+    }
 
     #[test]
     fn scaling() {
@@ -1274,10 +2491,6 @@ mod tests {
         // Audio nobody asked for is ignored.
         let msg = ServerMsg::Audio { seq: 4, rate: 1, channels: 9, codec: 0, data: &[] };
         assert_eq!(on_server_msg(&shared, &mut dec, msg, None, None).unwrap(), None);
-        for key in [SET_AUDIO, SET_PRIVACY] {
-            let msg = ServerMsg::State { key, value: STATE_UNAVAILABLE };
-            assert_eq!(on_server_msg(&shared, &mut dec, msg, None, None).unwrap(), None);
-        }
     }
 
     #[test]
@@ -1314,6 +2527,14 @@ mod tests {
         let mut px = [0u8; 4];
         view.conn.get_image(view.win, x, y, 1, 1, &mut px).unwrap();
         [px[0], px[1], px[2]]
+    }
+
+    /// Shared state whose connection sends into `out`.
+    fn linked(out: Arc<OutQueue>) -> Arc<Shared> {
+        let wake = Wake::new().unwrap();
+        let s = Arc::new(Shared::new(8, 8, wake.waker().unwrap()));
+        assert!(s.install(Link { out, stream: None }, 0, 1));
+        s
     }
 
     fn drain_messages(out: &OutQueue) -> Vec<ClientMsg> {
@@ -1371,9 +2592,9 @@ mod tests {
 
         let (w, h) = (area.width as usize, area.height as usize);
         let wake = Wake::new().unwrap();
-        let shared = Shared::new(w, h, wake.waker().unwrap());
+        let shared = Arc::new(Shared::new(w, h, wake.waker().unwrap()));
         let view = View::create(Conn::connect(&t).unwrap(), "safe-rdp - pipeline", w, h, false).unwrap();
-        let mut ui = Ui::new(view, Arc::default(), false, false).unwrap();
+        let mut ui = Ui::new(view, shared.clone(), false).unwrap();
         let win = ui.view.win;
         ui.view.conn.configure_window(win, x11::CONFIG_X | x11::CONFIG_Y, &[800, 60]).unwrap();
         ui.view.conn.sync().unwrap();
@@ -1415,10 +2636,11 @@ mod tests {
         }
 
         let wake = Wake::new().unwrap();
-        let shared = Shared::new(rw, rh, wake.waker().unwrap());
+        let shared = Arc::new(Shared::new(rw, rh, wake.waker().unwrap()));
         let view = View::create(Conn::connect(&t).unwrap(), "safe-rdp - test", rw, rh, false).unwrap();
         let rx = Arc::new(OutQueue::default());
-        let mut ui = Ui::new(view, rx.clone(), false, false).unwrap();
+        assert!(shared.install(Link { out: rx.clone(), stream: None }, 0, 1));
+        let mut ui = Ui::new(view, shared.clone(), false).unwrap();
         // 90% of 400x300 keeps the aspect ratio: 360x270, so the image fills the window.
         assert_eq!(ui.view.size, (360, 270));
         ui.view.conn.sync().unwrap();
@@ -1537,7 +2759,7 @@ mod tests {
         let t = vd.target();
         let view = View::create(Conn::connect(&t).unwrap(), "safe-rdp - focus", 640, 480, false).unwrap();
         let rx = Arc::new(OutQueue::default());
-        let mut ui = Ui::new(view, rx.clone(), false, false).unwrap();
+        let mut ui = Ui::new(view, linked(rx.clone()), false).unwrap();
         // Another local program with a window of its own.
         let mut other = Conn::connect(&t).unwrap();
         let root = other.root();
@@ -1657,7 +2879,7 @@ mod tests {
         let t = vd.target();
         let view = View::create(Conn::connect(&t).unwrap(), "safe-rdp - pointer root", 640, 480, false).unwrap();
         let rx = Arc::new(OutQueue::default());
-        let mut ui = Ui::new(view, rx.clone(), false, false).unwrap();
+        let mut ui = Ui::new(view, linked(rx.clone()), false).unwrap();
         let mut other = Conn::connect(&t).unwrap();
         let root = other.root();
         let win = other.create_window(root, 0, 0, 50, 50, 1, x11::CW_EVENT_MASK, &[x11::KEY_PRESS_MASK]).unwrap();
@@ -1732,7 +2954,7 @@ mod tests {
         let view = View::create(Conn::connect(&t).unwrap(), "safe-rdp - pointer focus", 640, 480, true).unwrap();
         assert!(view.has_wm && view.fullscreen && !view.focused);
         let rx = Arc::new(OutQueue::default());
-        let mut ui = Ui::new(view, rx.clone(), false, false).unwrap();
+        let mut ui = Ui::new(view, linked(rx.clone()), false).unwrap();
         ui.view.conn.sync().unwrap();
         let viewer = ui.view.win;
         // Another local program (a terminal, a password prompt) with a window of its own.
@@ -1858,7 +3080,7 @@ mod tests {
         let vd = VirtualDisplay::spawn(Some(97), 400, 300, None).unwrap();
         let view = View::create(Conn::connect(&vd.target()).unwrap(), "safe-rdp - keys", 640, 480, false).unwrap();
         let rx = Arc::new(OutQueue::default());
-        let mut ui = Ui::new(view, rx.clone(), false, false).unwrap();
+        let mut ui = Ui::new(view, linked(rx.clone()), false).unwrap();
         let key = |evdev: u16| (evdev + X_KEYCODE_OFFSET) as u8;
         let (ctrl, alt, enter, e, a) = (key(KEY_LEFTCTRL), key(KEY_LEFTALT), key(KEY_ENTER), key(18), key(30));
         let type_keys = |ui: &mut Ui, keys: &[(bool, u8)]| {

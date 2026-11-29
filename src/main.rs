@@ -36,7 +36,10 @@ USAGE:
   safe-rdp keygen [--force]          Create a new key, store it for this user, print it once
   safe-rdp key import                Store a key (paste it at the prompt) for this user
   safe-rdp key show                  Print the stored key (to set up the other machine)
-  safe-rdp key qr                    Show the stored key as a QR code for the Android app
+  safe-rdp key qr [--address <host[:port]>|--address auto]
+                                     Show the stored key as a QR code for the Android app;
+                                     with this PC's address (auto: its Tailscale name) the
+                                     app also adds it as a host
   safe-rdp key forget                Delete the stored key
 
   safe-rdp host [HOST OPTIONS]       Share this screen (runs in the current session)
@@ -93,9 +96,12 @@ VIEWER OPTIONS:
   --privacy                Blank the host's screen and block its local input while connected
   --key-file <path>        Read the key from a text file
 
-In the viewer: the connection bar (top edge in full screen) switches monitor, quality, scale,
-sound, clipboard and privacy; drop files on the window to send them; received files go to
-Downloads/safe-rdp. Hotkeys: Ctrl+Alt+Enter full screen, Ctrl+Alt+End sends Ctrl+Alt+Del.
+In the viewer: the connection bar (top edge in full screen; Windows) switches monitor, quality,
+scale (also fit or actual size), sound, clipboard and privacy; drop files on the window to send
+them; received files go to Downloads/safe-rdp. A lost connection is taken up again by itself.
+Hotkeys: Ctrl+Alt+Enter full screen, Ctrl+Alt+End sends Ctrl+Alt+Del, Ctrl+Alt+1..9 / 0 shows
+monitor n / all monitors (a host with several); on Linux also Ctrl+Alt+P gets the files copied
+on the host, Ctrl+Alt+S sound, Ctrl+Alt+Q quality, Ctrl+Alt+B privacy.
 ";
 
 /// Set when the host should stop (launcher closed our stdin).
@@ -665,8 +671,8 @@ fn key_cmd(args: &[String]) -> Result<()> {
             Ok(())
         }
         Some("qr") => {
-            no_args(&args[1..])?;
-            show_key_qr(&keystore::load_user_key()?)
+            let address = qr_address(&args[1..])?;
+            show_key_qr(&keystore::load_user_key()?, address.as_deref())
         }
         Some("forget") => {
             no_args(&args[1..])?;
@@ -686,21 +692,44 @@ fn key_cmd(args: &[String]) -> Result<()> {
     }
 }
 
-/// Shows the key as a QR code for the Android app to scan, until Enter is pressed; then clears
-/// the screen and the terminal's scrollback.
-fn show_key_qr(k: &Secret<32>) -> Result<()> {
+/// `key qr`'s options: the address to add to the code (`keys::pairing_text`), if any.
+fn qr_address(args: &[String]) -> Result<Option<String>> {
+    let mut it = args.iter();
+    let Some(a) = it.next() else { return Ok(None) };
+    if a != "--address" {
+        bail!("unknown option '{a}' (see `safe-rdp help`)");
+    }
+    let v = next(&mut it, a)?;
+    no_args(it.as_slice())?;
+    let address = if v == "auto" {
+        let st = tailscale::status().map_err(|p| format!("cannot ask Tailscale for this PC's name: {p}"))?;
+        st.self_device()
+            .and_then(|d| d.pairing_address(proto::DEFAULT_PORT))
+            .ok_or("Tailscale reports no name or IPv4 address for this PC; give it with --address <host[:port]>")?
+    } else if keys::valid_pairing_address(v) {
+        v.to_string()
+    } else {
+        bail!("'{v}' is not a host name or IPv4 address (with an optional :port)");
+    };
+    Ok(Some(address))
+}
+
+/// Shows the key (and `address`, if given) as a QR code for the Android app to scan, until a key
+/// is pressed; then clears the screen and the terminal's scrollback.
+fn show_key_qr(k: &Secret<32>, address: Option<&str>) -> Result<()> {
     use std::io::{IsTerminal, Write};
     if !std::io::stdout().is_terminal() || !std::io::stdin().is_terminal() {
         bail!("`key qr` runs on a terminal only (the code is the key: it must not go to a file or a pipe, and a key on the terminal clears it)");
     }
     #[cfg(windows)]
     platform::clearable_console()?;
-    let mut text = keys::format_key(k);
+    let mut text = keys::pairing_text(k, address);
     let code = qr::encode(text.as_bytes(), qr::Ecc::M);
     unsafe { util::wipe(text.as_bytes_mut()) };
     let mut drawing = code?.to_terminal();
     let mut out = std::io::stdout();
-    let shown = write!(out, "\n{drawing}\nScan it in the safe-rdp app (Keys > Scan QR code), then press any key to clear the screen.")
+    let also = address.map_or(String::new(), |a| format!(" It also adds {a} as a host."));
+    let shown = write!(out, "\n{drawing}\nScan it in the safe-rdp app (Keys > Scan QR code), then press any key to clear the screen.{also}")
         .and_then(|()| out.flush());
     unsafe { util::wipe(drawing.as_bytes_mut()) };
     // Any key, Ctrl+C too, ends the wait without ending the program first.

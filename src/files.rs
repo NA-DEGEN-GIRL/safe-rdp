@@ -283,7 +283,7 @@ fn space(f: &File) -> Option<(u64, u64)> {
 fn space(f: &File) -> Option<(u64, u64)> {
     use std::ffi::{c_int, c_ulong};
     use std::os::fd::AsRawFd;
-    /// The start of `struct statvfs` (glibc and musl); the rest is never read but must fit.
+    /// The start of `struct statvfs` (glibc, musl and Bionic); the rest is never read but must fit.
     #[repr(C)]
     struct StatVfs {
         bsize: c_ulong,
@@ -547,16 +547,22 @@ impl Outgoing {
             Err(_) if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) => bail!("{} is not a regular file", path.display()),
             Err(e) => return Err(e.into()),
         };
+        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        Outgoing::from_file(file, name, id).map_err(|e| format!("{}: {e}", path.display()).into())
+    }
+
+    /// A file opened elsewhere (the Android viewer gets one from the system's file picker), to
+    /// be sent as `name`.
+    pub fn from_file(file: File, name: String, id: u32) -> Result<Outgoing> {
         let meta = file.metadata()?;
         if !meta.is_file() {
-            bail!("{} is not a regular file", path.display());
+            bail!("not a regular file");
         }
         if meta.len() > MAX_FILE_SIZE {
-            bail!("{} is too large", path.display());
+            bail!("too large");
         }
-        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
         if !valid_file_name(&name) {
-            bail!("unsupported file name: {}", path.display());
+            bail!("unsupported file name");
         }
         Ok(Outgoing { id, name, size: meta.len(), file, sent: 0, hash: Sha256::new() })
     }

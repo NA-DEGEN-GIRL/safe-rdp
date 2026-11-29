@@ -30,15 +30,20 @@ safe-rdp is designed not to leave persistent data like this behind.
    (the copied key is kept out of clipboard history and cloud sync, or not copied at all if Windows will not keep it out, and is
    cleared automatically after 60 seconds, retried every second while another program holds the clipboard).
    Replacing or removing the key there restarts (or stops) sharing from the launcher and disconnects anyone connected;
-   while it is sharing, a key changed in a terminal (`keygen --force`, `key import`, `key forget`) is picked up within about 2 seconds
+   while it is sharing, a key changed in a terminal (`keygen --force`, `key import`, `key forget`) is picked up within about 2 seconds.
+   For the Android app, *Show QR code* on the same tab shows the key as a QR code (kept out of screenshots and screen sharing,
+   closed after a minute); with this PC's Tailscale name in it, one scan in the app (*Add by QR*) stores the key and adds the PC
+   as a host
 4. Remote PC: on the **Share this PC** tab, click *Start sharing*. Choose the features to allow (control, clipboard, files, sound, privacy screen;
    only control starts ticked)
 5. Local PC: on the **Connect** tab, double-click the remote PC in the list of Tailscale devices. *Share clipboard* and *Play sound* are
    opt-in there, as on the command line (settings saved by earlier versions have both turned off once); *Quality* starts at *Default*,
-   the host's choice
+   the host's choice. Each host remembers the options it was last connected with, and picking it again restores them; press
+   Delete in the open list of recent hosts to forget one
 
 The **connection bar** at the top of the viewer window switches monitor, quality and scale, and handles the clipboard, sending/getting files,
 sound, the privacy screen, full screen and disconnecting. In full screen it appears when you move the mouse to the top center of the screen.
+Its scale menu also chooses between *Fit to window* and *Actual size (1:1)*, where the picture scrolls as the pointer nears an edge.
 Buttons for features the host does not allow are hidden, and a dropped connection is re-established automatically
 (after 1, 2, 4, 8, 16, 30 seconds, giving up after 2 minutes; it stops at once if the key is wrong).
 An automatic reconnect takes back only its own session: if another viewer is connected by then, the host turns it away
@@ -65,6 +70,11 @@ safe-rdp connect remote-pc     # MagicDNS name, Tailscale IP or host:port
 |---|---|
 | `Ctrl+Alt+Enter` | Toggle full screen |
 | `Ctrl+Alt+End` | Send Ctrl+Alt+Del to the remote (Windows service mode + `--enable-sas`) |
+| `Ctrl+Alt+1`…`9` / `Ctrl+Alt+0` | Show monitor n / all monitors (a host with several; on Windows the keys go to the remote otherwise) |
+| `Ctrl+Alt+P` | Linux viewer: get the files copied on the host (accepted for 30 s after asking) |
+| `Ctrl+Alt+S` / `Q` / `B` | Linux viewer: sound on/off, next quality, privacy screen on/off |
+
+With several monitors on the host, Ctrl+Alt+0…9 cannot be typed to it on a keyboard layout where Ctrl+Alt stands for AltGr.
 
 In windowed mode the Win key, Alt+Tab, Alt+Esc and Ctrl+Esc stay local (the same as mstsc's default), together with the
 Ctrl/Alt/Shift held for them, so Ctrl+Shift+Esc, Alt+Shift+Tab and Ctrl+Win+arrow keys work locally too (a Windows remote does
@@ -102,8 +112,10 @@ loongarch) stop with a compile error until their system constants have been chec
   command in the background; keep it running in the foreground (`exec program`).
   To keep other users on the same server from hijacking the virtual display, every connection checks with `SO_PEERCRED`
   that the X server is the Xvfb process we started, and the owner of `/tmp/.X11-unix` is checked as well.
-- **Viewer**: `safe-rdp connect` opens an X11 window (there is no connection bar; use the shortcuts and command-line options).
-  It does not reconnect by itself, and X11 cannot keep its window out of screenshots or recordings (it warns at start).
+- **Viewer**: `safe-rdp connect` opens an X11 window (there is no connection bar; use the shortcuts above and the command-line
+  options). A dropped connection is re-established as in the Windows viewer (the title and a line in the window say so meanwhile).
+  Files dropped on the window from a file manager are sent to the host (not in a view-only session). X11 cannot keep its window
+  out of screenshots or recordings (it warns at start).
 - The key is stored in `~/.config/safe-rdp/key` (directory 0700, file 0600; a relative `$XDG_CONFIG_HOME` is ignored). A key
   file that is a symbolic link, belongs to another user or can be read by others is refused, and so is saving into a folder
   others can write to. `key forget` overwrites the file in place before deleting it. There is no OS encryption like Windows
@@ -125,25 +137,38 @@ android\build.ps1 -Release   # R8-optimised, signed with the keystore in $env:SA
 (`android/build.sh` on Linux and macOS-like shells; needs the Android SDK with platform 36, the NDK, a JDK and the Rust targets
 `aarch64-linux-android`, `x86_64-linux-android`.)
 
-- **Tailscale**: the official Tailscale app must be connected. Hosts are added by MagicDNS name or Tailscale address.
+- **Tailscale**: the official Tailscale app must be connected. Hosts are added by MagicDNS name or Tailscale address, or by
+  scanning a pairing QR code (**Add by QR**). The host connected to last comes first; ⋮ on a host edits, duplicates (the same PC
+  with other settings) or deletes it. A host's settings can import a key on the spot.
 - **Keys** live in the Android Keystore as HMAC keys that cannot be exported (in the TEE or StrongBox where the phone has one).
   The protocol only ever uses the pre-shared key as an HMAC key, so the handshake asks the Keystore for those HMACs and the key
   never returns to the app's memory. Import it with **Import from clipboard** (the clipboard is cleared afterwards; the key never
-  passes through a keyboard app) or **Scan QR code** after `safe-rdp key qr` on the other machine (the code is cleared from the
-  terminal and its scrollback when you press any key, Ctrl+C included). Optionally a key needs the screen unlock or a fingerprint before connecting
-  (for 5 minutes, so reconnects do not ask again).
+  passes through a keyboard app) or **Scan QR code** after *Show QR code* in the Windows launcher's Key tab or `safe-rdp key qr`
+  on the other machine (the code is cleared from the terminal and its scrollback when you press any key, Ctrl+C included). A code
+  that also names the PC (the launcher's, when Tailscale knows this PC's name, or `key qr --address <host[:port]|auto>`) adds it
+  as a host, or gives the host already saved for it the new key; only that address, never the key, leaves the scanner screen.
+  Optionally a key needs the screen unlock or a fingerprint before connecting (for 5 minutes, so reconnects do not ask again).
 - **Crypto** comes from the platform's provider (Conscrypt), since the NDK has none; on-device self-test (menu → Self-test)
   checks it against the same NIST and cross-backend vectors as CNG and OpenSSL.
 - **Screen**: OpenGL ES 3 with only changed regions uploaded; pinch to zoom, two fingers to scroll. Touch works as a trackpad
-  (tap = click, long press then drag = drag, two-finger tap = right click) or as direct touch. A mouse and a hardware keyboard
-  work as on a PC. Screenshots, recordings, casting and the recent-apps preview show black unless allowed in the menu.
+  (tap = click, long press or tap then touch again and drag = drag, two-finger tap = right click; a tap's button goes up a
+  quarter of a second late for that) or as direct touch. A stylus points where its tip is in either mode (hovering moves the
+  pointer, the side button makes it a right click). A mouse and a hardware keyboard work as on a PC. Screenshots, recordings,
+  casting and the recent-apps preview show black unless allowed in the menu.
+- **Bar**: the ⋯ handle at the top opens it (and can be dragged sideways, out of the way of a title bar or tab; it stays there).
+  Quality and scale show the setting in effect.
 - **Keyboard**: the app's own PC keyboard (Esc, Tab, Ctrl/Alt/Win that stick, F-keys, arrows, 한/영, 한자) sends keys by
   position, so the host's layout and input method decide the characters, Hangul included. The system keyboard is never used:
   nothing typed goes through a keyboard app. Text from a keyboard app (swipe, voice) does not reach the host; use the clipboard.
+  The picture can be moved up from behind the keyboard while it is shown. On a wide screen (600 dp: an unfolded phone, a
+  tablet) *Split* on the Fn layer puts the letters in two halves at the sides, for two thumbs.
 - **Lifecycle**: leaving the app pauses the session (the host stops sending frames); it ends after 30 s away, at once when the
   screen turns off. A foreground service runs for those 30 s, as Android (15 and later) otherwise freezes an app a few
-  seconds after it is left and closes its connections. Lost connections reconnect as in the Windows viewer.
-- Not yet: file transfer.
+  seconds after it is left and closes its connections (2 minutes while the file picker is open). Lost connections reconnect as
+  in the Windows viewer.
+- **Files** (a host that allows them, not view only): *Send files* picks them with the system's picker (no storage
+  permission); *Get copied files* fetches the files copied on the host, accepted only within 30 s of asking, checked as the
+  desktop viewers check them, received into the app's own storage and then saved in Downloads/safe-rdp under a name not taken yet.
 
 ## Features
 
@@ -450,7 +475,7 @@ While the screen is still, host CPU use is close to zero. Linux Xvfb 1080p captu
   pointer-only DXGI frames, forged X11 events, record counters after a failed send, uploads replacing a file of the same name and
   more); each was checked against the code first, and all but one (a claimed borrow held across message boxes, which Rust's
   rules for temporaries rule out) were fixed, with tests wherever the logic can run without a desktop or administrator rights
-- Unit and integration tests: 371 on Windows (3 of them check the built executable's DLL imports), 264 on Linux + 30 that need
+- Unit and integration tests: 377 on Windows (3 of them check the built executable's DLL imports), 276 on Linux + 31 that need
   Xvfb, PipeWire, Tailscale or a long run (`cargo test -- --ignored`)
   - Crypto: SHA-256, HMAC (RFC 4231), HKDF (RFC 5869), AES-GCM (NIST), ECDH (NIST CAVS), fixed CNG↔OpenSSL byte vectors
   - Codec: [MS-XCA] spec examples, cabinet.dll golden streams and cross-decoding, fuzzing with 30,000 malformed streams, lossy codec PSNR and ffmpeg cross-checks
@@ -462,8 +487,11 @@ While the screen is still, host CPU use is close to zero. Linux Xvfb 1080p captu
   - Linux virtual display host: when the session program ends, the host stops and no Xvfb process or cookie is left behind
 - Android app on an emulator (Android 15, x86_64) → Linux virtual display host: crypto self-test (NIST and cross-backend
   vectors through Conscrypt), handshake with a Keystore key, drawing, typing from a hardware keyboard, the app's keyboard,
-  rotation, pausing in the background, reconnecting after a host restart; 43 unit tests of the app's gesture, view and key logic
-  run on the desktop. A real phone (TEE/StrongBox keys, camera QR scan, sound) is not tried yet
+  rotation, pausing in the background, reconnecting after a host restart, sending a file (SHA-256 match), the picture moving
+  above the keyboard, the bar's settings and handle; 47 unit tests of the app's gesture, view and key logic run on the desktop.
+  A real phone (TEE/StrongBox keys, camera QR scan, sound, a stylus, the split keyboard) is not tried yet
+- Linux X11 viewer → Linux virtual display host: reconnecting after the host was killed and restarted, and after it froze past
+  the I/O timeout; drops and hotkeys in an Xvfb test
 - **Not tried for real yet**: service mode (needs administrator rights), turning the privacy screen on with a real monitor,
   listening to the sound, multiple monitors and HDR displays, a host on a real GNOME/Xorg desktop.
 

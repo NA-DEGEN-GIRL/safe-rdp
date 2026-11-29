@@ -44,6 +44,7 @@ const QUERY_POINTER: u8 = 38;
 const SET_INPUT_FOCUS: u8 = 42;
 const GET_INPUT_FOCUS: u8 = 43;
 const OPEN_FONT: u8 = 45;
+const QUERY_FONT: u8 = 47;
 const CREATE_PIXMAP: u8 = 53;
 const FREE_PIXMAP: u8 = 54;
 const CREATE_GC: u8 = 55;
@@ -52,6 +53,7 @@ const CLEAR_AREA: u8 = 61;
 const POLY_FILL_RECTANGLE: u8 = 70;
 const PUT_IMAGE: u8 = 72;
 const GET_IMAGE: u8 = 73;
+const IMAGE_TEXT8: u8 = 76;
 const CREATE_CURSOR: u8 = 93;
 const CREATE_GLYPH_CURSOR: u8 = 94;
 const QUERY_EXTENSION: u8 = 98;
@@ -401,6 +403,7 @@ pub struct Setup {
     pub max_keycode: u8,
     pub root: u32,
     pub black: u32,
+    pub white: u32,
     pub format: PixelFormat,
 }
 
@@ -436,7 +439,7 @@ pub fn parse_setup(b: &[u8], screen: u32) -> Result<Setup> {
     for i in 0..nscreens {
         let root = r.u32()?;
         let _colormap = r.u32()?;
-        let _white = r.u32()?;
+        let white = r.u32()?;
         let black = r.u32()?;
         let _input_masks = r.u32()?;
         r.bytes(4)?; // width, height in pixels
@@ -472,7 +475,7 @@ pub fn parse_setup(b: &[u8], screen: u32) -> Result<Setup> {
         if !format.supported() {
             bail!("unsupported X pixel format ({root_depth}-bit depth, {bpp} bits per pixel)");
         }
-        return Ok(Setup { id_base, id_mask, max_request, min_keycode, max_keycode, root, black, format });
+        return Ok(Setup { id_base, id_mask, max_request, min_keycode, max_keycode, root, black, white, format });
     }
     unreachable!("screen index checked above")
 }
@@ -1547,6 +1550,40 @@ impl Conn {
         // GCForeground | GCGraphicsExposures
         self.send(Req::new(CREATE_GC, 0).u32(id).u32(drawable).u32(1 << 2 | 1 << 16).u32(foreground).u32(0))?;
         Ok(id)
+    }
+
+    /// A graphics context for text in `font`, `foreground` on `background`.
+    pub fn create_text_gc(&mut self, drawable: u32, foreground: u32, background: u32, font: u32) -> Result<u32> {
+        let id = self.new_id()?;
+        // GCForeground | GCBackground | GCFont | GCGraphicsExposures, in that order.
+        let req = Req::new(CREATE_GC, 0).u32(id).u32(drawable).u32(1 << 2 | 1 << 3 | 1 << 14 | 1 << 16);
+        self.send(req.u32(foreground).u32(background).u32(font).u32(0))?;
+        Ok(id)
+    }
+
+    /// The widest character of `font` and its ascent and descent; `None` for a font the server
+    /// does not have.
+    pub fn query_font(&mut self, font: u32) -> Result<Option<(u16, u16, u16)>> {
+        let seq = self.send(Req::new(QUERY_FONT, 0).u32(font))?;
+        let Ok(r) = self.reply_or_error(seq)? else { return Ok(None) };
+        if r.len() < 60 {
+            bail!("truncated QueryFont reply");
+        }
+        let positive = |o| (le16(&r, o) as i16).max(0) as u16;
+        Ok(Some((positive(28), positive(52), positive(54))))
+    }
+
+    /// Draws `text` (at most 255 bytes of the font's encoding) with its background box, its
+    /// baseline starting at `x`, `y`.
+    pub fn image_text8(&mut self, drawable: u32, gc: u32, x: i16, y: i16, text: &[u8]) -> Result<()> {
+        let text = &text[..text.len().min(255)];
+        let req = Req::new(IMAGE_TEXT8, text.len() as u8).u32(drawable).u32(gc).i16(x).i16(y);
+        self.send_with(req, text).map(|_| ())
+    }
+
+    /// Fills a rectangle with the foreground of `gc`.
+    pub fn fill_rectangle(&mut self, drawable: u32, gc: u32, x: i16, y: i16, w: u16, h: u16) -> Result<()> {
+        self.send(Req::new(POLY_FILL_RECTANGLE, 0).u32(drawable).u32(gc).i16(x).i16(y).u16(w).u16(h)).map(|_| ())
     }
 
     pub fn free_gc(&mut self, gc: u32) -> Result<()> {

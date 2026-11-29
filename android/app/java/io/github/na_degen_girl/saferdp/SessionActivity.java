@@ -6,19 +6,27 @@ import android.content.BroadcastReceiver;
 import android.content.ClipData;
 import android.content.ClipDescription;
 import android.content.ClipboardManager;
+import android.content.ContentResolver;
+import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
+import android.net.Uri;
 import android.os.Bundle;
 import android.os.CancellationSignal;
+import android.os.Environment;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.ParcelFileDescriptor;
 import android.os.PersistableBundle;
 import android.os.PowerManager;
 import android.os.SystemClock;
+import android.provider.MediaStore;
+import android.provider.OpenableColumns;
 import android.util.SparseIntArray;
 import android.view.Gravity;
 import android.view.HapticFeedbackConstants;
@@ -29,6 +37,7 @@ import android.view.PointerIcon;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.View;
+import android.view.ViewConfiguration;
 import android.view.ViewGroup;
 import android.view.WindowInsets;
 import android.view.WindowInsetsController;
@@ -40,8 +49,17 @@ import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.TextView;
 import android.window.OnBackInvokedDispatcher;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.io.OutputStream;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.ArrayList;
+import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
 
 /**
@@ -53,13 +71,21 @@ import java.util.concurrent.Semaphore;
 public final class SessionActivity extends Activity implements SurfaceHolder.Callback {
     /** How long a session outlives the app being left. */
     private static final long GRACE_MS = 30_000;
+    /** ...and while the user picks files to send, which may take some browsing (the session
+     *  service may run about 3 minutes at a time). */
+    private static final long PICK_GRACE_MS = 120_000;
     private static final long LONG_PRESS_MS = 500;
+    /** touch.rs DOUBLE_TAP_MS: a tap's button is let go this long after it, unless a finger came down again. */
+    private static final long DOUBLE_TAP_MS = 250;
+    private static final int PICK_FILES = 1;
 
     // session.rs states and Event kinds.
     private static final int CONNECTING = 0, CONNECTED = 1, RECONNECTING = 2, ENDED = 3;
-    private static final int EV_STATUS = 1, EV_HELLO = 2, EV_CURSOR = 3, EV_CLIPBOARD = 4, EV_NOTICE = 5, EV_STATE = 6, EV_STATS = 7, EV_HAPTIC = 8;
+    private static final int EV_STATUS = 1, EV_HELLO = 2, EV_CURSOR = 3, EV_CLIPBOARD = 4, EV_NOTICE = 5, EV_STATE = 6, EV_STATS = 7, EV_HAPTIC = 8,
+            EV_TRANSFER = 9, EV_FILE_DONE = 10;
+    private static final int FILE_SENT = 0, FILE_RECEIVED = 1, FILE_TOO_LATE = 2;
     // proto.rs host flags.
-    private static final int F_CLIPBOARD = 1, F_VIEW_ONLY = 2, F_SAS = 4, F_AUDIO = 8, F_PRIVACY = 32;
+    private static final int F_CLIPBOARD = 1, F_VIEW_ONLY = 2, F_SAS = 4, F_AUDIO = 8, F_FILES = 16, F_PRIVACY = 32;
 
     private Host host;
     /** Read without `lock` only to test for zero; calls with it hold `lock`. */
@@ -75,6 +101,10 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     private SurfaceView surface;
     private TextView status;
     private TextView stats;
+    /** File transfers: what goes on, then how it went. */
+    private TextView transfer;
+    private String upText, downText, doneText;
+    private Button handle;
     private HorizontalScrollView bar;
     private LinearLayout barRow;
     private KeyboardView keyboard;
@@ -84,6 +114,9 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     private int flags;
     private int monitors;
     private int monitor;
+    /** proto.rs QUALITY_* and the scale divisor in effect, as the host last confirmed (-1, 255: not known). */
+    private int activeQuality;
+    private int activeScale;
     private boolean ended;
     /** Clipboard text that came from the host, not to be sent back. */
     private String fromHost;
@@ -94,6 +127,16 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     private boolean secure;
     /** Released when the event handed to the UI thread was handled. */
     private final Semaphore handled = new Semaphore(0);
+    /** Files: opening the ones picked, moving received ones to Downloads. */
+    private final ExecutorService io = Executors.newSingleThreadExecutor();
+    /** Where the session receives files, before they go to Downloads. */
+    private File incoming;
+    /** The system's file picker is open for this screen. */
+    private boolean picking;
+    /** The system bars' and cutout's share of the bottom edge. */
+    private int barsBottom;
+    /** Stylus buttons held (MotionEvent button bits, as for a mouse). */
+    private int stylusButtons;
 
     private final Runnable graceOver = () -> end(null);
     private final Runnable longPress = () -> {
@@ -127,6 +170,8 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         trackpad = host.trackpad;
         soundOn = host.audio;
         privacyOn = host.privacy;
+        activeQuality = host.quality;
+        activeScale = host.downscale;
         secure = !Host.allowCapture(this);
         if (secure) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
@@ -167,6 +212,13 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         stats.setVisibility(View.GONE);
         root.addView(stats, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START));
 
+        transfer = Ui.text(this, "", 13);
+        transfer.setTextColor(Color.WHITE);
+        transfer.setBackgroundColor(0xc0202428);
+        Ui.pad(transfer, 8);
+        transfer.setVisibility(View.GONE);
+        root.addView(transfer, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL));
+
         LinearLayout top = Ui.column(this);
         top.setGravity(Gravity.CENTER_HORIZONTAL);
         bar = new HorizontalScrollView(this);
@@ -175,12 +227,16 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         bar.addView(barRow);
         bar.setVisibility(View.GONE);
         top.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        Button handle = Ui.button(this, "⋯", v -> toggleBar());
+        handle = Ui.button(this, "⋯", v -> toggleBar());
         handle.setBackgroundColor(0x80202428);
         handle.setTextColor(Color.WHITE);
         handle.setMinHeight(0);
         handle.setMinimumHeight(0);
         handle.setPadding(Ui.dp(this, 18), 0, Ui.dp(this, 18), 0);
+        handle.setAlpha(HANDLE_IDLE);
+        handle.setOnTouchListener(new HandleDrag());
+        // Back where it was left, along whatever width the top now has (rotated, unfolded).
+        handle.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> placeHandle(Host.handlePosition(this)));
         top.addView(handle, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 28)));
         root.addView(top, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
 
@@ -190,6 +246,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             }
         });
         keyboard.setVisibility(View.GONE);
+        keyboard.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> updateInset());
         root.addView(keyboard, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
         // Edge to edge: the controls keep clear of a camera cutout and of the system bars when
         // they are swiped in; the remote screen itself uses the whole display.
@@ -200,6 +257,8 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) stats.getLayoutParams();
             lp.setMargins(cut.left, cut.top, 0, 0);
             stats.setLayoutParams(lp);
+            barsBottom = cut.bottom;
+            updateInset();
             return insets;
         });
         setContentView(root);
@@ -264,8 +323,13 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                 | (host.audio ? Native.OPT_AUDIO : 0) | (host.privacy ? Native.OPT_PRIVACY : 0);
         float density = getResources().getDisplayMetrics().density;
         long s;
+        incoming = new File(getNoBackupFilesDir(), "incoming");
+        boolean receive = incoming.isDirectory() || incoming.mkdirs();
+        // Received files a session ended before moving (the app was killed meanwhile).
+        if (receive) io.execute(this::deliverLeftovers);
         try {
-            s = Native.open(Ui.utf8(host.address), Ui.utf8(host.key), null, options, host.downscale, host.quality, 0xfe, trackpad, density);
+            s = Native.open(Ui.utf8(host.address), Ui.utf8(host.key), null, options, host.downscale, host.quality, 0xfe, trackpad, density,
+                    receive ? Ui.utf8(incoming.getPath()) : null);
         } catch (IllegalStateException e) {
             showEnded(Ui.why(e));
             return;
@@ -316,7 +380,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     /** Out of sight with a session: it is paused, and ends after the grace. */
     private void away() {
         command(Native.CMD_PAUSE);
-        ui.postDelayed(graceOver, GRACE_MS);
+        ui.postDelayed(graceOver, picking ? PICK_GRACE_MS : GRACE_MS);
         SessionService.start(this);
     }
 
@@ -387,6 +451,8 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                     privacyOn = on;
                 }
                 if (key == Native.SET_MONITOR && value != -1) monitor = value;
+                if (key == Native.SET_QUALITY && value != -1) activeQuality = value;
+                if (key == Native.SET_DOWNSCALE && value != -1) activeScale = value;
                 if (value == -1) {
                     if (key == Native.SET_AUDIO) alert(getString(R.string.sound), getString(R.string.sound_unavailable));
                     if (key == Native.SET_PRIVACY) alert(getString(R.string.privacy), getString(R.string.privacy_unavailable));
@@ -402,9 +468,42 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             case EV_HAPTIC:
                 surface.performHapticFeedback(HapticFeedbackConstants.LONG_PRESS);
                 break;
+            case EV_TRANSFER: {
+                boolean up = b.get() != 0;
+                long done = b.getLong(), total = b.getLong();
+                String name = Ui.utf8(java.util.Arrays.copyOfRange(e, b.position(), e.length));
+                String text = name.isEmpty() ? null : getString(up ? R.string.sending : R.string.receiving, name, percent(done, total));
+                if (up) upText = text;
+                else downText = text;
+                showTransfer();
+                break;
+            }
+            case EV_FILE_DONE: {
+                int what = b.get();
+                boolean ok = b.get() != 0;
+                int len = b.getShort() & 0xffff;
+                String name = Ui.utf8(java.util.Arrays.copyOfRange(e, b.position(), b.position() + len));
+                String detail = Ui.utf8(java.util.Arrays.copyOfRange(e, b.position() + len, e.length));
+                if (what == FILE_TOO_LATE) {
+                    done(getString(R.string.pull_too_late));
+                } else if (what == FILE_SENT) {
+                    done(ok ? getString(R.string.file_sent, name) : getString(R.string.send_failed, name, detail));
+                } else if (!ok) {
+                    done(getString(R.string.receive_failed, name, detail));
+                } else {
+                    File f = new File(detail);
+                    // Only from the folder the session was given.
+                    if (incoming != null && incoming.equals(f.getParentFile())) io.execute(() -> deliverReceived(f));
+                }
+                break;
+            }
             default:
                 break;
         }
+    }
+
+    private static int percent(long done, long total) {
+        return total <= 0 ? 100 : (int) (Math.min(done, total) * 100 / total);
     }
 
     private static int pointerType(int cursor) {
@@ -450,9 +549,68 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
 
     // The bar.
 
+    /** The handle's opacity while the bar is closed: the remote screen shows through. */
+    private static final float HANDLE_IDLE = 0.45f;
+
     private void toggleBar() {
         bar.setVisibility(bar.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
         stats.setVisibility(bar.getVisibility());
+        handle.setAlpha(bar.getVisibility() == View.VISIBLE ? 1f : HANDLE_IDLE);
+    }
+
+    /** The span the handle can be moved along: from its leftmost to its rightmost left edge. */
+    private float[] handleSpan() {
+        View top = (View) handle.getParent();
+        return new float[] {top.getPaddingLeft(), Math.max(top.getPaddingLeft(), top.getWidth() - top.getPaddingRight() - handle.getWidth())};
+    }
+
+    /** Puts the handle at `position` (0: far left, 1: far right) of its span. */
+    private void placeHandle(float position) {
+        float[] span = handleSpan();
+        handle.setTranslationX(span[0] + (span[1] - span[0]) * Math.max(0f, Math.min(1f, position)) - handle.getLeft());
+    }
+
+    /** A tap opens the bar; dragging sideways moves the handle (out of the way of a tab or a title bar) and keeps it there. */
+    private final class HandleDrag implements View.OnTouchListener {
+        private float downX, startLeft;
+        private boolean dragging;
+
+        @Override
+        public boolean onTouch(View v, MotionEvent e) {
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_DOWN:
+                    downX = e.getRawX();
+                    startLeft = v.getLeft() + v.getTranslationX();
+                    dragging = false;
+                    v.setPressed(true);
+                    return true;
+                case MotionEvent.ACTION_MOVE: {
+                    float dx = e.getRawX() - downX;
+                    if (!dragging && Math.abs(dx) > ViewConfiguration.get(SessionActivity.this).getScaledTouchSlop()) dragging = true;
+                    if (dragging) {
+                        float[] span = handleSpan();
+                        float left = Math.max(span[0], Math.min(span[1], startLeft + dx));
+                        v.setTranslationX(left - v.getLeft());
+                    }
+                    return true;
+                }
+                case MotionEvent.ACTION_UP:
+                    v.setPressed(false);
+                    if (dragging) {
+                        float[] span = handleSpan();
+                        float left = v.getLeft() + v.getTranslationX();
+                        Host.setHandlePosition(SessionActivity.this, span[1] > span[0] ? (left - span[0]) / (span[1] - span[0]) : 0.5f);
+                    } else {
+                        v.performClick();
+                    }
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    v.setPressed(false);
+                    return true;
+                default:
+                    return false;
+            }
+        }
     }
 
     private boolean viewOnly() {
@@ -481,19 +639,31 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         }
         barButton(getString(R.string.quality), v -> {
             PopupMenu m = new PopupMenu(this, v);
-            m.getMenu().add(0, 0, 0, R.string.quality_lossless);
-            m.getMenu().add(0, 1, 1, R.string.quality_balanced);
-            m.getMenu().add(0, 2, 2, R.string.quality_low);
-            m.setOnMenuItemClickListener(mi -> set(Native.SET_QUALITY, mi.getItemId()));
+            int[] labels = {R.string.quality_lossless, R.string.quality_balanced, R.string.quality_low};
+            for (int i = 0; i < labels.length; i++) m.getMenu().add(0, i, i, labels[i]).setCheckable(true).setChecked(i == activeQuality);
+            m.setOnMenuItemClickListener(mi -> {
+                activeQuality = mi.getItemId();
+                return set(Native.SET_QUALITY, mi.getItemId());
+            });
             m.show();
         });
         barButton(getString(R.string.scale), v -> {
             PopupMenu m = new PopupMenu(this, v);
             String[] labels = {"100%", "1/2", "1/3", "1/4"};
-            for (int i = 0; i < 4; i++) m.getMenu().add(0, i + 1, i, labels[i]);
-            m.setOnMenuItemClickListener(mi -> set(Native.SET_DOWNSCALE, mi.getItemId()));
+            for (int i = 0; i < 4; i++) m.getMenu().add(0, i + 1, i, labels[i]).setCheckable(true).setChecked(i + 1 == activeScale);
+            m.setOnMenuItemClickListener(mi -> {
+                activeScale = mi.getItemId();
+                return set(Native.SET_DOWNSCALE, mi.getItemId());
+            });
             m.show();
         });
+        if (!viewOnly() && (flags & F_FILES) != 0) {
+            barButton(getString(R.string.send_files), v -> pickFiles());
+            barButton(getString(R.string.get_files), v -> {
+                command(Native.CMD_PULL);
+                done(getString(R.string.get_files_asked));
+            });
+        }
         if (!viewOnly() && (flags & F_SAS) != 0) {
             barButton("Ctrl+Alt+Del", v -> show(new AlertDialog.Builder(this)
                     .setMessage(R.string.send_sas)
@@ -533,10 +703,27 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         if (keyboard.getVisibility() == View.VISIBLE) {
             keyboard.releaseAll();
             keyboard.setVisibility(View.GONE);
+            // A view that is gone is laid out no more: its listener would not say so.
+            updateInset();
         } else {
             keyboard.setVisibility(View.VISIBLE);
             bar.setVisibility(View.GONE);
             stats.setVisibility(View.GONE);
+            handle.setAlpha(HANDLE_IDLE);
+        }
+    }
+
+    /** Tells the session how much of the surface the keyboard covers, and keeps the transfer line above it. */
+    private void updateInset() {
+        int covered = keyboard.getVisibility() == View.VISIBLE ? keyboard.getHeight() : 0;
+        synchronized (lock) {
+            if (session != 0) Native.inset(session, covered);
+        }
+        FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) transfer.getLayoutParams();
+        int margin = Math.max(covered, barsBottom) + Ui.dp(this, 12);
+        if (lp.bottomMargin != margin) {
+            lp.bottomMargin = margin;
+            transfer.setLayoutParams(lp);
         }
     }
 
@@ -568,6 +755,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
 
     private boolean onSurfaceTouch(MotionEvent e) {
         if (isMouse(e)) return onMouse(e);
+        if (isStylus(e)) return onStylus(e);
         long s;
         synchronized (lock) {
             s = session;
@@ -587,7 +775,11 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_POINTER_UP:
                     Native.touch(s, 2, e.getPointerId(i), e.getX(i), e.getY(i), t);
-                    if (e.getActionMasked() == MotionEvent.ACTION_UP) ui.removeCallbacks(longPress);
+                    if (e.getActionMasked() == MotionEvent.ACTION_UP) {
+                        // The button a trackpad tap holds goes up then, unless a finger comes down again.
+                        ui.removeCallbacks(longPress);
+                        ui.postDelayed(longPress, DOUBLE_TAP_MS);
+                    }
                     break;
                 case MotionEvent.ACTION_CANCEL:
                     Native.touch(s, 3, 0, 0, 0, t);
@@ -605,10 +797,50 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         return tool == MotionEvent.TOOL_TYPE_MOUSE || e.isFromSource(InputDevice.SOURCE_MOUSE) && tool != MotionEvent.TOOL_TYPE_FINGER;
     }
 
-    /** Hover and scrolling from a mouse; a stylus hovering over the screen is not one. */
+    private static boolean isStylus(MotionEvent e) {
+        int tool = e.getToolType(0);
+        return tool == MotionEvent.TOOL_TYPE_STYLUS || tool == MotionEvent.TOOL_TYPE_ERASER;
+    }
+
+    /** Hover and scrolling from a mouse, hovering from a stylus. */
     private boolean onSurfaceGeneric(MotionEvent e) {
-        if (e.isFromSource(InputDevice.SOURCE_CLASS_POINTER) && isMouse(e)) return onMouse(e);
+        if (!e.isFromSource(InputDevice.SOURCE_CLASS_POINTER)) return false;
+        if (isMouse(e)) return onMouse(e);
+        if (isStylus(e)) return onStylus(e);
         return false;
+    }
+
+    /**
+     * A stylus points where its tip is, in either touch mode: hovering moves the pointer, the tip
+     * on the glass holds the left button, or the right one while the side button is held (the
+     * second side button: the middle one).
+     */
+    private boolean onStylus(MotionEvent e) {
+        synchronized (lock) {
+            if (session == 0) return true;
+            switch (e.getActionMasked()) {
+                case MotionEvent.ACTION_HOVER_ENTER:
+                case MotionEvent.ACTION_HOVER_MOVE:
+                case MotionEvent.ACTION_MOVE:
+                    Native.mouse(session, 0, e.getX(), e.getY(), stylusButtons, 0, 0);
+                    break;
+                case MotionEvent.ACTION_DOWN: {
+                    int pen = e.getButtonState();
+                    stylusButtons = (pen & (MotionEvent.BUTTON_STYLUS_PRIMARY | MotionEvent.BUTTON_SECONDARY)) != 0 ? MotionEvent.BUTTON_SECONDARY
+                            : (pen & MotionEvent.BUTTON_STYLUS_SECONDARY) != 0 ? MotionEvent.BUTTON_TERTIARY : MotionEvent.BUTTON_PRIMARY;
+                    Native.mouse(session, 1, e.getX(), e.getY(), stylusButtons, 0, 0);
+                    break;
+                }
+                case MotionEvent.ACTION_UP:
+                case MotionEvent.ACTION_CANCEL:
+                    stylusButtons = 0;
+                    Native.mouse(session, 1, e.getX(), e.getY(), 0, 0, 0);
+                    break;
+                default:
+                    break;
+            }
+        }
+        return true;
     }
 
     private boolean onMouse(MotionEvent e) {
@@ -683,6 +915,147 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             }
         }
         return super.dispatchKeyEvent(e);
+    }
+
+    // Files: sent from the system's picker (no storage permission needed), received into the
+    // app's own folder and then moved to Downloads/safe-rdp.
+
+    private void pickFiles() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+                .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true);
+        try {
+            picking = true;
+            startActivityForResult(i, PICK_FILES);
+        } catch (android.content.ActivityNotFoundException e) {
+            picking = false;
+            done(Ui.why(e));
+        }
+    }
+
+    @Override
+    protected void onActivityResult(int code, int result, Intent data) {
+        super.onActivityResult(code, result, data);
+        if (code == PICK_FILES) picking = false;
+        if (code != PICK_FILES || result != RESULT_OK || data == null) return;
+        List<Uri> picked = new ArrayList<>();
+        if (data.getClipData() != null) {
+            for (int i = 0; i < data.getClipData().getItemCount(); i++) picked.add(data.getClipData().getItemAt(i).getUri());
+        } else if (data.getData() != null) {
+            picked.add(data.getData());
+        }
+        // Opening may wait on the provider (a file still to be downloaded): not on the UI thread.
+        for (Uri u : picked) io.execute(() -> send(u));
+    }
+
+    /** Hands the file at `u` to the session, which sends it (and closes it). */
+    private void send(Uri u) {
+        String name = u.getLastPathSegment();
+        try (Cursor c = getContentResolver().query(u, new String[] {OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst() && c.getString(0) != null) name = c.getString(0);
+        } catch (RuntimeException e) {
+            // The name from the URI then.
+        }
+        final String shown = name == null ? "?" : name;
+        try {
+            ParcelFileDescriptor pfd = getContentResolver().openFileDescriptor(u, "r");
+            if (pfd == null) throw new IOException("the file cannot be opened");
+            int fd = pfd.detachFd();
+            synchronized (lock) {
+                if (session == 0) {
+                    ParcelFileDescriptor.adoptFd(fd).close();
+                    return;
+                }
+                Native.sendFile(session, fd, Ui.utf8(shown));
+            }
+        } catch (IOException | RuntimeException e) {
+            ui.post(() -> done(getString(R.string.send_failed, shown, Ui.why(e))));
+        }
+    }
+
+    /** Moves a received file to Downloads and says so. */
+    private void deliverReceived(File f) {
+        String text;
+        try {
+            text = getString(R.string.file_received, deliver(f));
+        } catch (IOException | RuntimeException e) {
+            text = getString(R.string.receive_failed, f.getName(), Ui.why(e));
+        }
+        final String shown = text;
+        ui.post(() -> done(shown));
+    }
+
+    private void deliverLeftovers() {
+        File[] left = incoming.listFiles();
+        if (left == null) return;
+        for (File f : left) {
+            // Parts (".srdp-...part") are the session's, still arriving or left to it to remove.
+            if (f.isFile() && !f.getName().startsWith(".")) {
+                try {
+                    deliver(f);
+                } catch (IOException | RuntimeException e) {
+                    // Tried again next time.
+                }
+            }
+        }
+    }
+
+    /**
+     * Copies `f` into Downloads/safe-rdp and deletes it; returns the name it got there (MediaStore
+     * numbers a name that is taken, nothing is overwritten).
+     */
+    private String deliver(File f) throws IOException {
+        ContentResolver cr = getContentResolver();
+        ContentValues v = new ContentValues();
+        v.put(MediaStore.MediaColumns.DISPLAY_NAME, f.getName());
+        v.put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/safe-rdp");
+        v.put(MediaStore.MediaColumns.IS_PENDING, 1);
+        Uri uri = cr.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+        if (uri == null) throw new IOException("Downloads cannot take the file");
+        boolean copied = false;
+        try {
+            try (InputStream in = new FileInputStream(f); OutputStream out = cr.openOutputStream(uri)) {
+                if (out == null) throw new IOException("Downloads cannot take the file");
+                byte[] buf = new byte[256 * 1024];
+                for (int n; (n = in.read(buf)) > 0; ) out.write(buf, 0, n);
+            }
+            v.clear();
+            v.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            cr.update(uri, v, null, null);
+            copied = true;
+        } finally {
+            if (!copied) cr.delete(uri, null, null);
+        }
+        if (!f.delete()) f.deleteOnExit();
+        String name = f.getName();
+        try (Cursor c = cr.query(uri, new String[] {MediaStore.MediaColumns.DISPLAY_NAME}, null, null, null)) {
+            if (c != null && c.moveToFirst() && c.getString(0) != null) name = c.getString(0);
+        }
+        return name;
+    }
+
+    private final Runnable doneOver = () -> {
+        doneText = null;
+        showTransfer();
+    };
+
+    /** Shows how a transfer went, for a few seconds. */
+    private void done(String text) {
+        if (isDestroyed()) return;
+        doneText = text;
+        ui.removeCallbacks(doneOver);
+        ui.postDelayed(doneOver, 6000);
+        showTransfer();
+    }
+
+    private void showTransfer() {
+        StringBuilder s = new StringBuilder();
+        for (String t : new String[] {upText, downText, doneText}) {
+            if (t == null) continue;
+            if (s.length() > 0) s.append('\n');
+            s.append(t);
+        }
+        transfer.setText(s);
+        transfer.setVisibility(s.length() == 0 ? View.GONE : View.VISIBLE);
     }
 
     // The clipboard: to the host while this screen has the focus (Android lets only the focused
@@ -830,6 +1203,8 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         stopClipboard();
         if (receiverOn) unregisterReceiver(screenOff);
         SessionService.stop();
+        // What was handed to it still finishes (a received file reaches Downloads).
+        io.shutdown();
         synchronized (lock) {
             if (session != 0) {
                 Native.surface(session, null);

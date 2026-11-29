@@ -19,12 +19,18 @@ import java.util.List;
 /**
  * The keys in the Keystore: imported from the clipboard or a QR code, shown only by fingerprint,
  * deleted. The key text never goes into a text field, so no keyboard app sees it.
+ *
+ * A QR code that also names its PC (as the Windows launcher shows it) adds that PC to the hosts,
+ * or gives the host already saved for it the new key. Started with {@code scan} it scans at
+ * once; with {@code pick} it hands the stored key's alias (and a PC's address) back instead.
  */
 public final class KeysActivity extends Activity {
     static final int SCAN = 1;
     private static final int CAMERA = 2;
     private LinearLayout list;
     private CheckBox auth;
+    /** Started from a host's settings to get a key: the result goes back there. */
+    private boolean pick;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -54,6 +60,8 @@ public final class KeysActivity extends Activity {
         scroll.setFitsSystemWindows(true);
         scroll.addView(root);
         setContentView(scroll);
+        pick = getIntent().getBooleanExtra("pick", false);
+        if (state == null && getIntent().getBooleanExtra("scan", false)) scan();
     }
 
     @Override
@@ -144,6 +152,23 @@ public final class KeysActivity extends Activity {
         return out;
     }
 
+    /**
+     * The PC address after a key in a pairing QR code ({@code srdp1-...@host[:port]}), from byte
+     * {@code from} on: a MagicDNS name or an address, optionally with a port; null if it is none.
+     */
+    static String pairingAddress(byte[] text, int from) {
+        int n = text.length - from;
+        if (n <= 0 || n > 253) return null;
+        StringBuilder s = new StringBuilder(n);
+        for (int i = from; i < text.length; i++) {
+            char c = (char) (text[i] & 0xff);
+            boolean ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '-' || c == ':' || c == '[' || c == ']';
+            if (!ok) return null;
+            s.append(c);
+        }
+        return s.toString();
+    }
+
     /** Parses key text (UTF-8, zeroed here) and stores the key; returns its alias. */
     static String storeKey(byte[] text, boolean auth) throws Exception {
         try {
@@ -155,11 +180,28 @@ public final class KeysActivity extends Activity {
 
     private void store(byte[] text) {
         try {
-            stored(storeKey(text, auth.isChecked()), true);
+            String alias = storeKey(text, auth.isChecked());
+            if (pick) {
+                setResult(RESULT_OK, new Intent().putExtra("alias", alias));
+                finish();
+                return;
+            }
+            stored(alias, true);
         } catch (Exception e) {
             Ui.alert(this, getString(R.string.import_failed), Ui.why(e));
         }
         refresh();
+    }
+
+    /** A pairing code's key was stored: its PC becomes a host (or the saved one gets the key). */
+    private void paired(String alias, String address) {
+        boolean added = Host.pair(this, alias, address);
+        String what = getString(added ? R.string.host_added : R.string.host_rekeyed, address, KeyVault.fingerprint(alias));
+        AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle(R.string.key_stored).setMessage(what);
+        // Scanned straight from the hosts: back there, where the PC now is.
+        if (getIntent().getBooleanExtra("scan", false)) b.setPositiveButton(android.R.string.ok, (d, w) -> finish()).setCancelable(false);
+        else b.setPositiveButton(android.R.string.ok, null);
+        if (!isFinishing() && !isDestroyed()) b.show();
     }
 
     private void stored(String alias, boolean pasted) {
@@ -186,7 +228,14 @@ public final class KeysActivity extends Activity {
     @Override
     protected void onActivityResult(int code, int result, Intent data) {
         if (code == SCAN && result == RESULT_OK && data != null && data.getStringExtra("alias") != null) {
-            stored(data.getStringExtra("alias"), false);
+            String alias = data.getStringExtra("alias"), address = data.getStringExtra("address");
+            if (pick) {
+                setResult(RESULT_OK, new Intent().putExtra("alias", alias).putExtra("address", address));
+                finish();
+                return;
+            }
+            if (address != null) paired(alias, address);
+            else stored(alias, false);
         }
         refresh();
     }

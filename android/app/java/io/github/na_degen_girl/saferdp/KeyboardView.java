@@ -23,13 +23,20 @@ import java.util.Map;
  *
  * Shift, Ctrl, Alt and Win stick: a tap holds them for the next key, a second tap locks them, a
  * third lets go. Held keys repeat, as injected keys do not repeat on the host by themselves.
+ *
+ * On a wide screen (an unfolded phone, a tablet) the letters can be split in two halves at the
+ * sides, for two thumbs ({@code Split} on the Fn layer; remembered).
  */
 final class KeyboardView extends View {
     interface Sink {
         void key(int evdev, boolean down);
     }
 
-    private static final int SHIFT = 42, RSHIFT = 54, CTRL = 29, ALT = 56, META = 125, FN = -1;
+    private static final int SHIFT = 42, RSHIFT = 54, CTRL = 29, ALT = 56, META = 125, FN = -1, SPLIT = -2;
+    /** Narrowest view (dp) the halves are split at. */
+    private static final int SPLIT_MIN_DP = 600;
+    /** Each half's share of the width, and the key units the widest half row has. */
+    private static final float HALF = 0.42f, HALF_UNITS = 8f;
 
     /** A key: label, evdev code (FN switches the layer) and width in key units. */
     private static final class Key {
@@ -63,11 +70,24 @@ final class KeyboardView extends View {
         };
     }
 
-    private static Key[][] functions() {
+    /** The letters in two halves: the space bar is in both, each row splits after `SPLIT_AT[row]` keys. */
+    private static Key[][] splitLetters() {
+        Key[][] rows = letters();
+        Key[] bottom = rows[4];
+        rows[4] = new Key[] {bottom[0], bottom[1], bottom[2], bottom[3], k("", 57, 2.5f), k("", 57, 2.5f), bottom[5], bottom[6], bottom[7], bottom[8], bottom[9]};
+        return rows;
+    }
+
+    private static final int[] SPLIT_AT = {8, 6, 6, 6, 5};
+
+    private static Key[][] functions(boolean wide) {
+        Key[] third = wide
+                ? new Key[] {k("Tab", 15, 1.5f), k("Del", 111), k("End", 107), k("PgDn", 109), k("Enter", 28, 1.5f), k("⌫", 14, 1.5f), k("Split", SPLIT, 1.5f)}
+                : new Key[] {k("Tab", 15, 1.5f), k("Del", 111), k("End", 107), k("PgDn", 109), k("Enter", 28, 1.5f), k("⌫", 14, 1.5f)};
         return new Key[][] {
             {k("Esc", 1), k("F1", 59), k("F2", 60), k("F3", 61), k("F4", 62), k("F5", 63), k("F6", 64), k("F7", 65), k("F8", 66), k("F9", 67), k("F10", 68), k("F11", 87), k("F12", 88)},
             {k("PrtSc", 99, 1.5f), k("ScrLk", 70, 1.5f), k("Pause", 119, 1.5f), k("Ins", 110), k("Home", 102), k("PgUp", 104), k("Num", 69), k("Menu", 127, 1.5f)},
-            {k("Tab", 15, 1.5f), k("Del", 111), k("End", 107), k("PgDn", 109), k("Enter", 28, 1.5f), k("⌫", 14, 1.5f)},
+            third,
             {k("Shift", SHIFT, 2.25f), k("↑", 103), k("Shift", RSHIFT, 1.25f)},
             {k("Ctrl", CTRL, 1.25f), k("Win", META, 1.25f), k("Alt", ALT, 1.25f), k("", 57, 4.5f), k("Fn", FN), k("←", 105), k("↓", 108), k("→", 106)},
         };
@@ -89,6 +109,10 @@ final class KeyboardView extends View {
     private final boolean korean = Locale.getDefault().getLanguage().equals("ko");
     private Key[][] rows = letters();
     private boolean fnLayer;
+    /** Split wanted (it only shows on a wide view). */
+    private boolean split;
+    /** What `rows` was made for: split, and wide. */
+    private boolean rowsSplit, rowsWide;
     private final Map<Integer, Sticky> mods = new HashMap<>();
     /** Keys down, by pointer id. */
     private final Map<Integer, Key> down = new HashMap<>();
@@ -109,6 +133,18 @@ final class KeyboardView extends View {
         subPaint.setTextAlign(Paint.Align.RIGHT);
         setBackgroundColor(0xf0202428);
         setHapticFeedbackEnabled(true);
+        split = Host.splitKeyboard(c);
+    }
+
+    private boolean wide() {
+        return getWidth() >= SPLIT_MIN_DP * density;
+    }
+
+    /** The keys for the layer shown, at the view's present width. */
+    private void choose() {
+        rowsWide = wide();
+        rowsSplit = split && rowsWide && !fnLayer;
+        rows = fnLayer ? functions(rowsWide) : rowsSplit ? splitLetters() : letters();
     }
 
     @Override
@@ -129,20 +165,36 @@ final class KeyboardView extends View {
     }
 
     private void layout() {
+        if (rowsWide != wide()) choose();
         float rowH = rowHeight();
         float gap = 2 * density;
         float left = getPaddingLeft(), top = getPaddingTop();
         float width = Math.max(0, getWidth() - getPaddingLeft() - getPaddingRight());
         for (int r = 0; r < rows.length; r++) {
+            Key[] row = rows[r];
+            if (rowsSplit) {
+                // The left half from the left edge, the right half up to the right edge.
+                float unit = width * HALF / HALF_UNITS;
+                float x = left;
+                for (int i = 0; i < SPLIT_AT[r]; i++) x = place(row[i], x, unit, top + r * rowH, rowH, gap);
+                float rest = 0;
+                for (int i = SPLIT_AT[r]; i < row.length; i++) rest += row[i].width;
+                x = left + width - rest * unit;
+                for (int i = SPLIT_AT[r]; i < row.length; i++) x = place(row[i], x, unit, top + r * rowH, rowH, gap);
+                continue;
+            }
             float units = 0;
-            for (Key key : rows[r]) units += key.width;
+            for (Key key : row) units += key.width;
             float unit = width / Math.max(units, 15f);
             float x = left + (width - unit * units) / 2;
-            for (Key key : rows[r]) {
-                key.box.set(x + gap, top + r * rowH + gap, x + key.width * unit - gap, top + (r + 1) * rowH - gap);
-                x += key.width * unit;
-            }
+            for (Key key : row) x = place(key, x, unit, top + r * rowH, rowH, gap);
         }
+    }
+
+    /** Puts `key` at `x`; returns where the next one goes. */
+    private static float place(Key key, float x, float unit, float top, float rowH, float gap) {
+        key.box.set(x + gap, top + gap, x + key.width * unit - gap, top + rowH - gap);
+        return x + key.width * unit;
     }
 
     @Override
@@ -154,7 +206,7 @@ final class KeyboardView extends View {
         for (Key[] row : rows) {
             for (Key key : row) {
                 Sticky s = mods.get(key.code);
-                boolean pressed = down.containsValue(key) || (key.code == FN && fnLayer);
+                boolean pressed = down.containsValue(key) || (key.code == FN && fnLayer) || (key.code == SPLIT && split);
                 int color = pressed ? 0xff5a6570 : s == Sticky.LOCKED ? 0xff2f7d5b : s == Sticky.ONCE ? 0xff3c5a78 : 0xff3a4046;
                 keyPaint.setColor(color);
                 canvas.drawRoundRect(key.box, 5 * density, 5 * density, keyPaint);
@@ -205,7 +257,15 @@ final class KeyboardView extends View {
         performHapticFeedback(HapticFeedbackConstants.KEYBOARD_TAP);
         if (key.code == FN) {
             fnLayer = !fnLayer;
-            rows = fnLayer ? functions() : letters();
+            choose();
+            return;
+        }
+        if (key.code == SPLIT) {
+            split = !split;
+            Host.setSplitKeyboard(getContext(), split);
+            // Straight back to the letters, to see the change.
+            fnLayer = false;
+            choose();
             return;
         }
         if (isMod(key.code)) {

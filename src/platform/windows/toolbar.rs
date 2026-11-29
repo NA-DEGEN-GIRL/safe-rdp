@@ -35,6 +35,9 @@ pub const CMD_QUALITY: u16 = 1100;
 pub const CMD_SCALE: u16 = 1200;
 /// `CMD_MONITOR + monitor index`, or `CMD_MONITOR + proto::MONITOR_ALL`.
 pub const CMD_MONITOR: u16 = 1300;
+/// The remote screen fitted to the window, or shown 1:1 (a local choice; the host sends the same).
+pub const CMD_VIEW_FIT: u16 = 1400;
+pub const CMD_VIEW_ACTUAL: u16 = 1401;
 /// Posted to the parent when a toast closed itself, so the others can be re-stacked.
 pub const WM_CHROME: u32 = WM_APP + 40;
 
@@ -67,7 +70,8 @@ texts! {
     MonitorN => "Monitor {}", "모니터 {}";
     AllMonitors => "All monitors", "모든 모니터";
     Primary => "primary", "주 모니터";
-    MonitorHint => "Choose which of the host's monitors to show.", "표시할 호스트 모니터를 고릅니다.";
+    MonitorHint => "Choose which of the host's monitors to show (shortcuts: Ctrl+Alt+1, 2, … and Ctrl+Alt+0 for all).",
+        "표시할 호스트 모니터를 고릅니다 (단축키: Ctrl+Alt+1, 2, …, 모두 보기는 Ctrl+Alt+0).";
     Quality => "Quality", "화질";
     Lossless => "Lossless", "무손실";
     Balanced => "Balanced", "균형";
@@ -78,7 +82,10 @@ texts! {
     QualityHint => "Trade image quality for speed.", "화질과 속도의 균형을 조절합니다.";
     Scale => "Scale", "해상도";
     ScaleFull => "full resolution", "원본 해상도";
-    ScaleHint => "Resolution the host sends. Lower is faster on slow connections.", "호스트가 보내는 해상도입니다. 낮을수록 느린 연결에서 빠릅니다.";
+    ScaleHint => "Resolution the host sends (lower is faster on slow connections), and whether this window fits it or shows it 1:1.",
+        "호스트가 보내는 해상도(낮을수록 느린 연결에서 빠름)와, 이 창에 맞춰 보일지 1:1로 보일지를 고릅니다.";
+    ViewFit => "Fit to window", "창에 맞춤";
+    ViewActual => "Actual size (1:1) – move the pointer toward an edge to see more", "실제 크기 (1:1) – 포인터를 가장자리로 옮기면 나머지가 보임";
     SasHint => "Send Ctrl+Alt+Del to the host (shortcut: Ctrl+Alt+End).", "호스트에 Ctrl+Alt+Del을 보냅니다 (단축키: Ctrl+Alt+End).";
     Clipboard => "Clipboard", "클립보드";
     ClipboardHint => "Share copied text with the host in both directions.", "복사한 텍스트를 호스트와 양방향으로 공유합니다.";
@@ -668,6 +675,8 @@ pub struct BarModel {
     pub sound: Feature,
     pub privacy: Feature,
     pub fullscreen: bool,
+    /// The remote screen is shown 1:1 rather than fitted to the window.
+    pub actual_size: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -895,6 +904,9 @@ fn menu_entries(m: &BarModel, item: Item) -> Vec<MenuEntry> {
                 factors.push(4);
             }
             v.extend(factors.into_iter().map(|d| entry(CMD_SCALE + d as u16, scale_label(d), m.downscale == d)));
+            v.push(entry(0, String::new(), false));
+            v.push(entry(CMD_VIEW_FIT, tr(Txt::ViewFit).to_string(), !m.actual_size));
+            v.push(entry(CMD_VIEW_ACTUAL, tr(Txt::ViewActual).to_string(), m.actual_size));
             v
         }
         _ => Vec::new(),
@@ -1294,10 +1306,13 @@ fn open_menu(hwnd: HWND, item: Item) {
                     AppendMenuW(menu, MF_STRING, e.id as usize, wide(&e.text).as_ptr());
                 }
             }
-            let ids = entries.iter().filter(|e| e.id != 0).map(|e| e.id as u32);
-            let (first, last) = (ids.clone().min().unwrap_or(0), ids.max().unwrap_or(0));
-            if let Some(c) = entries.iter().find(|e| e.checked) {
-                CheckMenuRadioItem(menu, first, last, c.id as u32, MF_BYCOMMAND);
+            // Each group between separators is a choice of its own.
+            for group in entries.split(|e| e.id == 0) {
+                let ids = group.iter().map(|e| e.id as u32);
+                let (first, last) = (ids.clone().min().unwrap_or(0), ids.max().unwrap_or(0));
+                if let Some(c) = group.iter().find(|e| e.checked) {
+                    CheckMenuRadioItem(menu, first, last, c.id as u32, MF_BYCOMMAND);
+                }
             }
             let r =
                 TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON, anchor.x, anchor.y, 0, parent, null());
@@ -2065,11 +2080,18 @@ mod tests {
         assert_eq!(q.iter().map(|e| e.id).collect::<Vec<_>>(), [CMD_QUALITY, CMD_QUALITY + 1, CMD_QUALITY + 2]);
         assert!(q[1].checked);
         let s = menu_entries(&m, Item::Scale);
-        assert_eq!(s.iter().map(|e| e.id).collect::<Vec<_>>(), [CMD_SCALE + 1, CMD_SCALE + 2, CMD_SCALE + 3]);
+        assert_eq!(
+            s.iter().map(|e| e.id).collect::<Vec<_>>(),
+            [CMD_SCALE + 1, CMD_SCALE + 2, CMD_SCALE + 3, 0, CMD_VIEW_FIT, CMD_VIEW_ACTUAL]
+        );
+        assert!(s[4].checked && !s[5].checked, "fitted unless asked");
         m.downscale = 4;
+        m.actual_size = true;
         let s = menu_entries(&m, Item::Scale);
-        assert_eq!(s.len(), 4);
+        assert_eq!(s.len(), 7);
         assert!(s[3].checked);
+        // Two choices: one checked in each group.
+        assert!(!s[5].checked && s[6].checked);
         assert!(menu_entries(&m, Item::Sas).is_empty());
 
         let (_, body) = hint_text(&m, Item::Sound, false);

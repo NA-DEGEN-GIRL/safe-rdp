@@ -156,6 +156,7 @@ extern "C" fn open(
     monitor: i32,
     trackpad: u8,
     density: f32,
+    incoming: JObject,
 ) -> i64 {
     let env = Env::from_raw(env);
     guard(env, 0, || {
@@ -176,7 +177,8 @@ extern "C" fn open(
             ..ViewerOptions::default()
         };
         let mode = if trackpad != 0 { Mode::Trackpad } else { Mode::Direct };
-        let s = Session::start(target, key, opts, mode, density)?;
+        let incoming = if incoming.is_null() { None } else { Some(std::path::PathBuf::from(text_arg(env, incoming)?)) };
+        let s = Session::start(target, key, opts, mode, density, incoming)?;
         Ok(Box::into_raw(Box::new(s)) as i64)
     })
 }
@@ -199,6 +201,25 @@ extern "C" fn surface_size(env: *mut c_void, _: JObject, h: i64, w: i32, ht: i32
     on_session(env, h, |s| {
         s.surface_size(w, ht);
         Ok(())
+    })
+}
+
+extern "C" fn inset(env: *mut c_void, _: JObject, h: i64, px: i32) {
+    on_session(env, h, |s| {
+        s.inset(px);
+        Ok(())
+    })
+}
+
+/// Sends the file open as `fd`, which is the session's from now on (closed whatever happens).
+extern "C" fn send_file(env: *mut c_void, _: JObject, h: i64, fd: i32, name: JObject) {
+    use std::os::fd::FromRawFd;
+    let file = (fd >= 0).then(|| unsafe { std::fs::File::from_raw_fd(fd) });
+    let env = Env::from_raw(env);
+    let Some(s) = session(h) else { return };
+    guard(env, (), || {
+        let file = file.ok_or("no file")?;
+        s.send_file(file, text_arg(env, name)?)
     })
 }
 
@@ -299,9 +320,11 @@ pub extern "C" fn JNI_OnLoad(vm: *mut c_void, _reserved: *mut c_void) -> i32 {
         native!("log", "()[B", log_text as extern "C" fn(_, _) -> _),
         native!("qrDecode", "(Ljava/nio/ByteBuffer;III)[B", qr_decode as extern "C" fn(_, _, _, _, _, _) -> _),
         native!("probe", "([B[B[B)[B", probe as extern "C" fn(_, _, _, _, _) -> _),
-        native!("open", "([B[B[BIIIIZF)J", open as extern "C" fn(_, _, _, _, _, _, _, _, _, _, _) -> _),
+        native!("open", "([B[B[BIIIIZF[B)J", open as extern "C" fn(_, _, _, _, _, _, _, _, _, _, _, _) -> _),
         native!("surface", "(JLandroid/view/Surface;)V", surface as extern "C" fn(_, _, _, _)),
         native!("surfaceSize", "(JII)V", surface_size as extern "C" fn(_, _, _, _, _)),
+        native!("inset", "(JI)V", inset as extern "C" fn(_, _, _, _)),
+        native!("sendFile", "(JI[B)V", send_file as extern "C" fn(_, _, _, _, _)),
         native!("touch", "(JIIFFJ)V", touch as extern "C" fn(_, _, _, _, _, _, _, _)),
         native!("tick", "(JJ)V", tick as extern "C" fn(_, _, _, _)),
         native!("mouse", "(JIFFIFF)V", mouse as extern "C" fn(_, _, _, _, _, _, _, _, _)),
