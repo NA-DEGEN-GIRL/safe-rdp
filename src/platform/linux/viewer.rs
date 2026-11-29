@@ -2064,8 +2064,8 @@ mod tests {
         assert_eq!(hotkey(KEY_S), Some(Hotkey::Sound));
         assert_eq!(hotkey(KEY_Q), Some(Hotkey::Quality));
         assert_eq!(hotkey(KEY_B), Some(Hotkey::Privacy));
-        // 5..9 and other letters reach the host.
-        for evdev in [6, 10, 30, 44, KEY_LEFTCTRL, KEY_LEFTALT] {
+        // Other letters and keys reach the host.
+        for evdev in [12, 30, 44, KEY_LEFTCTRL, KEY_LEFTALT] {
             assert_eq!(hotkey(evdev), None, "{evdev}");
         }
         assert_eq!(next_quality(QUALITY_LOSSLESS as u8), QUALITY_BALANCED);
