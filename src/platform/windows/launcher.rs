@@ -2081,7 +2081,7 @@ struct App {
     /// Set while the device list is being refilled (ignore its selection notifications).
     filling: Cell<bool>,
     /// The host the options shown were last set for by picking it: picked again (the second
-    /// click of a double click), it keeps what the user ticked since.
+    /// click of a double click), it keeps what the user ticked since. Typing in the host field forgets it.
     options_for: RefCell<String>,
     last_focus: Cell<HWND>,
     st: RefCell<State>,
@@ -3352,6 +3352,14 @@ impl App {
                 let i = unsafe { SendMessageW(self.c.c_host, CB_GETCURSEL, 0, 0) };
                 if i >= 0 {
                     self.recent_selected(i as usize);
+                }
+            }
+            // Typed over: the host picked next has its options applied, even if it is the same one again.
+            ID_HOST if code == CBN_EDITCHANGE => {
+                let typed = get_text(self.c.c_host);
+                let mut picked = self.options_for.borrow_mut();
+                if *picked != typed {
+                    picked.clear();
                 }
             }
             ID_CONNECT if clicked => self.connect(),
