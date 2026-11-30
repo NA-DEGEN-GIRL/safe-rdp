@@ -4,13 +4,42 @@
 
 English | [한국어](README.ko.md)
 
-A small, auditable remote desktop for use over Tailscale. Both **Windows and Linux** work as host and as viewer.
+A small, auditable remote desktop for your own devices on a Tailscale network. **Windows and Linux** work as host and as
+viewer, and an **Android** app connects from a phone or tablet.
 
-- **A single Rust executable** with no third-party crates. On Windows it uses only `windows-sys` (Microsoft's official Win32 bindings)
-  and links the C runtime in, so no Visual C++ redistributable is needed;
-  on Linux only the standard library plus the system OpenSSL (libcrypto), loaded with `dlopen` at run time (it does not link libX11/xcb either; it speaks the X11 protocol directly)
-- Cryptography comes from the OS only (Windows CNG, Linux OpenSSL 3). The only hand-written crypto code is HKDF and the key fingerprint (a few HMAC calls)
-- Screen data is **never written to disk** (no bitmap cache; frame buffers are locked in RAM and wiped on exit)
+## Highlights
+
+**Leaves nothing behind**
+- Screen data is **never written to disk**: no bitmap cache like stock RDP's ([below](#why--the-bitmap-cache-in-stock-rdp)),
+  frame buffers locked in RAM (kept out of swap) and wiped on exit
+- The viewer window is kept out of screenshots, recordings and screen sharing (Windows and Android viewers)
+- A *privacy screen* blacks out the host's monitor and blocks its local keyboard and mouse while you work on it (Windows hosts)
+
+**Secure even if the network is not**
+- Its own authentication and encryption on top of Tailscale's WireGuard: a 256-bit random key, a fresh ECDH key per session
+  (forward secrecy) and AES-256-GCM. Another device on the tailnet, an ACL mistake or a hijacked Tailscale account still does not
+  get in without the key
+- Listens on the Tailscale interface only; before authentication it reads a single fixed-length 101-byte message
+- Keys stay in the system's protected storage (Windows DPAPI; on Android the hardware-backed Keystore, never readable by the app)
+  and are never sent as a file, under whatever name
+- Everything a peer sends is validated and decoded in memory-safe Rust, fuzz-tested with malformed input; even a malicious host
+  cannot push files you did not ask for or turn on your sound
+
+**Small enough to read**
+- **A single Rust executable with no third-party crates.** On Windows only `windows-sys` (Microsoft's official Win32 bindings),
+  with the C runtime linked in, so no Visual C++ redistributable is needed; on Linux only the standard library plus the system
+  OpenSSL (libcrypto), loaded with `dlopen` at run time (it does not link libX11/xcb either; it speaks the X11 protocol directly)
+- Cryptography comes from the OS only (Windows CNG, Linux OpenSSL 3). The only hand-written crypto code is HKDF and the key
+  fingerprint (a few HMAC calls)
+
+**Everything for daily use**
+- Sharp text, light on bandwidth: text and UI stay lossless, only photo-like areas are compressed, and they are made exact once they
+  stop changing. One monitor or all of them, scaling for slow links
+- Clipboard text, files in both directions (checked by SHA-256, never overwriting anything, marked as downloaded on Windows) and
+  the host's sound
+- Reconnects by itself after a dropped connection; in Windows service mode it also reaches the sign-in screen, the lock screen
+  and UAC prompts
+- Easy to set up: the Windows launcher lists your Tailscale devices to double-click, and a phone is paired by scanning one QR code
 
 ## Why — the bitmap cache in stock RDP
 
@@ -35,7 +64,9 @@ safe-rdp is designed not to leave persistent data like this behind.
    closed after a minute); with this PC's Tailscale name in it, one scan in the app (*Add by QR*) stores the key and adds the PC
    as a host
 4. Remote PC: on the **Share this PC** tab, click *Start sharing*. Choose the features to allow (control, clipboard, files, sound, privacy screen;
-   only control starts ticked)
+   only control starts ticked). If your tailnet has access rules (ACLs), they must let the viewing devices reach this PC on TCP 47300.
+   With the background service installed (see Service mode) the PC is shared already: skip this step, the two cannot use the
+   port at once
 5. Local PC: on the **Connect** tab, double-click the remote PC in the list of Tailscale devices. *Share clipboard* and *Play sound* are
    opt-in there, as on the command line (settings saved by earlier versions have both turned off once); *Quality* starts at *Default*,
    the host's choice. Each host remembers the options it was last connected with, and picking it again restores them; press
