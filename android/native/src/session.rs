@@ -1067,6 +1067,23 @@ impl Session {
         }
     }
 
+    /// Text from the phone's keyboard app, for a host that types it (`F_TEXT`); in pieces of at
+    /// most `MAX_TEXT` bytes.
+    pub fn text(&self, text: &str) {
+        if self.is_view_only() || self.flags.load(Ordering::SeqCst) & F_TEXT == 0 {
+            return;
+        }
+        let mut rest = text;
+        while !rest.is_empty() {
+            let mut end = rest.len().min(MAX_TEXT);
+            while !rest.is_char_boundary(end) {
+                end -= 1;
+            }
+            self.send(ClientMsg::Text(rest[..end].to_string()));
+            rest = &rest[end..];
+        }
+    }
+
     pub fn clipboard(&self, text: String) {
         if lock(&self.opts).clipboard && !self.is_view_only() && self.flags.load(Ordering::SeqCst) & F_CLIPBOARD != 0 && text.len() <= MAX_CLIPBOARD {
             self.send(ClientMsg::Clipboard(text));

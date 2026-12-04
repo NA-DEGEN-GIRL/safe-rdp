@@ -353,7 +353,8 @@ fn send(inputs: &[INPUT], shifts: [bool; 2]) -> usize {
 
 /// The keys Windows may add of its own to `i`, an event of ours, while we hold `shifts`.
 fn added(i: &INPUT, shifts: [bool; 2]) -> [Option<Added>; 2] {
-    if i.r#type != INPUT_KEYBOARD {
+    // Text (VK_PACKET) is no key: its unit in the scancode's place is not one either.
+    if i.r#type != INPUT_KEYBOARD || unsafe { i.Anonymous.ki.dwFlags } & KEYEVENTF_UNICODE != 0 {
         return [None; 2];
     }
     let k = HeldKey::of(unsafe { &i.Anonymous.ki });
@@ -414,6 +415,17 @@ fn key(k: HeldKey, up: bool) -> INPUT {
     }
 }
 
+/// A UTF-16 unit typed as itself (VK_PACKET).
+fn unicode(unit: u16, up: bool) -> INPUT {
+    let flags = KEYEVENTF_UNICODE | if up { KEYEVENTF_KEYUP } else { 0 };
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT { wVk: 0, wScan: unit, dwFlags: flags, time: 0, dwExtraInfo: new_tag() },
+        },
+    }
+}
+
 const BUTTON_FLAGS: [(MOUSE_EVENT_FLAGS, MOUSE_EVENT_FLAGS, i32); 5] = [
     (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, 0),
     (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, 0),
@@ -453,6 +465,20 @@ impl Injector {
                 let Some(k) = HeldKey::from_wire(vk, scan, flags) else { return };
                 let up = flags & KEY_UP != 0;
                 self.press(Held::Key(k), !up, &|| key(k, up));
+            }
+            ClientMsg::Text(ref text) => {
+                // Each UTF-16 unit as a VK_PACKET press and release: no layout or input method
+                // turns it into anything else. Surrogate pairs go as their two units.
+                let mut units = [0u16; 2];
+                for c in text.chars().filter(|c| !c.is_control()) {
+                    for &u in c.encode_utf16(&mut units).iter() {
+                        for up in [false, true] {
+                            if !self.deliver(Some(&|| unicode(u, up))) {
+                                return;
+                            }
+                        }
+                    }
+                }
             }
             ClientMsg::ReleaseAll => self.release_all(),
             _ => {}
@@ -781,6 +807,26 @@ mod tests {
     /// A key event sent by scancode.
     fn sc(scan: u16, up: bool) -> Ev {
         Ev::Key { vk: 0, scan, flags: KEYEVENTF_SCANCODE | if up { KEYEVENTF_KEYUP } else { 0 } }
+    }
+
+    #[test]
+    fn text_goes_as_packets_and_holds_nothing() {
+        let _armed = armed_for_test();
+        let mut inj = Injector::default();
+        // A Shift of ours is down: "G" (0x47) is no numpad key for the privacy hooks.
+        inj.handle(&key_msg(LSHIFT, false));
+        world(|w| (w.taken, w.hook) = (Vec::new(), true));
+        inj.handle(&ClientMsg::Text("G가
+😀".into()));
+        let packet = |u: u16, up: bool| Ev::Key { vk: 0, scan: u, flags: KEYEVENTF_UNICODE | if up { KEYEVENTF_KEYUP } else { 0 } };
+        let want: Vec<Ev> = [0x47, 0xac00, 0xd83d, 0xde00].into_iter().flat_map(|u| [packet(u, false), packet(u, true)]).collect();
+        assert_eq!(world(|w| std::mem::take(&mut w.taken)), want, "the line break is left out");
+        assert!(world(|w| std::mem::take(&mut w.added)).iter().all(|a| *a == [false; 3]));
+        assert_eq!(inj.keys.len(), 1, "only the Shift is held");
+        world(|w| w.hook = false);
+        inj.handle(&key_msg(LSHIFT, true));
+        drop(inj);
+        world(|w| w.taken.clear());
     }
 
     #[test]

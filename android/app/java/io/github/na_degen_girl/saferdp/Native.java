@@ -58,6 +58,9 @@ final class Native {
     /** A key by its Linux evdev code. */
     static native void key(long s, int evdev, boolean down);
 
+    /** Text (UTF-8) for the host to type as it is; only hosts announcing F_TEXT get it. */
+    static native void text(long s, byte[] text);
+
     /** proto.rs SET_* settings. */
     static final int SET_QUALITY = 1, SET_DOWNSCALE = 2, SET_MONITOR = 3, SET_AUDIO = 4, SET_PRIVACY = 5;
 

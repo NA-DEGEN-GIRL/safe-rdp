@@ -57,6 +57,7 @@ const IMAGE_TEXT8: u8 = 76;
 const CREATE_CURSOR: u8 = 93;
 const CREATE_GLYPH_CURSOR: u8 = 94;
 const QUERY_EXTENSION: u8 = 98;
+const CHANGE_KEYBOARD_MAPPING: u8 = 100;
 const GET_KEYBOARD_MAPPING: u8 = 101;
 
 /// Image format for PutImage/GetImage.
@@ -1643,6 +1644,16 @@ impl Conn {
         let per = r[1] as usize;
         let syms = r.get(32..).unwrap_or_default().as_chunks::<4>().0.iter().map(|c| le32(c, 0)).collect();
         Ok((per, syms))
+    }
+
+    /// Gives the keycodes from `first` on the keysyms `syms`, `per` to a keycode.
+    pub fn change_keyboard_mapping(&mut self, first: u8, per: u8, syms: &[u32]) -> Result<()> {
+        let count = syms.len() / per.max(1) as usize;
+        let mut req = Req::new(CHANGE_KEYBOARD_MAPPING, count as u8).u8(first).u8(per).pad(2);
+        for &s in &syms[..count * per as usize] {
+            req = req.u32(s);
+        }
+        self.send(req).map(|_| ())
     }
 
     // --- extensions

@@ -148,4 +148,13 @@ final class Host {
     static void setSplitKeyboard(Context c, boolean on) {
         prefs(c).edit().putBoolean("splitKeyboard", on).apply();
     }
+
+    /** The user has read what using the phone's own keyboard means. */
+    static boolean phoneKeyboardNoticed(Context c) {
+        return prefs(c).getBoolean("phoneKeyboardNoticed", false);
+    }
+
+    static void setPhoneKeyboardNoticed(Context c) {
+        prefs(c).edit().putBoolean("phoneKeyboardNoticed", true).apply();
+    }
 }

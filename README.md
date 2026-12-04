@@ -191,8 +191,13 @@ android\build.ps1 -Release   # R8-optimised, signed with the keystore in $env:SA
 - **Bar**: the ⋯ handle at the top opens it (and can be dragged sideways, out of the way of a title bar or tab; it stays there).
   Quality and scale show the setting in effect.
 - **Keyboard**: the app's own PC keyboard (Esc, Tab, Ctrl/Alt/Win that stick, F-keys, arrows, 한/영, 한자) sends keys by
-  position, so the host's layout and input method decide the characters, Hangul included. The system keyboard is never used:
-  nothing typed goes through a keyboard app. Text from a keyboard app (swipe, voice) does not reach the host; use the clipboard.
+  position, so the host's layout and input method decide the characters, Hangul included; nothing typed goes through a
+  keyboard app.
+- **Phone keyboard**: the phone's own keyboard app instead (bar → *Phone keyboard*), for its layout, Hangul composition,
+  swipe or voice. What it commits the host types as it is (Unicode; on Windows whatever its input method, on Linux keep that
+  in English mode, as it still sees the characters); text still being composed shows on the phone only. Backspace, Enter
+  and the arrows go as keys. The keyboard app is asked not to learn (incognito) and to offer no suggestions, but what you
+  type does pass through it. Hosts before this version type only Latin letters, digits and symbols from it.
   The picture can be moved up from behind the keyboard while it is shown. On a wide screen (600 dp: an unfolded phone, a
   tablet) *Split* on the Fn layer puts the letters in two halves at the sides, for two thumbs.
 - **Lifecycle**: leaving the app pauses the session (the host stops sending frames); it ends after 30 s away, at once when the

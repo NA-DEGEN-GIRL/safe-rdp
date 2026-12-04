@@ -251,6 +251,14 @@ extern "C" fn key(env: *mut c_void, _: JObject, h: i64, evdev: i32, down: u8) {
     })
 }
 
+extern "C" fn text(env: *mut c_void, _: JObject, h: i64, text: JObject) {
+    let e = Env::from_raw(env);
+    on_session(env, h, |s| {
+        s.text(&text_arg(e, text)?);
+        Ok(())
+    })
+}
+
 extern "C" fn set(env: *mut c_void, _: JObject, h: i64, key: i32, value: i32) {
     on_session(env, h, |s| {
         if let Ok(key) = u8::try_from(key) {
@@ -329,6 +337,7 @@ pub extern "C" fn JNI_OnLoad(vm: *mut c_void, _reserved: *mut c_void) -> i32 {
         native!("tick", "(JJ)V", tick as extern "C" fn(_, _, _, _)),
         native!("mouse", "(JIFFIFF)V", mouse as extern "C" fn(_, _, _, _, _, _, _, _, _)),
         native!("key", "(JIZ)V", key as extern "C" fn(_, _, _, _, _)),
+        native!("text", "(J[B)V", text as extern "C" fn(_, _, _, _)),
         native!("set", "(JII)V", set as extern "C" fn(_, _, _, _, _)),
         native!("command", "(JI)V", command as extern "C" fn(_, _, _, _)),
         native!("clipboard", "(J[B)V", clipboard as extern "C" fn(_, _, _, _)),

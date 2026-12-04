@@ -14,6 +14,18 @@ const BUTTONS: [u8; 5] = [1, 3, 2, 8, 9];
 const WHEEL_STEP: i32 = 120;
 /// Bounds the clicks one wheel message can produce.
 const MAX_WHEEL_CLICKS: i32 = 20;
+/// Keycodes without symbols that text is typed with, each given the character's keysym.
+const TEXT_KEYS: usize = 8;
+/// A text key gets another keysym no sooner than this after it was pressed: clients look the
+/// mapping up when they handle the press, which may be a moment later.
+const REMAP_AFTER: Duration = Duration::from_millis(50);
+
+/// A keycode borrowed to type text with, and the keysym it has now (0: none).
+struct TextKey {
+    code: u8,
+    sym: u32,
+    used: Instant,
+}
 
 struct Xtest {
     conn: Conn,
@@ -33,6 +45,16 @@ pub struct Injector {
     buttons: HashSet<u8>,
     /// Partial wheel rotation per axis (vertical, horizontal), in 1/120 notches.
     wheel: [i32; 2],
+    /// Keycodes borrowed for text, found on first use (`None`: not looked for yet).
+    text_keys: Option<Vec<TextKey>>,
+}
+
+/// The keysym that types `c`: Latin-1 has its own, everything else the Unicode range.
+fn keysym(c: char) -> u32 {
+    match c as u32 {
+        u @ (0x20..=0x7e | 0xa0..=0xff) => u,
+        u => 0x0100_0000 | u,
+    }
 }
 
 impl Injector {
@@ -87,6 +109,8 @@ impl Injector {
     fn lost(&mut self, e: Error) {
         log!("input injection failed: {e}");
         self.x = None;
+        // Another server may come, with other free keycodes.
+        self.text_keys = None;
         // The server is gone, and with it every key we held.
         self.keys.clear();
         self.buttons.clear();
@@ -159,9 +183,87 @@ impl Injector {
                     self.fake(KEY_PRESS, code, 0, 0);
                 }
             }
+            ClientMsg::Text(ref text) => self.type_text(text),
             ClientMsg::ReleaseAll => self.release_all(),
             _ => {}
         }
+    }
+
+    /// Keycodes that have no symbols, the highest first; they are not on the keyboard.
+    fn free_keys(xt: &mut Xtest) -> Result<Vec<TextKey>> {
+        let (min, max) = (xt.conn.setup.min_keycode, xt.conn.setup.max_keycode);
+        let (per, syms) = xt.conn.keyboard_mapping(min, max - min + 1)?;
+        let mut keys = Vec::new();
+        for (i, row) in syms.chunks(per.max(1)).enumerate().rev() {
+            if keys.len() < TEXT_KEYS && row.iter().all(|&s| s == 0) {
+                keys.push(TextKey { code: min + i as u8, sym: 0, used: Instant::now() - REMAP_AFTER });
+            }
+        }
+        Ok(keys)
+    }
+
+    /// Types `text` (control characters left out) with borrowed keycodes, each given the
+    /// character's keysym first, so the layout does not matter. An input method on the host
+    /// still sees the keysyms: one in a Hangul mode turns Latin letters into jamo.
+    fn type_text(&mut self, text: &str) {
+        let looked = self.text_keys.is_some();
+        let Some(xt) = self.xtest() else { return };
+        if !looked {
+            match Self::free_keys(xt) {
+                Ok(keys) => {
+                    if keys.is_empty() {
+                        log!("text input unavailable: the keyboard has no free keycode");
+                    }
+                    self.text_keys = Some(keys);
+                }
+                Err(e) => return self.lost(e),
+            }
+        }
+        let (Some(xt), Some(keys)) = (self.x.as_mut(), self.text_keys.as_mut()) else { return };
+        if keys.is_empty() {
+            return;
+        }
+        let result = (|| -> Result<()> {
+            for c in text.chars().filter(|c| !c.is_control()) {
+                let sym = keysym(c);
+                // One that has it already, or else the one pressed longest ago.
+                let i = match keys.iter().position(|k| k.sym == sym) {
+                    Some(i) => i,
+                    None => {
+                        let i = (0..keys.len()).min_by_key(|&i| keys[i].used).unwrap_or(0);
+                        let wait = REMAP_AFTER.saturating_sub(keys[i].used.elapsed());
+                        if !wait.is_zero() {
+                            std::thread::sleep(wait);
+                        }
+                        xt.conn.change_keyboard_mapping(keys[i].code, 2, &[sym, sym])?;
+                        keys[i].sym = sym;
+                        i
+                    }
+                };
+                xt.conn.fake_input(xt.ext, KEY_PRESS, keys[i].code, 0, 0)?;
+                xt.conn.fake_input(xt.ext, KEY_RELEASE, keys[i].code, 0, 0)?;
+                keys[i].used = Instant::now();
+            }
+            Ok(())
+        })();
+        if let Err(e) = result {
+            self.lost(e);
+        }
+    }
+
+    /// Takes the keysyms off the keycodes borrowed for text, once clients are done with them.
+    fn return_text_keys(&mut self) {
+        let (Some(xt), Some(keys)) = (self.x.as_mut(), self.text_keys.take()) else { return };
+        for k in keys.iter().filter(|k| k.sym != 0) {
+            let wait = REMAP_AFTER.saturating_sub(k.used.elapsed());
+            if !wait.is_zero() {
+                std::thread::sleep(wait);
+            }
+            if xt.conn.change_keyboard_mapping(k.code, 2, &[0, 0]).is_err() {
+                return;
+            }
+        }
+        let _ = xt.conn.sync();
     }
 
     /// Releases every key and button the remote user still holds down.
@@ -187,6 +289,7 @@ impl Injector {
 impl Drop for Injector {
     fn drop(&mut self) {
         self.release_all();
+        self.return_text_keys();
     }
 }
 
@@ -306,5 +409,45 @@ mod tests {
         assert_eq!(released, [113, 127, 1001]);
         drop(inj);
         assert!(c.wait_event(Duration::from_millis(200)).unwrap().is_none_or(|e| !matches!(e, Event::Key { .. })));
+    }
+
+    #[test]
+    fn keysyms_for_text() {
+        assert_eq!(keysym('a'), 0x61);
+        assert_eq!(keysym('é'), 0xe9);
+        assert_eq!(keysym('가'), 0x0100_ac00);
+        assert_eq!(keysym('😀'), 0x0101_f600);
+    }
+
+    #[test]
+    #[ignore = "needs Xvfb; run on the Linux test host with --ignored"]
+    fn types_text_with_borrowed_keycodes() {
+        let vd = VirtualDisplay::spawn(Some(73), 400, 300, None).unwrap();
+        let mut c = Conn::connect(&vd.target()).unwrap();
+        let _win = test_window(&mut c, 400, 300);
+        let mut inj = Injector::on(vd.target());
+        // More different characters than there are text keys: some are given a second keysym.
+        let text = "a가나다라마바사아자차
+";
+        inj.handle(&ClientMsg::Text(text.into()));
+        let mut typed = Vec::new();
+        for _ in 0..text.chars().count() - 1 {
+            let Event::Key { press: true, keycode, .. } = next_input(&mut c) else { panic!("no press") };
+            assert!(matches!(next_input(&mut c), Event::Key { press: false, keycode: k, .. } if k == keycode));
+            typed.push(keycode);
+        }
+        assert!(c.wait_event(Duration::from_millis(200)).unwrap().is_none_or(|e| !matches!(e, Event::Key { .. })), "the line break was typed");
+        // The last one still has its keysym, and the codes were free ones.
+        let last = *typed.last().unwrap();
+        let (per, syms) = c.keyboard_mapping(last, 1).unwrap();
+        assert_eq!(syms[0], 0x0100_cc28, "{per} per keycode");
+        let distinct: HashSet<u8> = typed.iter().copied().collect();
+        assert_eq!(distinct.len(), TEXT_KEYS);
+        // Taken back when the session ends.
+        drop(inj);
+        for code in distinct {
+            let (_, syms) = c.keyboard_mapping(code, 1).unwrap();
+            assert!(syms.iter().all(|&s| s == 0), "keycode {code} kept {syms:x?}");
+        }
     }
 }

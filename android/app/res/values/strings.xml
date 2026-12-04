@@ -63,6 +63,9 @@
     <string name="privacy_unavailable">The host does not offer the privacy screen.</string>
     <string name="session_ended">Session with %1$s ended</string>
     <string name="keyboard">Keyboard</string>
+    <string name="phone_keyboard">Phone keyboard</string>
+    <string name="phone_keyboard_notice">Your phone\'s keyboard app types instead of the app\'s PC keyboard, so what you type passes through it. It is asked not to learn from it or suggest words (incognito), but whether it does is up to the keyboard app.\n\nThe host types the text as it is, Hangul included. On Windows its input method does not matter; on Linux keep it in English mode. A host of an older version types only Latin letters, digits and symbols.\n\nA hardware keyboard keeps sending keys by position.</string>
+    <string name="text_unsupported">This host types only Latin letters, digits and symbols from the phone keyboard: update safe-rdp on the host.</string>
     <string name="mode_trackpad">Trackpad</string>
     <string name="mode_direct">Direct touch</string>
     <string name="fit">Fit</string>

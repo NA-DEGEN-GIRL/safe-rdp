@@ -60,6 +60,9 @@
     <string name="privacy_unavailable">호스트가 화면 가리기를 제공하지 않습니다.</string>
     <string name="session_ended">%1$s 세션 종료</string>
     <string name="keyboard">키보드</string>
+    <string name="phone_keyboard">폰 키보드</string>
+    <string name="phone_keyboard_notice">앱의 PC 키보드 대신 휴대폰의 키보드 앱으로 입력합니다. 입력한 내용이 키보드 앱을 거칩니다. 학습·추천을 하지 말라고(시크릿 모드) 요청하지만, 따르는지는 키보드 앱에 달려 있습니다.\n\n한글을 포함한 글자를 호스트가 그대로 입력합니다. Windows는 입력기 상태와 상관없고, Linux는 입력기를 영문 상태로 두세요. 이전 버전의 호스트는 영문·숫자·기호만 입력합니다.\n\n하드웨어 키보드는 계속 키 위치로 보냅니다.</string>
+    <string name="text_unsupported">이 호스트는 폰 키보드의 영문·숫자·기호만 입력합니다. 호스트의 safe-rdp를 업데이트하세요.</string>
     <string name="mode_trackpad">터치패드</string>
     <string name="mode_direct">직접 터치</string>
     <string name="fit">화면 맞춤</string>

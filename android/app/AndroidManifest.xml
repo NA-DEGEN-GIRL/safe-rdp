@@ -47,7 +47,7 @@
             android:name=".SessionActivity"
             android:exported="false"
             android:theme="@style/Theme.Session"
-            android:windowSoftInputMode="stateAlwaysHidden|adjustNothing"
+            android:windowSoftInputMode="stateAlwaysHidden|adjustResize"
             android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|density|uiMode|touchscreen|colorMode|fontScale|layoutDirection|locale|mcc|mnc"
             android:excludeFromRecents="false"
             android:launchMode="singleTask" />

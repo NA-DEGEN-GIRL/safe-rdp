@@ -8,6 +8,8 @@ use crate::util::Result;
 
 pub const DEFAULT_PORT: u16 = 47300;
 pub const MAX_CLIPBOARD: usize = 1 << 20;
+/// Bytes of UTF-8 in one `ClientMsg::Text`.
+pub const MAX_TEXT: usize = 1024;
 /// Upper bound for one file-transfer data chunk.
 pub const MAX_FILE_CHUNK: usize = 1 << 20;
 /// Upper bound for a transferred file name (bytes of UTF-8, no directories).
@@ -48,6 +50,7 @@ pub const C_FILE_DATA: u8 = 0x8d;
 pub const C_FILE_END: u8 = 0x8e;
 pub const C_FILE_PULL: u8 = 0x8f;
 pub const C_INSTANCE: u8 = 0x90;
+pub const C_TEXT: u8 = 0x91;
 
 // Host capability flags in `ServerMsg::Hello` (viewers ignore bits they do not know)
 pub const F_CLIPBOARD: u32 = 1;
@@ -63,6 +66,8 @@ pub const F_INSTANCE: u32 = 64;
 /// A hello that leaves the quality to the host (`QUALITY_DEFAULT`, or one it does not know) gets
 /// a `State` for `SET_QUALITY` right after the host's hello, which answers no `Set`.
 pub const F_QUALITY_STATE: u32 = 128;
+/// The host types `ClientMsg::Text` (Unicode text, as a phone's keyboard app gives it).
+pub const F_TEXT: u32 = 256;
 
 // Viewer wishes in `ClientMsg::Hello::flags`
 pub const HELLO_AUDIO: u8 = 1;
@@ -192,6 +197,10 @@ pub enum ClientMsg {
     /// connection whose hello did not carry it, so that the viewer's automatic reconnects may take
     /// it back. Only for hosts that announce `F_INSTANCE`.
     Instance(u64),
+    /// Text to type as it is, whatever the host's keyboard layout and input method (a phone's
+    /// keyboard app composes it, Hangul included). Only for hosts that announce `F_TEXT`; the
+    /// host leaves out control characters (Enter and Tab come as keys).
+    Text(String),
 }
 
 #[derive(Debug, PartialEq)]
@@ -405,6 +414,10 @@ impl ClientMsg {
                 o.push(C_INSTANCE);
                 o.extend_from_slice(&id.to_le_bytes());
             }
+            ClientMsg::Text(s) => {
+                o.push(C_TEXT);
+                o.extend_from_slice(s.as_bytes());
+            }
         }
     }
 
@@ -434,6 +447,7 @@ impl ClientMsg {
             C_FILE_END => ClientMsg::FileEnd { id: r.u32()?, sha256: r.arr32()? },
             C_FILE_PULL => ClientMsg::FilePull,
             C_INSTANCE => ClientMsg::Instance(r.u64()?),
+            C_TEXT => ClientMsg::Text(text(r.rest(), MAX_TEXT)?),
             t => bail!("unknown client message {t:#x}"),
         };
         r.end()?;
@@ -573,12 +587,24 @@ mod tests {
             ClientMsg::FileEnd { id: 3, sha256: [9; 32] },
             ClientMsg::FilePull,
             ClientMsg::Instance(u64::MAX - 5),
+            ClientMsg::Text("한글 text 😀".into()),
         ];
         for m in msgs {
             let mut b = Vec::new();
             m.encode(&mut b);
             assert_eq!(ClientMsg::decode(&b).unwrap(), m);
         }
+    }
+
+    #[test]
+    fn text_is_bounded_utf8() {
+        let mut b = Vec::new();
+        ClientMsg::Text("가".repeat(MAX_TEXT / 3)).encode(&mut b);
+        assert!(ClientMsg::decode(&b).is_ok());
+        b.push(b'x');
+        b.push(b'y');
+        assert!(ClientMsg::decode(&b).is_err(), "over MAX_TEXT");
+        assert!(ClientMsg::decode(&[C_TEXT, 0xff]).is_err(), "not UTF-8");
     }
 
     #[test]
@@ -645,7 +671,7 @@ mod tests {
         b.push(0);
         assert!(ClientMsg::decode(&b).is_err());
         // The capability bits are distinct.
-        let all = [F_CLIPBOARD, F_VIEW_ONLY, F_SAS, F_AUDIO, F_FILES, F_PRIVACY, F_INSTANCE, F_QUALITY_STATE];
+        let all = [F_CLIPBOARD, F_VIEW_ONLY, F_SAS, F_AUDIO, F_FILES, F_PRIVACY, F_INSTANCE, F_QUALITY_STATE, F_TEXT];
         assert_eq!(all.iter().fold(0, |a, f| a | f).count_ones() as usize, all.len());
     }
 

@@ -258,20 +258,20 @@ struct OutState {
 /// Bytes `m` holds beyond its fixed fields (text and data), as counted against `CONTROL_BYTES`.
 fn held_bytes(m: &ClientMsg) -> usize {
     match m {
-        ClientMsg::Clipboard(t) | ClientMsg::FileBegin { name: t, .. } => t.len(),
+        ClientMsg::Clipboard(t) | ClientMsg::Text(t) | ClientMsg::FileBegin { name: t, .. } => t.len(),
         ClientMsg::FileData { data, .. } => data.len(),
         _ => 0,
     }
 }
 
 /// Where in `control` a new clipboard text goes in place of a waiting one: the latest one,
-/// unless a key or a mouse button was queued after it. That may paste it on the host, which
-/// must have it first.
+/// unless a key, typed text or a mouse button was queued after it. That may paste it on the
+/// host, which must have it first.
 fn waiting_text(control: &VecDeque<ClientMsg>) -> Option<usize> {
     for (i, m) in control.iter().enumerate().rev() {
         match m {
             ClientMsg::Clipboard(_) => return Some(i),
-            ClientMsg::Key { .. } | ClientMsg::MouseButton { .. } => return None,
+            ClientMsg::Key { .. } | ClientMsg::Text(_) | ClientMsg::MouseButton { .. } => return None,
             _ => {}
         }
     }

@@ -1025,6 +1025,8 @@ fn host_flags(opts: &HostOptions, audio_available: bool, privacy_available: bool
     }
     if opts.view_only {
         flags |= F_VIEW_ONLY;
+    } else {
+        flags |= F_TEXT;
     }
     if opts.sas {
         flags |= F_SAS;
@@ -1289,6 +1291,7 @@ impl Input {
             | ClientMsg::MouseButton { .. }
             | ClientMsg::Wheel { .. }
             | ClientMsg::Key { .. }
+            | ClientMsg::Text(_)
             | ClientMsg::ReleaseAll => self.inject(m),
         }
         Ok(())
@@ -2263,12 +2266,13 @@ mod tests {
         // Announced by every host of this version, whatever its options.
         let always = F_INSTANCE | F_QUALITY_STATE;
         let base = HostOptions { clipboard: true, ..HostOptions::default() };
-        assert_eq!(host_flags(&base, true, true), always | F_CLIPBOARD | F_AUDIO | F_FILES | F_PRIVACY);
-        assert_eq!(host_flags(&base, false, false), always | F_CLIPBOARD | F_FILES);
+        assert_eq!(host_flags(&base, true, true), always | F_TEXT | F_CLIPBOARD | F_AUDIO | F_FILES | F_PRIVACY);
+        assert_eq!(host_flags(&base, false, false), always | F_TEXT | F_CLIPBOARD | F_FILES);
+        // View-only sessions type nothing.
         let o = HostOptions { view_only: true, sas: true, ..HostOptions::default() };
         assert_eq!(host_flags(&o, true, true), always | F_VIEW_ONLY | F_SAS | F_AUDIO);
         let o = HostOptions { files: false, audio: false, privacy: false, ..HostOptions::default() };
-        assert_eq!(host_flags(&o, true, true), always);
+        assert_eq!(host_flags(&o, true, true), always | F_TEXT);
     }
 
     #[test]
