@@ -2078,14 +2078,18 @@ const FRAME_GAP: Duration = Duration::from_millis(8);
 /// shown on 4K or 5K, 260-300 ms for 8192x8192 shown on 4K. One paint smooths at most this many
 /// (window pixels, times the source pixels behind each when shrinking): a whole frame of the
 /// common 4K-class and 5K screens (3840x2400, 4096x2160, 5120x2160, 5120x2880) in a window, or
-/// of any screen enlarged to fill a 4K or 5K one, so that such an update shows one frame. A
-/// larger one (`Scaling`) is scaled by dropping pixels while the picture moves (COLORONCOLOR:
-/// 10-30 ms for 8192x8192 on 4K) and smoothed once it stands still, in bands of this many with
-/// input and the keyboard hook getting their turn in between: whatever its screen size, a host
-/// never makes one paint take longer than a 5K screen does (under 0.2 s on that CPU, little
-/// more than 1440p enlarged to 4K; a hook Windows drops for waiting too long is put back:
-/// `KeyHook`).
+/// of any screen enlarged to fill a 4K or 5K one. A larger still picture is smoothed in bands
+/// of this many, with input and the keyboard hook getting their turn in between: whatever its
+/// screen size, a host never makes one paint take longer than a 5K screen does (under 0.2 s on
+/// that CPU, little more than 1440p enlarged to 4K; a hook Windows drops for waiting too long
+/// is put back: `KeyHook`).
 const PAINT_PIXELS: i64 = 15 << 20;
+/// While frames keep coming, a change costing more than this much smoothing is scaled by
+/// dropping pixels instead (COLORONCOLOR: 8 ms for 1080p enlarged to a 4K window, against
+/// 108 ms smoothed, which held a session to 9 frames a second) and smoothed once the picture
+/// stands still (`Scaling::Rough`). About 10-15 ms of work, so a moving picture keeps up with
+/// the host's frame rate; a small change (typing, a cursor, a button) is still smoothed at once.
+const MOVING_PIXELS: i64 = 1 << 20;
 /// What was painted unsmoothed while it moved (`Scaling::Rough`) is smoothed once no such
 /// update came for this long (ms).
 const REFINE_MS: u32 = 150;
@@ -2130,13 +2134,24 @@ fn smooth(src: i64, dst: i64) -> bool {
 /// rest, when the part of it inside `image` (showing `src` pixels on `dst`) is more than
 /// `PAINT_PIXELS` of work; `None` if it all fits.
 fn paint_band(update: &RECT, image: &RECT, src: i64, dst: i64) -> Option<(RECT, RECT)> {
+    band_within(update, image, src, dst, PAINT_PIXELS)
+}
+
+/// Whether smoothing `fresh`, the window area new frames changed, costs more than a moving
+/// picture can afford (`MOVING_PIXELS`).
+fn too_costly_moving(fresh: &RECT, image: &RECT, src: i64, dst: i64) -> bool {
+    band_within(fresh, image, src, dst, MOVING_PIXELS).is_some()
+}
+
+/// `paint_band` for a budget of `work` pixels.
+fn band_within(update: &RECT, image: &RECT, src: i64, dst: i64, work: i64) -> Option<(RECT, RECT)> {
     let (left, right) = (update.left.max(image.left), update.right.min(image.right));
     let (top, bottom) = (update.top.max(image.top), update.bottom.min(image.bottom));
     if left >= right || top >= bottom || dst <= 0 {
         return None;
     }
     let row = (right - left) as i64 * src.max(dst) / dst;
-    let rows = (PAINT_PIXELS / row.max(1)).max(1);
+    let rows = (work / row.max(1)).max(1);
     if rows >= (bottom - top) as i64 {
         return None;
     }
@@ -2150,9 +2165,10 @@ enum Scaling {
     Smooth,
     /// Dropping pixels (COLORONCOLOR): a thumbnail (`smooth`).
     Fast,
-    /// Dropping pixels for now, in one pass: new frames that changed more than one paint
-    /// smooths. In bands they would show parts of different frames, as the session's reader
-    /// keeps copying in newer ones meanwhile. Smoothed once the picture stands still.
+    /// Dropping pixels for now, in one pass: new frames whose change costs more smoothing than
+    /// a moving picture affords (`MOVING_PIXELS`). In bands they would also show parts of
+    /// different frames, as the session's reader keeps copying in newer ones meanwhile.
+    /// Smoothed once the picture stands still.
     Rough,
     /// Smoothed, the first rect now and the second in the next WM_PAINT: more than one paint
     /// smooths, of a picture that stands still (new frames wait for the last band).
@@ -2165,9 +2181,11 @@ fn scaling(update: &RECT, fresh: Option<&RECT>, image: &RECT, src: i64, dst: i64
     if !smooth(src, dst) {
         return Scaling::Fast;
     }
+    if fresh.is_some_and(|f| too_costly_moving(f, image, src, dst)) {
+        return Scaling::Rough;
+    }
     match paint_band(update, image, src, dst) {
         None => Scaling::Smooth,
-        Some(_) if fresh.is_some_and(|f| paint_band(f, image, src, dst).is_some()) => Scaling::Rough,
         Some((band, rest)) => Scaling::Band(band, rest),
     }
 }
@@ -2180,8 +2198,8 @@ fn union_rect(a: Option<RECT>, b: RECT) -> RECT {
 /// Shows the frames decoded since the last call: invalidates what they changed, at most once
 /// per `FRAME_GAP`, and not while a still picture is being smoothed in bands (or the next
 /// frame's invalidation would restart it at the top every time, and the bottom would never be
-/// painted); then after its last band. A frame that changed more than one paint smooths does
-/// not wait: it is painted at once, unsmoothed, along with the bands left (`Scaling::Rough`).
+/// painted); then after its last band. A frame that changed more than a moving picture smooths
+/// does not wait: it is painted at once, unsmoothed, along with the bands left (`Scaling::Rough`).
 fn show_frame(hwnd: HWND) {
     let mut p = PACE.get();
     let now = Instant::now();
@@ -2360,9 +2378,10 @@ fn invalidate_dirty(hwnd: HWND) {
     PACE.set(Pace { fresh: Some(union_rect(p.fresh, wr)), ..p });
 }
 
-/// Whether the frames waiting to be shown changed more than one paint smooths (`Scaling::Rough`).
+/// Whether the frames waiting to be shown changed more than a moving picture smooths
+/// (`Scaling::Rough`).
 fn large_frame_waiting(hwnd: HWND) -> bool {
-    dirty_area(hwnd, false).is_some_and(|(wr, d, src, dst)| smooth(src, dst) && paint_band(&wr, &d, src, dst).is_some())
+    dirty_area(hwnd, false).is_some_and(|(wr, d, src, dst)| smooth(src, dst) && too_costly_moving(&wr, &d, src, dst))
 }
 
 /// Maps a client-area point to remote screen coordinates.
@@ -3537,9 +3556,11 @@ mod tests {
         };
         let (image, all, small) = (rect(0, 40, 1920, 1120), rect(0, 0, 1920, 1200), rect(100, 100, 300, 200));
         let (k4, k8, p1080) = (3840 * 2160, 7680 * 4320, 1920 * 1080);
-        // A 4K host in a 1080p window: every update smoothed whole, frames or not.
-        assert_eq!(kind(scaling(&all, Some(&all), &image, k4, p1080)), "smooth");
+        // A 4K host in a 1080p window: whole frames drop pixels while they keep coming, a still
+        // picture is smoothed whole, and so is a small change.
+        assert_eq!(kind(scaling(&all, Some(&all), &image, k4, p1080)), "rough");
         assert_eq!(kind(scaling(&all, None, &image, k4, p1080)), "smooth");
+        assert_eq!(kind(scaling(&small, Some(&small), &image, k4, p1080)), "smooth");
         // An 8K one: frames changing that much drop pixels, in one pass, until the picture stands
         // still; then it is smoothed in bands, as is a still picture shown afresh (a resize).
         assert_eq!(kind(scaling(&all, Some(&all), &image, k8, p1080)), "rough");
@@ -3564,17 +3585,23 @@ mod tests {
     }
 
     #[test]
-    fn common_4k_and_5k_screens_move_smoothed() {
-        // Whole frames of them, shrunk into a window or enlarged to fill a 4K or 5K one.
-        let screens = [(3840, 2160), (3840, 2400), (4096, 2160), (5120, 2160), (5120, 2880), (2560, 1600), (1920, 1200), (2560, 1440)];
+    fn common_screens_move_fast_and_stand_still_smoothed() {
+        // Whole frames of them, shrunk into a window or enlarged to fill a 4K or 5K one: while
+        // frames keep coming they drop pixels (a 1080p host enlarged to a 4K window was held to
+        // 9 frames a second by smoothing); standing still, each is smoothed in one paint, and a
+        // window-sized change of a few hundred pixels is smoothed at once even while moving.
+        let screens = [(3840, 2160), (3840, 2400), (4096, 2160), (5120, 2160), (5120, 2880), (2560, 1600), (1920, 1080), (1920, 1200), (2560, 1440)];
         let windows = [(1920, 1097), (2560, 1377), (2880, 1800), (3840, 2120), (3840, 2160), (3840, 2400), (5120, 2880)];
         for (fw, fh) in screens {
             for (cw, ch) in windows {
                 let image = dest_rect(cw, ch, fw, fh);
                 let dst = (image.right - image.left) as i64 * (image.bottom - image.top) as i64;
+                let src = fw as i64 * fh as i64;
                 let all = RECT { left: 0, top: 0, right: cw, bottom: ch };
-                let how = scaling(&all, Some(&all), &image, fw as i64 * fh as i64, dst);
-                assert!(matches!(how, Scaling::Smooth), "{fw}x{fh} in {cw}x{ch}");
+                assert!(matches!(scaling(&all, Some(&all), &image, src, dst), Scaling::Rough), "moving {fw}x{fh} in {cw}x{ch}");
+                assert!(matches!(scaling(&all, None, &image, src, dst), Scaling::Smooth), "still {fw}x{fh} in {cw}x{ch}");
+                let typing = RECT { left: image.left, top: image.top, right: image.left + 300, bottom: image.top + 200 };
+                assert!(matches!(scaling(&typing, Some(&typing), &image, src, dst), Scaling::Smooth), "typing {fw}x{fh} in {cw}x{ch}");
             }
         }
     }
