@@ -160,7 +160,7 @@ impl fmt::Display for Problem {
 }
 
 /// System directories the Tailscale packages install the CLI into.
-#[cfg(not(windows))]
+#[cfg(target_os = "linux")]
 /// Directories only root can write to; the last three are snap (Ubuntu, then Fedora/Arch) and NixOS.
 const CLI_DIRS: [&str; 10] = [
     "/usr/bin",
@@ -175,6 +175,9 @@ const CLI_DIRS: [&str; 10] = [
     "/run/current-system/sw/bin",
 ];
 
+#[cfg(target_os = "macos")]
+const MAC_APP_CLI: &str = "/Applications/Tailscale.app/Contents/MacOS/Tailscale";
+
 /// Where the CLI may be: the standard install locations only, never `PATH`.
 fn cli_candidates() -> Vec<PathBuf> {
     #[cfg(windows)]
@@ -184,8 +187,12 @@ fn cli_candidates() -> Vec<PathBuf> {
         .map(|dir| Path::new(&dir).join("Tailscale").join("tailscale.exe"))
         .filter(|p| p.is_absolute())
         .collect();
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
     let candidates = CLI_DIRS.iter().map(|d| Path::new(d).join("tailscale")).collect();
+    // The app (from the App Store or Tailscale's own package) is its own CLI. Homebrew's
+    // folders are left out: the user can write to them.
+    #[cfg(target_os = "macos")]
+    let candidates = vec![PathBuf::from(MAC_APP_CLI)];
     candidates
 }
 
@@ -512,7 +519,9 @@ mod tests {
             assert_eq!(c[0], Path::new(&pf).join("Tailscale\\tailscale.exe"));
             assert!(c.iter().all(|p| p.ends_with("Tailscale\\tailscale.exe")));
         }
-        #[cfg(not(windows))]
+        #[cfg(target_os = "macos")]
+        assert_eq!(c, [PathBuf::from(MAC_APP_CLI)]);
+        #[cfg(target_os = "linux")]
         {
             let expected: Vec<PathBuf> = CLI_DIRS.iter().map(|d| Path::new(d).join("tailscale")).collect();
             assert_eq!(c, expected);

@@ -138,13 +138,22 @@ fn wide_ptr(p: *const u16) -> String {
 }
 
 /// The interface tailscaled creates unless told otherwise (`--tun`).
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 const TAILSCALE_INTERFACE: &str = "tailscale0";
 
 /// Whether `ip` is assigned to Tailscale's network interface.
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn on_tailscale_interface(ip: Ipv4Addr) -> bool {
     interfaces_holding(ip).iter().any(|name| name == TAILSCALE_INTERFACE)
+}
+
+/// Whether `ip` is assigned to Tailscale's network interface. On macOS that is one of the
+/// numbered `utun` tunnels, which other VPNs make too: the address must also be in Tailscale's
+/// range (`tailscale_ipv4` asks Tailscale itself which one is its own).
+#[cfg(target_os = "macos")]
+fn on_tailscale_interface(ip: Ipv4Addr) -> bool {
+    let utun = |n: &str| n.strip_prefix("utun").is_some_and(|d| !d.is_empty() && d.bytes().all(|b| b.is_ascii_digit()));
+    is_tailscale(IpAddr::V4(ip)) && interfaces_holding(ip).iter().any(|n| utun(n))
 }
 
 /// The names of the interfaces `ip` is assigned to.
@@ -163,10 +172,21 @@ fn interfaces_holding(ip: Ipv4Addr) -> Vec<String> {
         broadaddr_or_dstaddr: *const c_void,
         data: *mut c_void,
     }
-    /// `struct sockaddr_in` (<netinet/in.h>); the address in network byte order.
+    /// `struct sockaddr_in` (<netinet/in.h>); the address in network byte order. BSDs (macOS)
+    /// start it with a length byte and a one-byte family.
+    #[cfg(not(target_os = "macos"))]
     #[repr(C)]
     struct SockaddrIn {
         family: u16,
+        port: u16,
+        addr: [u8; 4],
+        zero: [u8; 8],
+    }
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    struct SockaddrIn {
+        len: u8,
+        family: u8,
         port: u16,
         addr: [u8; 4],
         zero: [u8; 8],
@@ -175,7 +195,15 @@ fn interfaces_holding(ip: Ipv4Addr) -> Vec<String> {
         fn getifaddrs(ifap: *mut *mut IfAddrs) -> c_int;
         fn freeifaddrs(ifa: *mut IfAddrs);
     }
-    const AF_INET: u16 = 2;
+    const AF_INET: u8 = 2;
+    // The family, the one field all address types share.
+    let family = |sa: *const c_void| -> u8 {
+        #[cfg(target_os = "macos")]
+        let f = unsafe { sa.cast::<u8>().add(1).read() };
+        #[cfg(not(target_os = "macos"))]
+        let f = u8::try_from(unsafe { sa.cast::<u16>().read() }).unwrap_or(0);
+        f
+    };
 
     let mut list: *mut IfAddrs = std::ptr::null_mut();
     if unsafe { getifaddrs(&mut list) } != 0 {
@@ -186,7 +214,7 @@ fn interfaces_holding(ip: Ipv4Addr) -> Vec<String> {
     while !p.is_null() {
         let ifa = unsafe { &*p };
         // Only the family is common to all address types; read the rest for AF_INET only.
-        if !ifa.addr.is_null() && !ifa.name.is_null() && unsafe { ifa.addr.cast::<u16>().read() } == AF_INET {
+        if !ifa.addr.is_null() && !ifa.name.is_null() && family(ifa.addr) == AF_INET {
             let sin = unsafe { &*ifa.addr.cast::<SockaddrIn>() };
             if Ipv4Addr::from(sin.addr) == ip {
                 found.push(unsafe { CStr::from_ptr(ifa.name) }.to_string_lossy().into_owned());
@@ -253,8 +281,10 @@ mod tests {
         let lo = Ipv4Addr::LOCALHOST;
         #[cfg(windows)]
         assert!(!adapters_holding(lo).is_empty(), "the loopback adapter holds 127.0.0.1");
-        #[cfg(not(windows))]
+        #[cfg(any(target_os = "linux", target_os = "android"))]
         assert_eq!(interfaces_holding(lo), ["lo"]);
+        #[cfg(target_os = "macos")]
+        assert_eq!(interfaces_holding(lo), ["lo0"]);
         assert!(!on_tailscale_interface(lo));
         // TEST-NET-1 (RFC 5737) is on no interface.
         let nowhere = Ipv4Addr::new(192, 0, 2, 1);

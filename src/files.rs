@@ -136,7 +136,7 @@ fn rename_new(f: &File, _part: &Path, dest: &Path) -> std::io::Result<()> {
 /// Linux: `renameat2(RENAME_NOREPLACE)`, by path (the part's handle cannot be renamed). Called
 /// through `syscall`: glibc has a wrapper only since 2.28, musl since 1.2.5. Kernels before 3.15
 /// and filesystems without it fall back to a plain rename, which the name was just found free for.
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn rename_new(_f: &File, part: &Path, dest: &Path) -> std::io::Result<()> {
     use std::ffi::{CString, c_long, c_ulong};
     use std::os::unix::ffi::OsStrExt;
@@ -158,6 +158,29 @@ fn rename_new(_f: &File, part: &Path, dest: &Path) -> std::io::Result<()> {
     let e = std::io::Error::last_os_error();
     match e.raw_os_error() {
         Some(EINVAL | ENOSYS) => std::fs::rename(part, dest),
+        _ => Err(e),
+    }
+}
+
+/// macOS: `renamex_np(RENAME_EXCL)`, by path. Filesystems without it fall back to a plain
+/// rename, which the name was just found free for.
+#[cfg(target_os = "macos")]
+fn rename_new(_f: &File, part: &Path, dest: &Path) -> std::io::Result<()> {
+    use std::ffi::{CString, c_char, c_int, c_uint};
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn renamex_np(from: *const c_char, to: *const c_char, flags: c_uint) -> c_int;
+    }
+    const RENAME_EXCL: c_uint = 4;
+    const EINVAL: i32 = 22;
+    const ENOTSUP: i32 = 45;
+    let (from, to) = (CString::new(part.as_os_str().as_bytes())?, CString::new(dest.as_os_str().as_bytes())?);
+    if unsafe { renamex_np(from.as_ptr(), to.as_ptr(), RENAME_EXCL) } == 0 {
+        return Ok(());
+    }
+    let e = std::io::Error::last_os_error();
+    match e.raw_os_error() {
+        Some(EINVAL | ENOTSUP) => std::fs::rename(part, dest),
         _ => Err(e),
     }
 }
@@ -279,7 +302,7 @@ fn space(f: &File) -> Option<(u64, u64)> {
     Some((free.saturating_mul(unit), (info.total_units.max(0) as u64).saturating_mul(unit)))
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn space(f: &File) -> Option<(u64, u64)> {
     use std::ffi::{c_int, c_ulong};
     use std::os::fd::AsRawFd;
@@ -303,6 +326,32 @@ fn space(f: &File) -> Option<(u64, u64)> {
     let unit = (if st.frsize != 0 { st.frsize } else { st.bsize }) as u64;
     // `bavail`, not `bfree`: the blocks kept for root are no use to us.
     Some(((st.bavail as u64).saturating_mul(unit), (st.blocks as u64).saturating_mul(unit)))
+}
+
+/// macOS: `fstatfs`, whose counts are in units of `f_bsize`.
+#[cfg(target_os = "macos")]
+fn space(f: &File) -> Option<(u64, u64)> {
+    use std::ffi::c_int;
+    use std::os::fd::AsRawFd;
+    /// The start of macOS's 64-bit `struct statfs`; the rest is never read but must fit.
+    #[repr(C)]
+    struct StatFs {
+        bsize: u32,
+        iosize: i32,
+        blocks: u64,
+        bfree: u64,
+        bavail: u64,
+        rest: [u64; 288],
+    }
+    unsafe extern "C" {
+        fn fstatfs(fd: c_int, buf: *mut StatFs) -> c_int;
+    }
+    let mut st: StatFs = unsafe { std::mem::zeroed() };
+    if unsafe { fstatfs(f.as_raw_fd(), &mut st) } != 0 {
+        return None;
+    }
+    let unit = st.bsize as u64;
+    Some((st.bavail.saturating_mul(unit), st.blocks.saturating_mul(unit)))
 }
 
 /// Bytes in the regular files directly inside `dir`, and its number of entries of any kind
@@ -512,8 +561,31 @@ fn zone_identifier(path: &Path) -> PathBuf {
     PathBuf::from(ads)
 }
 
-#[cfg(not(windows))]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 fn mark_from_other_machine(_path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// macOS: the quarantine attribute, as browsers set it, so Gatekeeper checks a received program
+/// before it first runs.
+#[cfg(target_os = "macos")]
+fn mark_from_other_machine(path: &Path) -> std::io::Result<()> {
+    use std::ffi::{CString, c_char, c_int, c_void};
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn setxattr(path: *const c_char, name: *const c_char, value: *const c_void, size: usize, position: u32, options: c_int) -> c_int;
+    }
+    const XATTR_NOFOLLOW: c_int = 1;
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let value = format!("0081;{now:08x};safe-rdp;");
+    let p = CString::new(path.as_os_str().as_bytes())?;
+    const ENOTSUP: i32 = 45;
+    let r = unsafe { setxattr(p.as_ptr(), c"com.apple.quarantine".as_ptr(), value.as_ptr().cast(), value.len(), 0, XATTR_NOFOLLOW) };
+    let e = std::io::Error::last_os_error();
+    // A volume that keeps no extended attributes (FAT) cannot carry it, as on Windows.
+    if r != 0 && e.raw_os_error() != Some(ENOTSUP) {
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -591,8 +663,11 @@ impl Outgoing {
         #[cfg(not(windows))]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            /// The same on x86_64, aarch64 and riscv64.
+            /// The same on x86_64, aarch64 and riscv64 Linux; macOS has its own.
+            #[cfg(any(target_os = "linux", target_os = "android"))]
             const O_NONBLOCK: i32 = 0o4000;
+            #[cfg(target_os = "macos")]
+            const O_NONBLOCK: i32 = 0x4;
             options.custom_flags(O_NONBLOCK);
         }
         let file = match options.open(path) {

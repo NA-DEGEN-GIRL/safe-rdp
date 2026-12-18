@@ -49,12 +49,9 @@ const EINVAL: i32 = 22;
 // asm-generic values x86_64 and riscv64 use mean O_DIRECT and O_LARGEFILE.
 #[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
 const O_DIRECTORY: c_int = 0o200000;
-#[cfg(any(target_arch = "x86_64", target_arch = "riscv64"))]
-pub(super) const O_NOFOLLOW: c_int = 0o400000;
 #[cfg(target_arch = "aarch64")]
 const O_DIRECTORY: c_int = 0o40000;
-#[cfg(target_arch = "aarch64")]
-pub(super) const O_NOFOLLOW: c_int = 0o100000;
+use crate::platform::unix::libc::O_NOFOLLOW;
 const P_PID: c_int = 1;
 const WNOHANG: c_int = 1;
 const WEXITED: c_int = 4;
@@ -1111,7 +1108,7 @@ mod tests {
         }
         extern "C" fn ignore(_: c_int) {}
         const SIGUSR1: c_int = 10;
-        unsafe { super::super::libc::signal(SIGUSR1, ignore as *const () as usize) };
+        unsafe { crate::platform::unix::libc::signal(SIGUSR1, ignore as *const () as usize) };
         let t = std::thread::spawn(|| {
             let vd = VirtualDisplay::spawn(Some(82), 64, 64, Some("sleep 30"))?;
             Conn::connect(&vd.target())?;

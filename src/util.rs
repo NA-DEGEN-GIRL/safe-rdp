@@ -16,6 +16,7 @@ impl Error {
     }
 
     /// Error carrying the calling thread's last Win32 error code.
+    #[cfg_attr(target_os = "macos", allow(dead_code))]
     pub fn last_os(what: &str) -> Self {
         Error(format!("{what} failed: {}", std::io::Error::last_os_error()))
     }

@@ -1,10 +1,10 @@
-//! Key storage on Linux: `$XDG_CONFIG_HOME/safe-rdp/key` (default `~/.config/safe-rdp/key`),
+//! Key storage on Linux and macOS: `$XDG_CONFIG_HOME/safe-rdp/key` (default `~/.config/safe-rdp/key`),
 //! file 0600 in a directory made 0700, like an SSH private key. As with `~/.ssh`, a directory
 //! that is there already is taken as long as it is this user's and nobody else can write to it:
 //! others reading it see that there is a key, not the key; and a link to such a directory (a
 //! dotfile manager's) is followed, as only this user could have put it there.
 
-use super::xvfb::O_NOFOLLOW;
+use super::libc::O_NOFOLLOW;
 use crate::keys::format_key;
 use crate::util::{Error, Result, Secret, SecureVec, wipe};
 use std::ffi::OsString;

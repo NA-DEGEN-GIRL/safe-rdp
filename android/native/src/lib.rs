@@ -53,7 +53,7 @@ mod viewer;
 #[allow(dead_code)] // the desktop's folders and the host's reserve
 mod files;
 
-#[path = "../../../src/platform/linux/keymap.rs"]
+#[path = "../../../src/platform/unix/keymap.rs"]
 #[allow(dead_code)] // the X11 parts
 mod keymap;
 

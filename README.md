@@ -5,7 +5,7 @@
 English | [한국어](README.ko.md)
 
 A small, auditable remote desktop for your own devices on a Tailscale network. **Windows and Linux** work as host and as
-viewer, and an **Android** app connects from a phone or tablet.
+viewer, a **Mac** as a host, and an **Android** app connects from a phone or tablet.
 
 ## Highlights
 
@@ -29,7 +29,7 @@ viewer, and an **Android** app connects from a phone or tablet.
 - **A single Rust executable with no third-party crates.** On Windows only `windows-sys` (Microsoft's official Win32 bindings),
   with the C runtime linked in, so no Visual C++ redistributable is needed; on Linux only the standard library plus the system
   OpenSSL (libcrypto), loaded with `dlopen` at run time (it does not link libX11/xcb either; it speaks the X11 protocol directly)
-- Cryptography comes from the OS only (Windows CNG, Linux OpenSSL 3). The only hand-written crypto code is HKDF and the key
+- Cryptography comes from the OS only (Windows CNG, Linux OpenSSL 3, macOS CommonCrypto and Security). The only hand-written crypto code is HKDF and the key
   fingerprint (a few HMAC calls)
 
 **Everything for daily use**
@@ -155,6 +155,58 @@ loongarch) stop with a compile error until their system constants have been chec
   DPAPI, so disk encryption is recommended.
 
 Linux hosts have no privacy screen, no Ctrl+Alt+Del and no "Get copied files" (uploads work).
+
+## macOS (host)
+
+A Mac with Apple silicon can be a host (macOS 12.3 or later; tested on macOS 27.3). There is no Mac viewer yet. Build it on the
+Mac (the Xcode command line tools and Rust are needed), and run it as a LaunchAgent so that it starts with your login:
+
+```bash
+cargo build --release
+install -m 755 target/release/safe-rdp ~/.local/bin/safe-rdp
+codesign -s - -f -i io.github.na-degen-girl.safe-rdp ~/.local/bin/safe-rdp
+~/.local/bin/safe-rdp key import          # the key your viewers use
+```
+
+`~/Library/LaunchAgents/io.github.na-degen-girl.safe-rdp.plist` (replace `USER`), then
+`launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/io.github.na-degen-girl.safe-rdp.plist`:
+
+```xml
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>io.github.na-degen-girl.safe-rdp</string>
+    <key>ProgramArguments</key>
+    <array><string>/Users/USER/.local/bin/safe-rdp</string><string>host</string><string>--clipboard</string><string>--files</string></array>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>ThrottleInterval</key><integer>10</integer>
+    <key>ProcessType</key><string>Interactive</string>
+    <key>StandardErrorPath</key><string>/Users/USER/Library/Logs/safe-rdp.log</string>
+</dict>
+</plist>
+```
+
+It runs in your login session, not before it: the Mac must be signed in (unlike the Windows service, it cannot show the login
+window). It can be installed and updated over SSH, but two permissions must be granted once at the Mac, in System Settings >
+Privacy & Security, and the host restarted after that (`launchctl kickstart -k gui/$(id -u)/io.github.na-degen-girl.safe-rdp`):
+
+- **Screen & System Audio Recording**: the host asks for it when it starts.
+- **Accessibility** for input; from macOS 27.3 this is **System & App Protection Override** instead, where the program has to be
+  added with `+` (⌘⇧G and the path) and given *Override System Protections*. That lets it control the whole Mac, which a
+  remote desktop needs; give it to nothing else. The log says which of the two is still missing.
+
+macOS ties both to the program's signature: the ad-hoc signature above changes with every build, so after an update they may
+have to be switched off and on again.
+
+What it does: one display at its full resolution through ScreenCaptureKit (all displays at once only when there is one), keys
+by position (Ctrl, Alt and Win are Control, Option and Command; Han/Eng is Control+Space, macOS's shortcut for the previous input
+source), double clicks, the wheel, text from the Android app's phone keyboard (typed as it is, whatever the input source), the
+clipboard (text marked concealed or transient by a password manager is never shared) and files (received ones get the quarantine
+attribute, so Gatekeeper checks a program before it first runs). No sound, no cursor shapes (viewers show an arrow), no privacy
+screen. The key is stored in `~/.config/safe-rdp/key` as on Linux; the process allows no debugger to attach and writes no core
+file.
 
 ## Android (viewer)
 
@@ -450,7 +502,7 @@ okm = HKDF-Expand(prk, "safe-rdp/2 keys" | th, 128)
 src/
   main.rs         command line
   channel.rs      handshake + encrypted record layer        proto.rs   message definitions (v2)
-  crypto/         cng.rs (Windows) / openssl.rs (Linux, dlopen) + HKDF
+  crypto/         cng.rs (Windows) / openssl.rs (Linux, dlopen) / apple.rs (macOS) + HKDF
   codec/          64x64 tile diff, left-prediction filter
     xpress.rs     [MS-XCA] XPRESS Huffman compression/decompression (pure Rust, interop verified with cabinet.dll)
     lossy.rs      lossy tiles (YCbCr 4:2:0, DCT, fixed Huffman; cross-checked with ffmpeg)
@@ -464,8 +516,10 @@ src/
     windows/      dxgi (multiple outputs, rotation, HDR, dirty rects), capture (GDI fallback), input, clipboard, desktop,
                   privacy (cover, input blocking), audio (WASAPI), service, keystore (DPAPI),
                   viewer + toolbar (connection bar), launcher (GUI)
-    linux/        x11 (X11 protocol spoken directly over the socket), capture (MIT-SHM), input (XTEST), clipboard, keymap,
-                  viewer, xvfb (virtual display), audio (PipeWire), keystore
+    linux/        x11 (X11 protocol spoken directly over the socket), capture (MIT-SHM), input (XTEST), clipboard,
+                  viewer, xvfb (virtual display), audio (PipeWire)
+    macos/        objc (the Objective-C runtime, blocks), capture (ScreenCaptureKit), input (Quartz events), clipboard
+    unix/         what Linux and macOS share: keystore, keymap, page-locked buffers, signals and the terminal
   crypto/jca.rs   Android backend (the platform's Java crypto provider through JNI)
   qr.rs           QR encoder (`key qr`) and camera-frame decoder (the app)
 android/

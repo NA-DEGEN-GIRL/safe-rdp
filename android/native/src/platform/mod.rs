@@ -3,7 +3,7 @@
 
 /// Bionic and the kernel share Linux's layouts and constants for what this uses.
 #[cfg(target_os = "android")]
-#[path = "../../../../src/platform/linux/mem.rs"]
+#[path = "../../../../src/platform/unix/mem.rs"]
 pub mod mem;
 
 #[cfg(target_os = "android")]

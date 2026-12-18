@@ -5,7 +5,7 @@
 [English](README.md) | 한국어
 
 Tailscale 네트워크의 내 기기끼리 쓰는 작고 감사(audit) 가능한 원격 데스크톱. **Windows와 Linux**는 호스트·뷰어 모두로 동작하고,
-**Android** 앱으로 폰·태블릿에서도 접속합니다.
+**Mac**은 호스트로, **Android** 앱으로 폰·태블릿에서도 접속합니다.
 
 ## 장점
 
@@ -28,7 +28,7 @@ Tailscale 네트워크의 내 기기끼리 쓰는 작고 감사(audit) 가능한
 - **Rust 단일 실행 파일, 서드파티 크레이트 없음.** Windows는 `windows-sys`(Microsoft 공식 Win32 바인딩)만 쓰고 C 런타임을 실행
   파일에 포함해 Visual C++ 재배포 패키지가 필요 없음. Linux는 표준 라이브러리 + 실행 시 `dlopen`하는 시스템 OpenSSL(libcrypto)만
   사용 (libX11/xcb도 링크하지 않고 X11 프로토콜을 직접 말함)
-- 암호는 OS 구현만 사용 (Windows CNG, Linux OpenSSL 3). 직접 구현한 암호 코드는 HKDF와 키 지문(HMAC 몇 번 호출)뿐
+- 암호는 OS 구현만 사용 (Windows CNG, Linux OpenSSL 3, macOS CommonCrypto·Security). 직접 구현한 암호 코드는 HKDF와 키 지문(HMAC 몇 번 호출)뿐
 
 **일상에 필요한 기능은 다**
 - 선명한 글자, 적은 대역폭: 글자·UI는 무손실, 사진 같은 영역만 압축하고 변화가 멈추면 정확한 화면으로 바꿈. 모니터 하나 또는
@@ -144,6 +144,39 @@ Ctrl+Shift+Esc, Alt+Shift+Tab, Ctrl+Win+화살표도 로컬에서 동작합니�
   제자리에서 덮어쓴 뒤 지웁니다. Windows의 DPAPI 같은 OS 암호화가 없으므로 디스크 암호화를 권장합니다.
 
 Linux 호스트에는 화면 가리기, Ctrl+Alt+Del, "복사한 파일 받기"가 없습니다(업로드는 됨).
+
+## macOS (호스트)
+
+Apple silicon Mac을 호스트로 쓸 수 있습니다(macOS 12.3 이상, macOS 27.3에서 시험). Mac용 뷰어는 아직 없습니다. Mac에서
+빌드하고(Xcode 명령어 도구와 Rust 필요), 로그인할 때 시작되도록 LaunchAgent로 돌립니다.
+
+```bash
+cargo build --release
+install -m 755 target/release/safe-rdp ~/.local/bin/safe-rdp
+codesign -s - -f -i io.github.na-degen-girl.safe-rdp ~/.local/bin/safe-rdp
+~/.local/bin/safe-rdp key import          # 뷰어들이 쓰는 키
+```
+
+LaunchAgent 설정 파일(`~/Library/LaunchAgents/io.github.na-degen-girl.safe-rdp.plist`)의 내용은 영어 README의 macOS 절에
+있습니다. 만든 뒤 `launchctl bootstrap gui/$(id -u) <그 파일>`로 등록합니다.
+
+로그인 세션 안에서 돌기 때문에 Mac이 로그인된 상태여야 합니다(Windows 서비스와 달리 로그인 창은 보여 줄 수 없음). 설치와
+업데이트는 SSH로 할 수 있지만, 두 권한은 Mac 앞에서 한 번 허용하고 호스트를 다시 시작해야 합니다
+(`launchctl kickstart -k gui/$(id -u)/io.github.na-degen-girl.safe-rdp`). 위치는 시스템 설정 → 개인정보 보호 및 보안입니다.
+
+- **화면 및 시스템 오디오 녹화**: 호스트가 시작할 때 요청합니다.
+- 입력용 **손쉬운 사용**: macOS 27.3부터는 대신 **시스템 및 앱 보호 기능 오버라이드**에서 `+`로 직접 추가하고(⌘⇧G로 경로
+  입력) *Override System Protections*를 주어야 합니다. Mac 전체를 제어할 수 있는 권한이라 원격 데스크톱에는 필요하지만, 다른
+  프로그램에는 주지 마세요. 무엇이 아직 빠졌는지는 로그에 나옵니다.
+
+macOS는 두 권한을 프로그램 서명에 묶습니다. 위의 임시(ad-hoc) 서명은 빌드할 때마다 바뀌므로, 업데이트 후 권한을 껐다 켜야
+할 수 있습니다.
+
+지원: ScreenCaptureKit으로 디스플레이 하나를 원래 해상도로(모든 디스플레이 한꺼번에는 디스플레이가 하나일 때만), 키 위치
+전달(Ctrl·Alt·Win은 Control·Option·Command, 한/영은 이전 입력 소스 단축키 Control+Space), 더블 클릭, 휠, Android 앱 폰
+키보드의 글자(입력 소스와 상관없이 그대로 입력), 클립보드(비밀번호 관리자가 숨김·임시로 표시한 텍스트는 공유하지 않음),
+파일(받은 파일에 격리 속성을 붙여 Gatekeeper가 처음 실행 전에 검사). 소리, 커서 모양(뷰어는 화살표로 표시), 화면 가리기는
+없습니다. 키는 Linux처럼 `~/.config/safe-rdp/key`에 저장되고, 프로세스는 디버거 연결과 코어 파일을 막습니다.
 
 ## Android (뷰어)
 
@@ -415,7 +448,7 @@ okm = HKDF-Expand(prk, "safe-rdp/2 keys" | th, 128)
 src/
   main.rs         명령줄
   channel.rs      핸드셰이크 + 암호화 레코드 계층        proto.rs   메시지 정의 (v2)
-  crypto/         cng.rs (Windows) / openssl.rs (Linux, dlopen) + HKDF
+  crypto/         cng.rs (Windows) / openssl.rs (Linux, dlopen) / apple.rs (macOS) + HKDF
   codec/          64x64 타일 diff, 좌측 예측 필터
     xpress.rs     [MS-XCA] XPRESS Huffman 압축/해제 (순수 Rust, cabinet.dll과 상호 호환 검증)
     lossy.rs      손실 타일 (YCbCr 4:2:0, DCT, 고정 Huffman; ffmpeg로 교차 검증)
@@ -429,8 +462,10 @@ src/
     windows/      dxgi(다중 출력·회전·HDR·dirty rect), capture(GDI 폴백), input, clipboard, desktop,
                   privacy(가림막·입력 차단), audio(WASAPI), service, keystore(DPAPI),
                   viewer + toolbar(연결 바), launcher(GUI)
-    linux/        x11(소켓으로 직접 X11 프로토콜), capture(MIT-SHM), input(XTEST), clipboard, keymap,
-                  viewer, xvfb(가상 화면), audio(PipeWire), keystore
+    linux/        x11(소켓으로 직접 X11 프로토콜), capture(MIT-SHM), input(XTEST), clipboard,
+                  viewer, xvfb(가상 화면), audio(PipeWire)
+    macos/        objc(Objective-C 런타임, 블록), capture(ScreenCaptureKit), input(Quartz 이벤트), clipboard
+    unix/         Linux·macOS 공통: keystore, keymap, 페이지 고정 버퍼, 시그널과 터미널
   crypto/jca.rs   Android 백엔드 (JNI로 플랫폼 Java 암호 제공자)
   qr.rs           QR 인코더(`key qr`)와 카메라 프레임 디코더(앱)
 android/

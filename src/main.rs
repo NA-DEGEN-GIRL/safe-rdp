@@ -1,5 +1,7 @@
 //! safe-rdp: a small, auditable remote desktop for Windows and Linux, meant to run over Tailscale.
 
+// Its receiving half serves the viewers, which macOS does not have yet.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod audio;
 mod channel;
 mod codec;
@@ -288,6 +290,10 @@ fn host_cmd(args: &[String]) -> Result<()> {
     // From here on Ctrl+C / SIGTERM only request a stop, so everything below unwinds normally
     // (the virtual display included).
     platform::stop_on_signals(&STOP);
+    // The system's prompts for the permissions macOS asks for, on the Mac's screen, now rather
+    // than when the first viewer comes.
+    #[cfg(target_os = "macos")]
+    platform::ask_permissions(!cli.opts.view_only);
     // Must come before any thread starts: it sets DISPLAY/XAUTHORITY for this process.
     #[cfg(target_os = "linux")]
     let _display = match cli.virtual_size {

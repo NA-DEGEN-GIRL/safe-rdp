@@ -1,7 +1,8 @@
-//! Page-locked buffers for screen pixels (Linux).
+//! Page-locked buffers for screen pixels (Linux, macOS, Android).
 //!
 //! Anonymous mappings that are `mlock`ed (kept out of swap when RLIMIT_MEMLOCK allows),
-//! excluded from core dumps with MADV_DONTDUMP, and wiped before being unmapped.
+//! excluded from core dumps with MADV_DONTDUMP (on macOS core dumps are off for the whole
+//! process: `init_process`), and wiped before being unmapped.
 
 use std::ffi::{c_int, c_void};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -11,13 +12,18 @@ unsafe extern "C" {
     fn munmap(addr: *mut c_void, len: usize) -> c_int;
     fn mlock(addr: *const c_void, len: usize) -> c_int;
     fn munlock(addr: *const c_void, len: usize) -> c_int;
+    #[cfg(not(target_os = "macos"))]
     fn madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int;
 }
 
 const PROT_READ: c_int = 1;
 const PROT_WRITE: c_int = 2;
 const MAP_PRIVATE: c_int = 2;
+#[cfg(not(target_os = "macos"))]
 const MAP_ANONYMOUS: c_int = 0x20;
+#[cfg(target_os = "macos")]
+const MAP_ANONYMOUS: c_int = 0x1000;
+#[cfg(not(target_os = "macos"))]
 const MADV_DONTDUMP: c_int = 16;
 
 static WARNED: AtomicBool = AtomicBool::new(false);
@@ -52,7 +58,10 @@ impl LockedBuf {
         }
         let p = unsafe { mmap(std::ptr::null_mut(), len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0) };
         assert!(p as isize != -1 && !p.is_null(), "mmap of {len} bytes failed");
-        unsafe { madvise(p, len, MADV_DONTDUMP) };
+        #[cfg(not(target_os = "macos"))]
+        unsafe {
+            madvise(p, len, MADV_DONTDUMP)
+        };
         let ptr = p as *mut u8;
         let locked = lock_pages(ptr, len);
         LockedBuf { ptr, len, locked }

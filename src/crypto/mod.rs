@@ -1,9 +1,10 @@
 //! Cryptographic primitives.
 //!
 //! Every primitive comes from the operating system's vetted implementation: Windows CNG
-//! (bcrypt.dll, FIPS-validated), the system OpenSSL libcrypto on Linux (loaded at run time), or
-//! on Android the platform's Java crypto provider (Conscrypt, BoringSSL inside), reached through
-//! JNI since the NDK offers no crypto library. Only HKDF, a few HMAC calls, is composed here.
+//! (bcrypt.dll, FIPS-validated), the system OpenSSL libcrypto on Linux (loaded at run time),
+//! CommonCrypto with the Security framework on macOS, or on Android the platform's Java crypto
+//! provider (Conscrypt, BoringSSL inside), reached through JNI since the NDK offers no crypto
+//! library. Only HKDF, a few HMAC calls, is composed here.
 //! The backends expose the same API:
 //!
 //! * `random`, `sha256`, `hmac_sha256`, `Sha256` (incremental)
@@ -21,6 +22,11 @@ pub use cng::*;
 mod openssl;
 #[cfg(target_os = "linux")]
 pub use openssl::*;
+
+#[cfg(target_os = "macos")]
+mod apple;
+#[cfg(target_os = "macos")]
+pub use apple::*;
 
 /// Built only into the Android app (`android/native`), whose JNI layer it calls.
 #[cfg(target_os = "android")]
@@ -266,9 +272,14 @@ mod tests {
     fn ecdh_rejects_non_canonical_points() {
         let a = EcdhKey::generate().unwrap();
         // (0, y) is on P-256 and must be accepted; the same point with x written as p must not.
+        // macOS's Security computes an all-zero secret for it, which is refused: no honest key
+        // has x = 0, so nothing is lost.
         let y = "66485c780e2f83d72433bd5d84a06bb6541c2af31dae871728bf856a174f93f4";
         let zero_x: [u8; 64] = h(&format!("{:064x}{y}", 0));
+        #[cfg(not(target_os = "macos"))]
         assert!(a.agree(&zero_x).is_ok());
+        #[cfg(target_os = "macos")]
+        assert!(a.agree(&zero_x).is_err());
         let x_is_p: [u8; 64] = h(&format!("ffffffff00000001000000000000000000000000ffffffffffffffffffffffff{y}"));
         assert!(a.agree(&x_is_p).is_err());
         assert!(a.agree(&[0xff; 64]).is_err());
