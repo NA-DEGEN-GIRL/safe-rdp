@@ -284,7 +284,7 @@ extern "C" fn answer_error(block: *mut BlockLiteral<mpsc::Sender<Answer>>, error
 }
 
 /// Calls `start` with a completion handler and waits for its answer.
-fn ask(what: &str, object: bool, start: impl FnOnce(*const c_void)) -> Result<Option<Obj>> {
+pub(super) fn ask(what: &str, object: bool, start: impl FnOnce(*const c_void)) -> Result<Option<Obj>> {
     let (tx, rx) = mpsc::channel::<Answer>();
     let invoke = if object { answer_object as *const c_void } else { answer_error as *const c_void };
     let block = Block::new(tx, invoke);
@@ -300,6 +300,35 @@ fn ask(what: &str, object: bool, start: impl FnOnce(*const c_void)) -> Result<Op
     }
 }
 
+/// What ScreenCaptureKit may capture now.
+pub(super) fn shareable_content() -> Result<Obj> {
+    ask("listing displays", true, |handler| unsafe {
+        msg!(objc::class(c"SCShareableContent"), c"getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:",
+            0i8; i8, 1i8; i8, handler; *const c_void => ())
+    })?
+    .ok_or_else(|| Error::msg("no shareable content"))
+}
+
+/// The SCDisplay for display `id` (borrowed from `content`).
+pub(super) fn sc_display(content: &Obj, id: DisplayId) -> Result<Id> {
+    unsafe {
+        let list = msg!(content.get(), c"displays" => Id);
+        let n = msg!(list, c"count" => usize);
+        (0..n).map(|i| msg!(list, c"objectAtIndex:", i; usize => Id)).find(|&d| msg!(d, c"displayID" => u32) == id)
+    }
+    .ok_or_else(|| Error::msg("ScreenCaptureKit does not offer this display"))
+}
+
+/// This process as ScreenCaptureKit lists it, to leave its own windows (the privacy screen) out.
+pub(super) fn this_app(content: &Obj) -> Option<Id> {
+    let pid = std::process::id() as i32;
+    unsafe {
+        let list = msg!(content.get(), c"applications" => Id);
+        let n = msg!(list, c"count" => usize);
+        (0..n).map(|i| msg!(list, c"objectAtIndex:", i; usize => Id)).find(|&a| msg!(a, c"processID" => i32) == pid)
+    }
+}
+
 /// Screen source for one display.
 pub struct Capturer {
     area: Area,
@@ -309,6 +338,8 @@ pub struct Capturer {
     queue: *mut c_void,
     seq: u64,
     out: LockedBuf,
+    /// `privacy::EPOCH` when the capture began: its filter knew of the covers then or not.
+    epoch: u64,
 }
 
 unsafe impl Send for Capturer {}
@@ -319,21 +350,13 @@ impl Capturer {
             bail!("invalid capture area {}x{}", area.width, area.height);
         }
         let display = display_for(area).ok_or("the display is gone")?;
+        let epoch = super::privacy::EPOCH.load(Ordering::SeqCst);
         if !screen_recording_allowed(false) {
             bail!("screen recording is not allowed for this program: allow it in System Settings > Privacy & Security > Screen & System Audio Recording, then restart it");
         }
         let _pool = objc::Pool::new();
-        let content = ask("listing displays", true, |handler| unsafe {
-            msg!(objc::class(c"SCShareableContent"), c"getShareableContentExcludingDesktopWindows:onScreenWindowsOnly:completionHandler:",
-                0i8; i8, 1i8; i8, handler; *const c_void => ())
-        })?
-        .ok_or("no shareable content")?;
-        let sc_display = unsafe {
-            let list = msg!(content.get(), c"displays" => Id);
-            let n = msg!(list, c"count" => usize);
-            (0..n).map(|i| msg!(list, c"objectAtIndex:", i; usize => Id)).find(|&d| msg!(d, c"displayID" => u32) == display.id)
-        }
-        .ok_or("ScreenCaptureKit does not offer this display")?;
+        let content = shareable_content()?;
+        let sc_display = sc_display(&content, display.id)?;
 
         let (w, h) = (area.width as usize, area.height as usize);
         let shared = Arc::new(Shared {
@@ -347,7 +370,13 @@ impl Capturer {
         unsafe {
             let empty = msg!(objc::class(c"NSArray"), c"array" => Id);
             let filter = msg!(objc::class(c"SCContentFilter"), c"alloc" => Id);
-            let filter = Obj::own(msg!(filter, c"initWithDisplay:excludingWindows:", sc_display; Id, empty; Id => Id)).ok_or("SCContentFilter")?;
+            // This program's own windows (the privacy screen's covers) are never in the picture.
+            let ours = match this_app(&content) {
+                Some(app) => msg!(objc::class(c"NSArray"), c"arrayWithObject:", app; Id => Id),
+                None => empty,
+            };
+            let filter = Obj::own(msg!(filter, c"initWithDisplay:excludingApplications:exceptingWindows:", sc_display; Id, ours; Id, empty; Id => Id))
+                .ok_or("SCContentFilter")?;
             let config = Obj::own(msg!(objc::class(c"SCStreamConfiguration"), c"new" => Id)).ok_or("SCStreamConfiguration")?;
             let c = config.get();
             msg!(c, c"setWidth:", w; usize => ());
@@ -370,7 +399,7 @@ impl Capturer {
                 objc::dispatch_release(queue);
                 bail!("adding the stream output: {}", objc::ns_error(err));
             }
-            let mut cap = Capturer { area, shared, stream, _sink: sink, queue, seq: 0, out: LockedBuf::new(w * h * 4) };
+            let mut cap = Capturer { area, shared, stream, _sink: sink, queue, seq: 0, out: LockedBuf::new(w * h * 4), epoch };
             ask("starting the capture", false, |handler| msg!(cap.stream.get(), c"startCaptureWithCompletionHandler:", handler; *const c_void => ()))?;
             // The first frame, so that the first `pixels` show the screen.
             cap.next_frame(1000)?;
@@ -399,6 +428,10 @@ impl Capturer {
     /// Waits up to `timeout_ms` for a new frame; true if `pixels()` changed.
     pub fn next_frame(&mut self, timeout_ms: u32) -> Result<bool> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
+        // The privacy screen's covers came or went: a new capture leaves them out.
+        if super::privacy::EPOCH.load(Ordering::SeqCst) != self.epoch {
+            bail!("the privacy screen changed");
+        }
         let mut latest = self.shared.latest.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if self.shared.stopped.load(Ordering::SeqCst) {
@@ -439,15 +472,149 @@ impl Drop for Capturer {
     }
 }
 
-/// The pointer's shape is not followed yet: viewers show an arrow.
-pub struct CursorTracker;
+/// Follows the shape of the system's pointer: the current cursor is told apart from the standard
+/// ones by its size, hot spot and number of representations, and by its picture where those
+/// agree. Polled; nothing tells a program when another one changes the cursor.
+pub struct CursorTracker {
+    current: Arc<std::sync::atomic::AtomicU8>,
+    stop: Arc<AtomicBool>,
+}
+
+/// How often the cursor is looked at.
+const CURSOR_POLL: Duration = Duration::from_millis(80);
+
+/// What a cursor looks like, cheaply: size and hot spot (points, rounded), representations.
+type CursorKey = (i32, i32, i32, i32, usize);
+
+fn cursor_key(c: Id) -> CursorKey {
+    unsafe {
+        let image = msg!(c, c"image" => Id);
+        let size = msg!(image, c"size" => super::cf::CGSize);
+        let hot = msg!(c, c"hotSpot" => super::cf::CGPoint);
+        let reps = msg!(msg!(image, c"representations" => Id), c"count" => usize);
+        (size.width.round() as i32, size.height.round() as i32, hot.x.round() as i32, hot.y.round() as i32, reps)
+    }
+}
+
+/// The standard cursors that mean something to viewers, with what they mean.
+fn standard_cursors() -> Vec<(Obj, CursorKey, Cursor)> {
+    let mut out = Vec::new();
+    let mut add = |c: Id, shape: Cursor| {
+        if let Some(o) = Obj::retain(c) {
+            let k = cursor_key(o.get());
+            if k.0 > 0 {
+                out.push((o, k, shape));
+            }
+        }
+    };
+    unsafe {
+        let cls = objc::class(c"NSCursor");
+        let named: [(&std::ffi::CStr, Cursor); 15] = [
+            (c"arrowCursor", Cursor::Arrow),
+            (c"IBeamCursor", Cursor::IBeam),
+            (c"IBeamCursorForVerticalLayout", Cursor::IBeam),
+            (c"pointingHandCursor", Cursor::Hand),
+            (c"openHandCursor", Cursor::Hand),
+            (c"closedHandCursor", Cursor::SizeAll),
+            (c"crosshairCursor", Cursor::Cross),
+            (c"operationNotAllowedCursor", Cursor::No),
+            (c"resizeLeftRightCursor", Cursor::SizeWe),
+            (c"resizeLeftCursor", Cursor::SizeWe),
+            (c"resizeRightCursor", Cursor::SizeWe),
+            (c"resizeUpDownCursor", Cursor::SizeNs),
+            (c"resizeUpCursor", Cursor::SizeNs),
+            (c"resizeDownCursor", Cursor::SizeNs),
+            (c"dragCopyCursor", Cursor::Arrow),
+        ];
+        for (sel, shape) in named {
+            if msg!(cls, c"respondsToSelector:", objc::sel(sel); Sel => i8) != 0 {
+                add(msg!(cls, sel => Id), shape);
+            }
+        }
+        // macOS 15: window edges and corners. Positions top 1, left 2, bottom 4, right 8;
+        // both directions 3.
+        if msg!(cls, c"respondsToSelector:", objc::sel(c"frameResizeCursorFromPosition:inDirections:"); Sel => i8) != 0 {
+            for (position, shape) in [(3usize, Cursor::SizeNwse), (12, Cursor::SizeNwse), (9, Cursor::SizeNesw), (6, Cursor::SizeNesw), (2, Cursor::SizeWe), (1, Cursor::SizeNs)] {
+                add(msg!(cls, c"frameResizeCursorFromPosition:inDirections:", position; usize, 3usize; usize => Id), shape);
+            }
+        }
+        for (sel, shape) in [(c"columnResizeCursor", Cursor::SizeWe), (c"rowResizeCursor", Cursor::SizeNs)] {
+            if msg!(cls, c"respondsToSelector:", objc::sel(sel); Sel => i8) != 0 {
+                add(msg!(cls, sel => Id), shape);
+            }
+        }
+    }
+    out
+}
+
+fn tiff(c: Id) -> Option<Obj> {
+    unsafe { Obj::retain(msg!(msg!(c, c"image" => Id), c"TIFFRepresentation" => Id)) }
+}
+
+/// The meaning of the cursor showing now.
+fn classify(standard: &[(Obj, CursorKey, Cursor)], tiffs: &mut [Option<Option<Obj>>]) -> Cursor {
+    unsafe {
+        let current = msg!(objc::class(c"NSCursor"), c"currentSystemCursor" => Id);
+        if current.is_null() {
+            return Cursor::Arrow;
+        }
+        let key = cursor_key(current);
+        let same: Vec<usize> = (0..standard.len()).filter(|&i| standard[i].1 == key).collect();
+        match same.as_slice() {
+            [] => Cursor::Arrow,
+            [i] => standard[*i].2,
+            many => {
+                // Their pictures decide, compared only when needed (they are large).
+                let Some(mine) = tiff(current) else { return Cursor::Arrow };
+                for &i in many {
+                    let theirs = tiffs[i].get_or_insert_with(|| tiff(standard[i].0.get()));
+                    if theirs.as_ref().is_some_and(|t| msg!(t.get(), c"isEqualToData:", mine.get(); Id => i8) != 0) {
+                        return standard[i].2;
+                    }
+                }
+                standard[many[0]].2
+            }
+        }
+    }
+}
 
 impl CursorTracker {
     pub fn new() -> CursorTracker {
-        CursorTracker
+        let current = Arc::new(std::sync::atomic::AtomicU8::new(Cursor::Arrow as u8));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (c, s) = (current.clone(), stop.clone());
+        let spawned = std::thread::Builder::new().name("cursor".into()).spawn(move || {
+            let standard = {
+                let _pool = objc::Pool::new();
+                // Cursor pictures come from the window server, which a process meets through
+                // the application object.
+                super::app::app();
+                standard_cursors()
+            };
+            let mut tiffs: Vec<Option<Option<Obj>>> = (0..standard.len()).map(|_| None).collect();
+            while !s.load(Ordering::SeqCst) {
+                let shape = {
+                    let _pool = objc::Pool::new();
+                    classify(&standard, &mut tiffs)
+                };
+                c.store(shape as u8, Ordering::SeqCst);
+                std::thread::sleep(CURSOR_POLL);
+            }
+        });
+        if let Err(e) = spawned {
+            log!("cursor shapes are not followed: {e}");
+        }
+        CursorTracker { current, stop }
     }
 
     pub fn current(&self) -> Cursor {
-        Cursor::Arrow
+        let v = self.current.load(Ordering::SeqCst);
+        Cursor::ALL.iter().copied().find(|c| *c as u8 == v).unwrap_or(Cursor::Arrow)
+    }
+}
+
+impl Drop for CursorTracker {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
     }
 }

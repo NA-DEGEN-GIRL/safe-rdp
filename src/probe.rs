@@ -300,6 +300,8 @@ pub fn run(target: &str, o: ProbeOptions, psk: Secret<32>) -> Result<()> {
     let mut fb = LockedBuf::new(fw * fh * 4);
     let mut dec = Decoder::new()?;
     let (mut frames, mut bytes, mut audio_packets) = (0u64, 0u64, 0u64);
+    // The pointer shapes the host announced, in order, each once.
+    let mut cursors: Vec<Cursor> = Vec::new();
     let mut first_frame: Option<f64> = None;
     let mut rtts: Vec<f64> = Vec::new();
     let mut next_ping = Instant::now();
@@ -439,7 +441,12 @@ pub fn run(target: &str, o: ProbeOptions, psk: Secret<32>) -> Result<()> {
                 }
                 _ => bail!("file end without a matching begin"),
             },
-            ServerMsg::Cursor(_) | ServerMsg::Clipboard(_) | ServerMsg::Ping | ServerMsg::Hello { .. } => {}
+            ServerMsg::Cursor(c) => {
+                if !cursors.contains(&c) {
+                    cursors.push(c);
+                }
+            }
+            ServerMsg::Clipboard(_) | ServerMsg::Ping | ServerMsg::Hello { .. } => {}
         }
     }
 
@@ -458,6 +465,9 @@ pub fn run(target: &str, o: ProbeOptions, psk: Secret<32>) -> Result<()> {
     }
     if audio_packets > 0 {
         println!("audio:       {audio_packets} packets");
+    }
+    if !cursors.is_empty() {
+        println!("cursors:     {cursors:?}");
     }
     if frames == 0 {
         failures.push("no frames received".into());

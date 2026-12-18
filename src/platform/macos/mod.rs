@@ -5,12 +5,14 @@
 //! Security: Screen & System Audio Recording (capture) and Accessibility (input). macOS ties them
 //! to the program's code signature.
 
+pub mod app;
 pub mod audio;
 pub mod capture;
 pub mod cf;
 pub mod clipboard;
 pub mod desktop;
 pub mod input;
+mod keys;
 #[macro_use]
 pub mod objc;
 pub mod privacy;

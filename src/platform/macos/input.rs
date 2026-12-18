@@ -9,6 +9,7 @@
 use super::capture::{Display, display_for};
 use super::cf::{CFRelease, CGPoint};
 use super::keymap;
+use super::keys::mac_key;
 use crate::log;
 use crate::proto::*;
 use crate::screen::Area;
@@ -27,6 +28,7 @@ unsafe extern "C" {
     fn CGEventCreateScrollWheelEvent2(source: CGEventSourceRef, units: u32, count: u32, w1: i32, w2: i32, w3: i32) -> CGEventRef;
     fn CGEventKeyboardSetUnicodeString(e: CGEventRef, len: usize, s: *const u16);
     fn CGEventSetFlags(e: CGEventRef, flags: u64);
+    fn CGEventSetType(e: CGEventRef, kind: u32);
     fn CGEventSetIntegerValueField(e: CGEventRef, field: u32, value: i64);
     fn CGEventPost(tap: u32, e: CGEventRef);
     fn CGWarpMouseCursorPosition(at: CGPoint) -> i32;
@@ -69,129 +71,6 @@ const TEXT_UNITS: usize = 20;
 const VK_SPACE: u16 = 0x31;
 const VK_CONTROL: u16 = 0x3b;
 
-/// Mac virtual key codes (kVK_*) by evdev code, for an ANSI keyboard.
-fn mac_key(evdev: u16) -> Option<u16> {
-    Some(match evdev {
-        1 => 0x35,  // Esc
-        2 => 0x12,  // 1
-        3 => 0x13,  // 2
-        4 => 0x14,  // 3
-        5 => 0x15,  // 4
-        6 => 0x17,  // 5
-        7 => 0x16,  // 6
-        8 => 0x1a,  // 7
-        9 => 0x1c,  // 8
-        10 => 0x19, // 9
-        11 => 0x1d, // 0
-        12 => 0x1b, // -
-        13 => 0x18, // =
-        14 => 0x33, // Backspace
-        15 => 0x30, // Tab
-        16 => 0x0c, // Q
-        17 => 0x0d, // W
-        18 => 0x0e, // E
-        19 => 0x0f, // R
-        20 => 0x11, // T
-        21 => 0x10, // Y
-        22 => 0x20, // U
-        23 => 0x22, // I
-        24 => 0x1f, // O
-        25 => 0x23, // P
-        26 => 0x21, // [
-        27 => 0x1e, // ]
-        28 => 0x24, // Enter
-        29 => 0x3b, // Left Ctrl: Control
-        30 => 0x00, // A
-        31 => 0x01, // S
-        32 => 0x02, // D
-        33 => 0x03, // F
-        34 => 0x05, // G
-        35 => 0x04, // H
-        36 => 0x26, // J
-        37 => 0x28, // K
-        38 => 0x25, // L
-        39 => 0x29, // ;
-        40 => 0x27, // '
-        41 => 0x32, // `
-        42 => 0x38, // Left Shift
-        43 => 0x2a, // \
-        44 => 0x06, // Z
-        45 => 0x07, // X
-        46 => 0x08, // C
-        47 => 0x09, // V
-        48 => 0x0b, // B
-        49 => 0x2d, // N
-        50 => 0x2e, // M
-        51 => 0x2b, // ,
-        52 => 0x2f, // .
-        53 => 0x2c, // /
-        54 => 0x3c, // Right Shift
-        55 => 0x43, // Keypad *
-        56 => 0x3a, // Left Alt: Option
-        57 => 0x31, // Space
-        58 => 0x39, // Caps Lock
-        59 => 0x7a, // F1
-        60 => 0x78, // F2
-        61 => 0x63, // F3
-        62 => 0x76, // F4
-        63 => 0x60, // F5
-        64 => 0x61, // F6
-        65 => 0x62, // F7
-        66 => 0x64, // F8
-        67 => 0x65, // F9
-        68 => 0x6d, // F10
-        69 => 0x47, // Num Lock: Keypad Clear
-        70 => 0x6b, // Scroll Lock: F14, as Apple keyboards place it
-        71 => 0x59, // Keypad 7
-        72 => 0x5b, // Keypad 8
-        73 => 0x5c, // Keypad 9
-        74 => 0x4e, // Keypad -
-        75 => 0x56, // Keypad 4
-        76 => 0x57, // Keypad 5
-        77 => 0x58, // Keypad 6
-        78 => 0x45, // Keypad +
-        79 => 0x53, // Keypad 1
-        80 => 0x54, // Keypad 2
-        81 => 0x55, // Keypad 3
-        82 => 0x52, // Keypad 0
-        83 => 0x41, // Keypad .
-        86 => 0x0a, // ISO key beside Left Shift
-        87 => 0x67, // F11
-        88 => 0x6f, // F12
-        96 => 0x4c, // Keypad Enter
-        97 => 0x3e, // Right Ctrl
-        98 => 0x4b, // Keypad /
-        99 => 0x69, // Print Screen: F13
-        100 => 0x3d, // Right Alt: Right Option
-        102 => 0x73, // Home
-        103 => 0x7e, // Up
-        104 => 0x74, // Page Up
-        105 => 0x7b, // Left
-        106 => 0x7c, // Right
-        107 => 0x77, // End
-        108 => 0x7d, // Down
-        109 => 0x79, // Page Down
-        110 => 0x72, // Insert: Help
-        111 => 0x75, // Delete (forward)
-        113 => 0x4a, // Mute
-        114 => 0x49, // Volume Down
-        115 => 0x48, // Volume Up
-        117 => 0x51, // Keypad =
-        119 => 0x71, // Pause: F15
-        125 => 0x37, // Left Win: Command
-        126 => 0x36, // Right Win: Right Command
-        183 => 0x69, // F13
-        184 => 0x6b, // F14
-        185 => 0x71, // F15
-        186 => 0x6a, // F16
-        187 => 0x40, // F17
-        188 => 0x4f, // F18
-        189 => 0x50, // F19
-        190 => 0x5a, // F20
-        _ => return None,
-    })
-}
-
 /// The modifier flag a Mac key sets, if it is a modifier.
 fn modifier_flag(key: u16) -> Option<u64> {
     match key {
@@ -202,6 +81,25 @@ fn modifier_flag(key: u16) -> Option<u64> {
         _ => None,
     }
 }
+
+/// The flag that tells which side's modifier is down (IOKit's NX_DEVICE*KEYMASK), which apps
+/// read to tell left from right.
+fn side_flag(key: u16) -> u64 {
+    match key {
+        0x3b => 0x01,   // Left Control
+        0x38 => 0x02,   // Left Shift
+        0x3c => 0x04,   // Right Shift
+        0x37 => 0x08,   // Left Command
+        0x36 => 0x10,   // Right Command
+        0x3a => 0x20,   // Left Option
+        0x3d => 0x40,   // Right Option
+        0x3e => 0x2000, // Right Control
+        _ => 0,
+    }
+}
+
+/// kCGEventFlagsChanged: what a modifier key makes, rather than a key press.
+const FLAGS_CHANGED: u32 = 12;
 
 /// Synthesises the remote user's keyboard and mouse.
 pub struct Injector {
@@ -247,7 +145,7 @@ impl Injector {
     }
 
     fn flags(&self) -> u64 {
-        self.keys.iter().filter_map(|&k| modifier_flag(k)).fold(0, |f, m| f | m)
+        self.keys.iter().filter_map(|&k| modifier_flag(k).map(|m| m | side_flag(k))).fold(0, |f, m| f | m)
     }
 
     /// Posts `e` (and releases it); false if there was none.
@@ -256,6 +154,8 @@ impl Injector {
             return false;
         }
         unsafe {
+            // The privacy screen's tap lets only events with this mark through.
+            CGEventSetIntegerValueField(e, super::privacy::SOURCE_USER_DATA, super::privacy::input_mark());
             CGEventPost(HID_EVENT_TAP, e);
             CFRelease(e);
         }
@@ -368,7 +268,13 @@ impl Injector {
         }
         let e = unsafe { CGEventCreateKeyboardEvent(self.source, key, down) };
         if !e.is_null() {
-            unsafe { CGEventSetFlags(e, self.flags()) };
+            unsafe {
+                // A modifier changes the flags; apps see no key press for it.
+                if modifier_flag(key).is_some() {
+                    CGEventSetType(e, FLAGS_CHANGED);
+                }
+                CGEventSetFlags(e, self.flags());
+            }
         }
         self.post(e);
     }

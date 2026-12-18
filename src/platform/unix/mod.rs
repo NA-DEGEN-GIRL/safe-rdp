@@ -6,6 +6,8 @@
 pub mod keymap;
 pub mod keystore;
 pub mod mem;
+/// The viewer's session behind the Linux and macOS windows.
+pub mod session;
 
 use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
 

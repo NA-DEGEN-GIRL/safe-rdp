@@ -1,7 +1,5 @@
 //! safe-rdp: a small, auditable remote desktop for Windows and Linux, meant to run over Tailscale.
 
-// Its receiving half serves the viewers, which macOS does not have yet.
-#[cfg_attr(target_os = "macos", allow(dead_code))]
 mod audio;
 mod channel;
 mod codec;
@@ -89,7 +87,7 @@ VIEWER OPTIONS:
   --clipboard              Share text clipboard (host must allow it)
   --view-only              Do not send input, clipboard text or files, nor ask for the privacy
                            screen (the host's clipboard still arrives)
-  --allow-capture          (Windows) Let local screenshot/recording tools capture the viewer
+  --allow-capture          (Windows, macOS) Let local screenshot/recording tools capture the viewer
                            window; on Linux (X11) they always can
   --downscale <2|3|4>      Ask the host for 1/N resolution (e.g. 4K host on a laptop or slow link)
   --quality <q>            lossless | balanced | low (default: the host's --quality, else balanced)
@@ -320,6 +318,10 @@ fn host_cmd(args: &[String]) -> Result<()> {
         });
     }
     let listener = host::bind(&cli.opts, &STOP)?;
+    // AppKit's event loop takes the main thread (the privacy screen's windows, the cursor).
+    #[cfg(target_os = "macos")]
+    return platform::app::run_main(platform::app::POLICY_ACCESSORY, move || host::serve(listener, cli.opts, key, &STOP));
+    #[cfg(not(target_os = "macos"))]
     host::serve(listener, cli.opts, key, &STOP)
 }
 

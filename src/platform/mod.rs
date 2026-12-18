@@ -10,8 +10,7 @@
 //! * `audio::{AudioCapture, AudioPlayer}` — system sound loopback and playback
 //! * `init_process`, `local_time`, `request_sas`, `stop_on_signals`, `read_secret`, `wait_key`, `hostname`
 
-/// Playback jitter buffer shared by the platforms' `audio::AudioPlayer`s (none on macOS yet).
-#[cfg(not(target_os = "macos"))]
+/// Playback jitter buffer shared by the platforms' `audio::AudioPlayer`s.
 mod jitter;
 /// Remote clipboard text on its way to both platforms' `clipboard::Clipboard` bridge thread.
 mod handover;

@@ -5,15 +5,15 @@
 [English](README.md) | 한국어
 
 Tailscale 네트워크의 내 기기끼리 쓰는 작고 감사(audit) 가능한 원격 데스크톱. **Windows와 Linux**는 호스트·뷰어 모두로 동작하고,
-**Mac**은 호스트로, **Android** 앱으로 폰·태블릿에서도 접속합니다.
+**Mac**도, **Android** 앱으로 폰·태블릿에서도 접속합니다.
 
 ## 장점
 
 **흔적을 남기지 않음**
 - 화면 데이터를 **디스크에 쓰지 않음**: 기본 RDP 같은 비트맵 캐시가 없고([아래](#왜-만들었나--기본-rdp의-비트맵-캐시)), 프레임 버퍼는
   RAM에 고정(스왑 제외)했다가 종료 시 소거
-- 뷰어 창은 스크린샷·녹화·화면 공유에 찍히지 않음 (Windows·Android 뷰어)
-- *화면 가리기*로 원격 작업 중 호스트 모니터를 검게 가리고 그 자리의 키보드·마우스를 막음 (Windows 호스트)
+- 뷰어 창은 스크린샷·녹화·화면 공유에 찍히지 않음 (Windows·Mac·Android 뷰어)
+- *화면 가리기*로 원격 작업 중 호스트 모니터를 검게 가리고 그 자리의 키보드·마우스를 막음 (Windows·Mac 호스트)
 
 **네트워크를 믿지 않아도 안전**
 - Tailscale의 WireGuard 위에 자체 인증·암호화를 한 겹 더: 256비트 무작위 키, 세션마다 새 ECDH 키(전방 비밀성), AES-256-GCM.
@@ -145,10 +145,10 @@ Ctrl+Shift+Esc, Alt+Shift+Tab, Ctrl+Win+화살표도 로컬에서 동작합니�
 
 Linux 호스트에는 화면 가리기, Ctrl+Alt+Del, "복사한 파일 받기"가 없습니다(업로드는 됨).
 
-## macOS (호스트)
+## macOS
 
-Apple silicon Mac을 호스트로 쓸 수 있습니다(macOS 12.3 이상, macOS 27.3에서 시험). Mac용 뷰어는 아직 없습니다. Mac에서
-빌드하고(Xcode 명령어 도구와 Rust 필요), 로그인할 때 시작되도록 LaunchAgent로 돌립니다.
+Apple silicon Mac은 호스트와 뷰어로 쓸 수 있습니다(macOS 13 이상, macOS 27.3에서 시험). Mac에서 빌드하고(Xcode 명령어 도구와
+Rust 필요), 호스트는 로그인할 때 시작되도록 LaunchAgent로 돌립니다.
 
 ```bash
 cargo build --release
@@ -169,14 +169,25 @@ LaunchAgent 설정 파일(`~/Library/LaunchAgents/io.github.na-degen-girl.safe-r
   입력) *Override System Protections*를 주어야 합니다. Mac 전체를 제어할 수 있는 권한이라 원격 데스크톱에는 필요하지만, 다른
   프로그램에는 주지 마세요. 무엇이 아직 빠졌는지는 로그에 나옵니다.
 
-macOS는 두 권한을 프로그램 서명에 묶습니다. 위의 임시(ad-hoc) 서명은 빌드할 때마다 바뀌므로, 업데이트 후 권한을 껐다 켜야
-할 수 있습니다.
+macOS는 두 권한을 프로그램 서명에 묶습니다. 위의 임시(ad-hoc) 서명은 빌드할 때마다 바뀌어 업데이트 후 권한을 껐다 켜야
+합니다. 대신 자기 인증서로 서명하면(`codesign -s "<이름>"`, 코드 서명용 자체 서명 인증서면 충분) 서명이 그 인증서를 가리켜
+권한이 유지됩니다. 그 인증서의 개인키는 Mac에 두지 마세요. Mac에서 같은 사용자로 도는 아무 프로그램이나 그 키로 서명해 같은
+권한을 얻을 수 있습니다. 서명할 때만 임시 키체인에 넣었다가 지우면 됩니다.
 
-지원: ScreenCaptureKit으로 디스플레이 하나를 원래 해상도로(모든 디스플레이 한꺼번에는 디스플레이가 하나일 때만), 키 위치
-전달(Ctrl·Alt·Win은 Control·Option·Command, 한/영은 이전 입력 소스 단축키 Control+Space), 더블 클릭, 휠, Android 앱 폰
-키보드의 글자(입력 소스와 상관없이 그대로 입력), 클립보드(비밀번호 관리자가 숨김·임시로 표시한 텍스트는 공유하지 않음),
-파일(받은 파일에 격리 속성을 붙여 Gatekeeper가 처음 실행 전에 검사). 소리, 커서 모양(뷰어는 화살표로 표시), 화면 가리기는
-없습니다. 키는 Linux처럼 `~/.config/safe-rdp/key`에 저장되고, 프로세스는 디버거 연결과 코어 파일을 막습니다.
+호스트로는 ScreenCaptureKit으로 디스플레이 하나를 원래 해상도로(모든 디스플레이 한꺼번에는 하나일 때만), 키 위치 전달
+(Ctrl·Alt·Win은 Control·Option·Command, 한/영은 이전 입력 소스 단축키 Control+Space), 더블 클릭과 휠, Android 앱 폰 키보드의
+글자(입력 소스와 상관없이 그대로), 커서 모양(표준 커서), 시스템 소리(`--audio`, macOS 13 이상), 클립보드(비밀번호 관리자가
+숨김·임시로 표시한 텍스트는 공유하지 않음), 파일(받은 파일에 격리 속성을 붙여 Gatekeeper가 처음 실행 전에 검사), 화면
+가리기(`--privacy`: 모든 화면을 덮는 검은 창은 캡처에서 빠지고, 이벤트 탭이 호스트 자신의 입력 외에는 모두 버림)를
+지원합니다. 가린 동안에도 포인터는 보이고, 전원 버튼(Touch ID)으로는 언제든 잠글 수 있습니다.
+
+뷰어로는 `safe-rdp connect <호스트>`가 창을 열고 Core Animation이 GPU로 크기를 맞춥니다. 키는 위치대로 가되 Command가 Ctrl이라
+Command+C·V·Z가 원격에서도 복사·붙여넣기·되돌리기입니다. Control은 Win, Option은 Alt, 오른쪽 Command는 한/영입니다. 단축키는
+Linux 뷰어의 Ctrl+Alt 자리에 Command+Option을 씁니다(Command+Option+Enter 전체 화면, +S 소리, +Q 화질, +B 화면 가리기,
++P 호스트에 복사된 파일 받기, +1..9·0 모니터, +End Ctrl+Alt+Del). 창에 끌어 놓은 파일은 창에서 Return을 누르면 보냅니다.
+창은 창 서버의 공유 기능을 거치는 스크린샷·녹화에서 빠집니다(`--allow-capture`로 허용).
+
+키는 Linux처럼 `~/.config/safe-rdp/key`에 저장되고, 프로세스는 디버거 연결과 코어 파일을 막습니다.
 
 ## Android (뷰어)
 
@@ -235,7 +246,7 @@ android\build.ps1 -Release   # R8 최적화, $env:SAFERDP_KEYSTORE의 키로 서
 | 클립보드 | 텍스트, 양쪽 모두 켜야 동작. 원격에서 온 텍스트는 Win+V 기록·클라우드 클립보드에서 제외(Windows가 제외를 받아들이지 않으면 클립보드에 넣지 않음) |
 | 파일 | 뷰어 창에 끌어다 놓거나 *파일 보내기* → 호스트의 `다운로드\safe-rdp`. *복사한 파일 받기*: 호스트에서 탐색기로 복사(Ctrl+C)한 파일을 뷰어의 `다운로드\safe-rdp`로 |
 | 소리 | 호스트의 시스템 소리(WASAPI 루프백 / PipeWire), IMA ADPCM 약 390 kbit/s, 지연 약 90–130 ms |
-| 화면 가리기 | 원격 사용 중 호스트 모니터를 검게 가리고 호스트의 로컬 키보드·마우스를 막음 (Windows 호스트) |
+| 화면 가리기 | 원격 사용 중 호스트 모니터를 검게 가리고 호스트의 로컬 키보드·마우스를 막음 (Windows·Mac 호스트) |
 
 파일 전송 안전장치:
 - 이름은 경로가 아닌 단일 파일명만 허용. 끝이 `.`/공백인 이름, `CON`·`NUL` 같은 장치 이름, 확장자를 속이는
@@ -464,8 +475,9 @@ src/
                   viewer + toolbar(연결 바), launcher(GUI)
     linux/        x11(소켓으로 직접 X11 프로토콜), capture(MIT-SHM), input(XTEST), clipboard,
                   viewer, xvfb(가상 화면), audio(PipeWire)
-    macos/        objc(Objective-C 런타임, 블록), capture(ScreenCaptureKit), input(Quartz 이벤트), clipboard
-    unix/         Linux·macOS 공통: keystore, keymap, 페이지 고정 버퍼, 시그널과 터미널
+    macos/        objc(Objective-C 런타임, 블록), app(AppKit 메인 스레드), capture(ScreenCaptureKit, 커서 모양),
+                  input(Quartz 이벤트), audio(ScreenCaptureKit, Audio Queue), privacy, clipboard, viewer
+    unix/         Linux·macOS 공통: 뷰어 세션, keystore, keymap, 페이지 고정 버퍼, 시그널과 터미널
   crypto/jca.rs   Android 백엔드 (JNI로 플랫폼 Java 암호 제공자)
   qr.rs           QR 인코더(`key qr`)와 카메라 프레임 디코더(앱)
 android/

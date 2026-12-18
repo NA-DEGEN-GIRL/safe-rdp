@@ -5,15 +5,15 @@
 English | [한국어](README.ko.md)
 
 A small, auditable remote desktop for your own devices on a Tailscale network. **Windows and Linux** work as host and as
-viewer, a **Mac** as a host, and an **Android** app connects from a phone or tablet.
+viewer, a **Mac** too, and an **Android** app connects from a phone or tablet.
 
 ## Highlights
 
 **Leaves nothing behind**
 - Screen data is **never written to disk**: no bitmap cache like stock RDP's ([below](#why--the-bitmap-cache-in-stock-rdp)),
   frame buffers locked in RAM (kept out of swap) and wiped on exit
-- The viewer window is kept out of screenshots, recordings and screen sharing (Windows and Android viewers)
-- A *privacy screen* blacks out the host's monitor and blocks its local keyboard and mouse while you work on it (Windows hosts)
+- The viewer window is kept out of screenshots, recordings and screen sharing (Windows, Mac and Android viewers)
+- A *privacy screen* blacks out the host's monitor and blocks its local keyboard and mouse while you work on it (Windows and Mac hosts)
 
 **Secure even if the network is not**
 - Its own authentication and encryption on top of Tailscale's WireGuard: a 256-bit random key, a fresh ECDH key per session
@@ -156,10 +156,10 @@ loongarch) stop with a compile error until their system constants have been chec
 
 Linux hosts have no privacy screen, no Ctrl+Alt+Del and no "Get copied files" (uploads work).
 
-## macOS (host)
+## macOS
 
-A Mac with Apple silicon can be a host (macOS 12.3 or later; tested on macOS 27.3). There is no Mac viewer yet. Build it on the
-Mac (the Xcode command line tools and Rust are needed), and run it as a LaunchAgent so that it starts with your login:
+A Mac with Apple silicon can be a host and a viewer (macOS 13 or later; tested on macOS 27.3). Build it on the Mac (the Xcode
+command line tools and Rust are needed); as a host, run it as a LaunchAgent so that it starts with your login:
 
 ```bash
 cargo build --release
@@ -178,7 +178,8 @@ codesign -s - -f -i io.github.na-degen-girl.safe-rdp ~/.local/bin/safe-rdp
 <dict>
     <key>Label</key><string>io.github.na-degen-girl.safe-rdp</string>
     <key>ProgramArguments</key>
-    <array><string>/Users/USER/.local/bin/safe-rdp</string><string>host</string><string>--clipboard</string><string>--files</string></array>
+    <array><string>/Users/USER/.local/bin/safe-rdp</string><string>host</string><string>--clipboard</string><string>--files</string>
+           <string>--audio</string><string>--privacy</string></array>
     <key>RunAtLoad</key><true/>
     <key>KeepAlive</key><true/>
     <key>ThrottleInterval</key><integer>10</integer>
@@ -197,16 +198,29 @@ Privacy & Security, and the host restarted after that (`launchctl kickstart -k g
   added with `+` (⌘⇧G and the path) and given *Override System Protections*. That lets it control the whole Mac, which a
   remote desktop needs; give it to nothing else. The log says which of the two is still missing.
 
-macOS ties both to the program's signature: the ad-hoc signature above changes with every build, so after an update they may
-have to be switched off and on again.
+macOS ties both to the program's signature. The ad-hoc signature above changes with every build, so after an update they have
+to be switched off and on again. Signed with a certificate of your own instead (`codesign -s "<name>"`; a self-signed one made
+for code signing will do), the signature names that certificate and the permissions stay. Keep that certificate's private key
+off the Mac, or any program running as you there could sign itself into the same permissions: import it into a throwaway
+keychain for the one `codesign` call and delete it afterwards.
 
-What it does: one display at its full resolution through ScreenCaptureKit (all displays at once only when there is one), keys
-by position (Ctrl, Alt and Win are Control, Option and Command; Han/Eng is Control+Space, macOS's shortcut for the previous input
-source), double clicks, the wheel, text from the Android app's phone keyboard (typed as it is, whatever the input source), the
-clipboard (text marked concealed or transient by a password manager is never shared) and files (received ones get the quarantine
-attribute, so Gatekeeper checks a program before it first runs). No sound, no cursor shapes (viewers show an arrow), no privacy
-screen. The key is stored in `~/.config/safe-rdp/key` as on Linux; the process allows no debugger to attach and writes no core
-file.
+As a host: one display at its full resolution through ScreenCaptureKit (all displays at once only when there is one); keys by
+position (Ctrl, Alt and Win are Control, Option and Command; Han/Eng is Control+Space, macOS's shortcut for the previous input
+source); double clicks and the wheel; text from the Android app's phone keyboard (typed as it is, whatever the input source); the
+pointer's shape (the standard cursors); the system's sound (`--audio`, macOS 13 on); the clipboard (text marked concealed or
+transient by a password manager is never shared); files (received ones get the quarantine attribute, so Gatekeeper checks a
+program before it first runs); and the privacy screen (`--privacy`): a black window over every screen, left out of the capture,
+while an event tap drops all input but the host's own. The pointer stays visible under it; the Mac's power button (Touch ID)
+still locks it.
+
+As a viewer, `safe-rdp connect <host>` opens a window that Core Animation scales on the GPU. Keys go by position, with
+Command as Ctrl, so Command+C, V and Z copy, paste and undo there; Control is Win, Option Alt, and Right Command the Han/Eng key.
+The hotkeys are those of the Linux viewer with Command+Option for Ctrl+Alt (Command+Option+Enter full screen, +S sound,
++Q quality, +B privacy, +P get the host's copied files, +1..9 and 0 monitors, +End Ctrl+Alt+Del); files dropped on the window go
+once Return is pressed in it. The window is kept out of screenshots and recordings that go through the window server's sharing
+(`--allow-capture` lets them see it).
+
+The key is stored in `~/.config/safe-rdp/key` as on Linux; the process allows no debugger to attach and writes no core file.
 
 ## Android (viewer)
 
@@ -270,7 +284,7 @@ android\build.ps1 -Release   # R8-optimised, signed with the keystore in $env:SA
 | Clipboard | Text; works only when both sides turn it on. Text from the remote is kept out of Win+V history and the cloud clipboard (and not put on the clipboard if Windows will not keep it out) |
 | Files | Drop files on the viewer window or use *Send files* → `Downloads\safe-rdp` on the host. *Get copied files*: files copied (Ctrl+C) in Explorer on the host go to `Downloads\safe-rdp` on the viewer |
 | Sound | The host's system sound (WASAPI loopback / PipeWire), IMA ADPCM at about 390 kbit/s, about 90–130 ms latency |
-| Privacy screen | Blacks out the host monitor and blocks the host's local keyboard and mouse during remote use (Windows hosts) |
+| Privacy screen | Blacks out the host monitor and blocks the host's local keyboard and mouse during remote use (Windows and Mac hosts) |
 
 File transfer safeguards:
 - Only a single file name is accepted, never a path. Names ending in `.` or a space, device names such as `CON` and `NUL`, and
@@ -518,8 +532,10 @@ src/
                   viewer + toolbar (connection bar), launcher (GUI)
     linux/        x11 (X11 protocol spoken directly over the socket), capture (MIT-SHM), input (XTEST), clipboard,
                   viewer, xvfb (virtual display), audio (PipeWire)
-    macos/        objc (the Objective-C runtime, blocks), capture (ScreenCaptureKit), input (Quartz events), clipboard
-    unix/         what Linux and macOS share: keystore, keymap, page-locked buffers, signals and the terminal
+    macos/        objc (the Objective-C runtime, blocks), app (AppKit's main thread), capture (ScreenCaptureKit, cursor
+                  shapes), input (Quartz events), audio (ScreenCaptureKit, Audio Queue), privacy, clipboard, viewer
+    unix/         what Linux and macOS share: the viewer's session, keystore, keymap, page-locked buffers, signals and
+                  the terminal
   crypto/jca.rs   Android backend (the platform's Java crypto provider through JNI)
   qr.rs           QR encoder (`key qr`) and camera-frame decoder (the app)
 android/
