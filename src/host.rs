@@ -34,7 +34,7 @@ use crate::audio::AudioSender;
 use crate::platform::clipboard::FileUser;
 use std::collections::HashMap;
 use std::io::{ErrorKind, Read};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
@@ -129,7 +129,10 @@ const TELL_AFTER: Duration = Duration::from_secs(3);
 /// How often the accept loop looks at its stop flag.
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
 /// How often `bind` looks for a Tailscale address.
-const TAILSCALE_POLL: Duration = Duration::from_secs(5);
+const TAILSCALE_POLL: Duration = Duration::from_secs(2);
+/// How often a host looks whether this computer still has the address it listens on, and tries to
+/// listen again once it has not.
+const ADDRESS_CHECK: Duration = Duration::from_secs(1);
 /// Lines about connections that did not authenticate: logged per window, per address and in all.
 const QUIET_WINDOW: Duration = Duration::from_secs(60);
 const QUIET_PER_ADDR: u32 = 3;
@@ -688,22 +691,59 @@ fn wait_for_address(find: impl Fn() -> Option<IpAddr>, stop: &AtomicBool, every:
     }
 }
 
+/// Whether this computer has the address `ip`: only to one of its own can a socket be bound.
+fn has_address(ip: IpAddr) -> bool {
+    !UdpSocket::bind((ip, 0)).is_err_and(|e| e.kind() == ErrorKind::AddrNotAvailable)
+}
+
+/// Listens anew in place of `old`, on an address this computer has now; `None` once `stop` is set.
+fn listen_again(old: TcpListener, opts: &HostOptions, stop: &AtomicBool) -> Option<TcpListener> {
+    // First, as it may still hold the port.
+    drop(old);
+    let mut told = false;
+    while !stop.load(Ordering::SeqCst) {
+        match bind(opts, stop).and_then(|l| Ok(l.set_nonblocking(true).map(|()| l)?)) {
+            Ok(l) => return Some(l),
+            Err(e) if !stop.load(Ordering::SeqCst) && !std::mem::replace(&mut told, true) => log!("{e}; trying again"),
+            Err(_) => {}
+        }
+        let t = Instant::now();
+        while t.elapsed() < ADDRESS_CHECK && !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(ACCEPT_POLL);
+        }
+    }
+    None
+}
+
 /// Accepts and serves viewers on `listener` until `stop` is set, then ends the current session.
-pub fn serve(listener: TcpListener, opts: HostOptions, psk: Secret<32>, stop: &AtomicBool) -> Result<()> {
+pub fn serve(mut listener: TcpListener, opts: HostOptions, psk: Secret<32>, stop: &AtomicBool) -> Result<()> {
     // Non-blocking accepts let the loop notice `stop`.
     listener.set_nonblocking(true)?;
+    let ip = |l: &TcpListener| l.local_addr().map_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED), |a| a.ip());
+    let mut address = ip(&listener);
+    let mut checked = Instant::now();
     let host = Arc::new(Host::new(opts, psk));
     while !stop.load(Ordering::SeqCst) {
         let (stream, peer) = match listener.accept() {
             Ok(c) => c,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                host.flush_quiet();
-                std::thread::sleep(ACCEPT_POLL);
-                continue;
-            }
             Err(e) => {
-                log!("accept failed: {e}");
-                std::thread::sleep(Duration::from_millis(200));
+                if e.kind() == ErrorKind::WouldBlock {
+                    host.flush_quiet();
+                    std::thread::sleep(ACCEPT_POLL);
+                } else {
+                    log!("accept failed: {e}");
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                // Tailscale was restarted, or gave this computer another address: whoever looks
+                // for it there would find nobody listening until the host was started again.
+                if checked.elapsed() >= ADDRESS_CHECK {
+                    if !has_address(address) {
+                        log!("this computer no longer has the address {address}");
+                        let Some(l) = listen_again(listener, &host.opts, stop) else { break };
+                        (address, listener) = (ip(&l), l);
+                    }
+                    checked = Instant::now();
+                }
                 continue;
             }
         };
@@ -2743,6 +2783,29 @@ mod tests {
         assert_eq!(lines[..2], [Some("refused 0".to_string()), Some("refused 1".to_string())]);
         assert!(lines[2].as_ref().is_some_and(|l| l.starts_with("refused 2 (") && l.contains("not logged")));
         assert!(lines[3..].iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn a_host_whose_address_went_listens_again() {
+        assert!(has_address(Ipv4Addr::LOCALHOST.into()) && has_address(Ipv4Addr::UNSPECIFIED.into()));
+        // (One of those reserved for documentation: nobody has it.)
+        assert!(!has_address(Ipv4Addr::new(192, 0, 2, 7).into()));
+
+        let old = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let port = old.local_addr().unwrap().port();
+        let opts = HostOptions { bind: Some(Ipv4Addr::LOCALHOST.into()), port, ..HostOptions::default() };
+        let stop = AtomicBool::new(false);
+        // A session is still open, one ended here.
+        let viewers = [0; 2].map(|_| TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap());
+        let session = old.accept().unwrap();
+        drop(old.accept().unwrap());
+        let new = listen_again(old, &opts, &stop).unwrap();
+        assert_eq!(new.local_addr().unwrap().port(), port);
+        assert_eq!(new.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+        TcpStream::connect((Ipv4Addr::LOCALHOST, port)).unwrap();
+        drop((viewers, session));
+        stop.store(true, Ordering::SeqCst);
+        assert!(listen_again(new, &opts, &stop).is_none());
     }
 
     #[test]

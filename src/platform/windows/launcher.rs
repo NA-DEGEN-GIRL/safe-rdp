@@ -1680,6 +1680,22 @@ enum Share {
     Failed(String),
 }
 
+/// What the host's status line `event` makes of the sharing state and of the address the host
+/// listens on. A session can outlast that address (Tailscale restarted, or gave this PC another
+/// one): somebody is connected until the host says that the session ended.
+fn share_after(share: &Share, listen: Option<String>, event: HostEvent) -> (Share, Option<String>) {
+    let connected = matches!(share, Share::Connected(_));
+    match event {
+        HostEvent::Listening(addr) if connected => (share.clone(), Some(addr)),
+        HostEvent::Listening(addr) => (Share::Ready(addr.clone()), Some(addr)),
+        HostEvent::WaitingForTailscale if connected => (share.clone(), None),
+        HostEvent::WaitingForTailscale => (Share::WaitingForTailscale, None),
+        HostEvent::SessionStarted(peer) => (Share::Connected(peer), listen),
+        HostEvent::SessionEnded if connected => (listen.clone().map_or(Share::WaitingForTailscale, Share::Ready), listen),
+        HostEvent::SessionEnded | HostEvent::Error(_) => (share.clone(), listen),
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Svc {
     Checking,
@@ -4160,16 +4176,9 @@ impl App {
         match event {
             Some(HostEvent::Error(e)) => st.host_error = Some(e),
             _ if stopping => {}
-            Some(HostEvent::Listening(addr)) => {
-                st.listen = Some(addr.clone());
-                st.share = Share::Ready(addr);
-            }
-            Some(HostEvent::WaitingForTailscale) => st.share = Share::WaitingForTailscale,
-            Some(HostEvent::SessionStarted(peer)) => st.share = Share::Connected(peer),
-            Some(HostEvent::SessionEnded) => {
-                if let Share::Connected(_) = st.share {
-                    st.share = st.listen.clone().map(Share::Ready).unwrap_or(Share::Starting);
-                }
+            Some(event) => {
+                let listen = st.listen.take();
+                (st.share, st.listen) = share_after(&st.share, listen, event);
             }
             None => {}
         }
@@ -5002,6 +5011,34 @@ mod tests {
         assert!(s.window.is_some() && s.format().contains("window=-40,60,900,700,1\n"));
         assert_eq!(Settings::parse(&s.format()), s);
         assert_eq!(Settings::parse("window=a,b\nfullscreen=1\n").window, None);
+    }
+
+    #[test]
+    fn a_session_counts_as_connected_until_it_ends() {
+        let (a, b, peer) = ("100.64.0.1:47300", "100.64.0.9:47300", "100.64.0.2:51000");
+        let listening = |addr: &str| HostEvent::Listening(addr.into());
+        let ready = |addr: &str| (Share::Ready(addr.into()), Some(addr.to_string()));
+        let connected = |addr: Option<&str>| (Share::Connected(peer.into()), addr.map(String::from));
+        let mut now = (Share::Starting, None);
+        for (event, then) in [
+            (HostEvent::WaitingForTailscale, (Share::WaitingForTailscale, None)),
+            (listening(a), ready(a)),
+            (HostEvent::SessionStarted(peer.into()), connected(Some(a))),
+            (HostEvent::SessionEnded, ready(a)),
+            // Of a viewer that was turned away, say.
+            (HostEvent::SessionEnded, ready(a)),
+            (HostEvent::SessionStarted(peer.into()), connected(Some(a))),
+            // The address goes and another one comes while somebody is connected.
+            (HostEvent::WaitingForTailscale, connected(None)),
+            (listening(b), connected(Some(b))),
+            (HostEvent::SessionEnded, ready(b)),
+            (HostEvent::SessionStarted(peer.into()), connected(Some(b))),
+            (HostEvent::WaitingForTailscale, connected(None)),
+            (HostEvent::SessionEnded, (Share::WaitingForTailscale, None)),
+        ] {
+            now = share_after(&now.0, now.1, event);
+            assert_eq!(now, then);
+        }
     }
 
     #[test]
