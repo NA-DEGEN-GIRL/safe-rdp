@@ -120,8 +120,12 @@
     <string name="sending">Sending %1$s: %2$d%%</string>
     <string name="receiving">Receiving %1$s: %2$d%%</string>
     <string name="file_sent">Sent %1$s.</string>
+    <string name="files_sent">Sent %1$d files.</string>
+    <string name="files_sent_some">%1$d files: %2$d sent, %3$d failed.</string>
     <string name="send_failed">Could not send %1$s: %2$s</string>
     <string name="file_received">Saved in Downloads/safe-rdp: %1$s</string>
+    <string name="files_received">Saved %1$d files in Downloads/safe-rdp.</string>
+    <string name="files_received_some">%1$d files: %2$d received, %3$d failed.</string>
     <string name="receive_failed">Could not receive %1$s: %2$s</string>
     <string name="pull_too_late">Files from the host came too late and were refused. Copy them on the host again, then tap Get copied files.</string>
 </resources>

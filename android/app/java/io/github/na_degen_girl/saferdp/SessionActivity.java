@@ -117,6 +117,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     /** File transfers: what goes on, then how it went. */
     private TextView transfer;
     private String upText, downText, doneText;
+    private Batch sent = new Batch(), received = new Batch();
     private Flow bar;
     /** Opens the bar, and beside it brings up the keyboard used last; both are moved as one. */
     private LinearLayout handle;
@@ -681,9 +682,9 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                 if (what == FILE_TOO_LATE) {
                     done(getString(R.string.pull_too_late));
                 } else if (what == FILE_SENT) {
-                    done(ok ? getString(R.string.file_sent, name) : getString(R.string.send_failed, name, detail));
+                    fared(sent, name, ok ? null : detail);
                 } else if (!ok) {
-                    done(getString(R.string.receive_failed, name, detail));
+                    fared(received, name, detail);
                 } else {
                     File f = new File(detail);
                     // Only from the folder the session was given.
@@ -1326,22 +1327,18 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                 Native.sendFile(session, fd, Ui.utf8(shown));
             }
         } catch (IOException | RuntimeException e) {
-            ui.post(() -> done(getString(R.string.send_failed, shown, Ui.why(e))));
+            ui.post(() -> fared(sent, shown, Ui.why(e)));
         }
     }
 
     /** Moves a received file to Downloads and says so. */
     private void deliverReceived(File f) {
-        String text;
         try {
             String name = deliver(f);
-            if (name == null) return;
-            text = getString(R.string.file_received, name);
+            if (name != null) ui.post(() -> fared(received, name, null));
         } catch (IOException | RuntimeException e) {
-            text = getString(R.string.receive_failed, f.getName(), Ui.why(e));
+            ui.post(() -> fared(received, f.getName(), Ui.why(e)));
         }
-        final String shown = text;
-        ui.post(() -> done(shown));
     }
 
     private void deliverLeftovers() {
@@ -1411,8 +1408,34 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
 
     private final Runnable doneOver = () -> {
         doneText = null;
+        if (upText == null && downText == null) {
+            sent = new Batch();
+            received = new Batch();
+        }
         showTransfer();
     };
+
+    /**
+     * How the files fared that went one way together: told in one message, so that the news of one
+     * that failed is not covered by that of the next.
+     */
+    private static final class Batch {
+        int done, failed;
+        /** The first that failed, and why. */
+        String problem;
+    }
+
+    /** Tells how the file `name` of `b` fared: `why` it failed, or null. */
+    private void fared(Batch b, String name, String why) {
+        if (why == null) b.done++;
+        else if (b.failed++ == 0) b.problem = name + ": " + why;
+        boolean up = b == sent;
+        int all = b.done + b.failed;
+        if (all == 1 && why == null) done(getString(up ? R.string.file_sent : R.string.file_received, name));
+        else if (all == 1) done(getString(up ? R.string.send_failed : R.string.receive_failed, name, why));
+        else if (b.failed == 0) done(getString(up ? R.string.files_sent : R.string.files_received, all));
+        else done(getString(up ? R.string.files_sent_some : R.string.files_received_some, all, b.done, b.failed) + "\n" + b.problem);
+    }
 
     /** Shows how a transfer went, for a few seconds. */
     private void done(String text) {

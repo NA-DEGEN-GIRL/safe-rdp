@@ -117,8 +117,12 @@
     <string name="sending">보내는 중: %1$s %2$d%%</string>
     <string name="receiving">받는 중: %1$s %2$d%%</string>
     <string name="file_sent">보냈습니다: %1$s</string>
+    <string name="files_sent">파일 %1$d개를 보냈습니다.</string>
+    <string name="files_sent_some">파일 %1$d개 중 %2$d개를 보냈고 %3$d개는 보내지 못했습니다.</string>
     <string name="send_failed">보내지 못했습니다: %1$s (%2$s)</string>
     <string name="file_received">다운로드/safe-rdp에 저장했습니다: %1$s</string>
+    <string name="files_received">다운로드/safe-rdp에 파일 %1$d개를 저장했습니다.</string>
+    <string name="files_received_some">파일 %1$d개 중 %2$d개를 받았고 %3$d개는 받지 못했습니다.</string>
     <string name="receive_failed">받지 못했습니다: %1$s (%2$s)</string>
     <string name="pull_too_late">호스트의 파일이 너무 늦게 도착해 거부했습니다. 호스트에서 다시 복사한 뒤 복사한 파일 받기를 누르세요.</string>
 </resources>
