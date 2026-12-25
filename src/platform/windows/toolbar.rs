@@ -16,6 +16,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent};
@@ -165,7 +166,12 @@ texts! {
     LinkBroke => "the network connection broke off", "네트워크 연결이 끊김";
     Received => "Received {}", "{} 받음";
     SavedTo => "Saved to {}", "저장 위치: {}";
+    ReceivedMany => "Received {} files", "파일 {}개 받음";
+    ReceivedSome => "{} files: {} received, {} failed", "파일 {}개 중 {}개 받음, {}개 실패";
     Sent => "Sent {}", "{} 보냄";
+    SentMany => "Sent {} files", "파일 {}개 보냄";
+    SentSome => "{} files: {} sent, {} failed", "파일 {}개 중 {}개 보냄, {}개 실패";
+    AndMore => "… and {} more", "… 외 {}개";
     SavedOnHost => "Saved on the host: {}", "호스트 저장 위치: {}";
     SendFailed => "Could not send {}", "{} 파일을 보내지 못했습니다";
     ReceiveFailed => "Could not receive {}", "{} 파일을 받지 못했습니다";
@@ -173,6 +179,8 @@ texts! {
     PullExpiredHint => "They arrived after the request had expired. Click Get copied files again.",
         "요청 시간이 지난 뒤에 도착했습니다. '복사한 파일 받기'를 다시 누르세요.";
     Interrupted => "The connection dropped during the transfer.", "전송 중에 연결이 끊어졌습니다.";
+    StillTransferring => "Files are still on their way to or from {}.\n\nDisconnect anyway? A file that has not arrived completely is not kept.",
+        "아직 파일을 주고받는 중입니다 ({}).\n\n그래도 연결을 끊을까요? 끝까지 전송되지 않은 파일은 저장되지 않습니다.";
     FoldersNotSupported => "Folders cannot be sent", "폴더는 보낼 수 없습니다";
     RequestedFiles => "Asked the host for its copied files", "호스트에 복사된 파일을 요청했습니다";
     RequestedFilesHint => "Files copied on the host (Ctrl+C in Explorer) arrive in Downloads\\safe-rdp.",
@@ -1901,11 +1909,18 @@ fn close_toast(hwnd: HWND) {
 fn run_action(parent: HWND, a: &PanelAction) {
     match a {
         PanelAction::OpenFolder(dir) => {
-            let (verb, path) = (wide("explore"), wide(&dir.to_string_lossy()));
-            let r = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), path.as_ptr(), null(), null(), SW_SHOWNORMAL) };
-            if (r as isize) <= 32 {
-                crate::log!("could not open {}", dir.display());
-            }
+            // Explorer can take its time, and every key pressed on this PC waits for this thread
+            // (the viewer's keyboard hook).
+            let dir = dir.clone();
+            std::thread::spawn(move || unsafe {
+                CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32);
+                let (verb, path) = (wide("explore"), wide(&dir.to_string_lossy()));
+                let r = ShellExecuteW(null_mut(), verb.as_ptr(), path.as_ptr(), null(), null(), SW_SHOWNORMAL);
+                if (r as isize) <= 32 {
+                    crate::log!("could not open {}", dir.display());
+                }
+                CoUninitialize();
+            });
         }
         PanelAction::Command(_, cmd, _) => unsafe {
             PostMessageW(parent, WM_COMMAND, *cmd as WPARAM, 0);

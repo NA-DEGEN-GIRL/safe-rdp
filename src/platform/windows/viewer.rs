@@ -29,7 +29,7 @@ use crate::util::{Error, Result, Secret, wide};
 use crate::viewer::{self as core, Connection, EndKind, Framebuffer, Next, OutQueue, Pull, ViewerOptions};
 use crate::{bail, log};
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::net::{Shutdown, TcpStream};
 use std::os::windows::ffi::OsStringExt;
@@ -97,7 +97,11 @@ const NOTICE_GAP: Duration = Duration::from_secs(1);
 const MAX_HOST_NAME: usize = 64;
 const MAX_HOST_TEXT: usize = 4096;
 /// Most files queued from one selection or drop.
-const MAX_BATCH: usize = 1000;
+const MAX_BATCH: u32 = 1000;
+/// Files that failed which a batch's toast names, each with its reason.
+const PROBLEMS_TOLD: usize = 3;
+/// The next file of a batch that the host sends has begun this soon after the one before.
+const NEXT_FILE: Duration = Duration::from_secs(1);
 /// How long the floating bar stays after being revealed.
 const BAR_HOLD_MS: u32 = 2000;
 /// How long the pointer has to stay at the top edge to reveal it. The remote screen has things
@@ -282,12 +286,92 @@ struct Transfers {
     queue: VecDeque<PathBuf>,
     uploading: bool,
     next_id: u32,
-    /// Sent files waiting for the host's `FileResult`.
-    sent: HashMap<u32, String>,
+    /// The file being sent, and sent ones waiting for the host's `FileResult`.
+    sent: BTreeMap<u32, String>,
     up: Option<Progress>,
     batch_done: usize,
     batch_total: usize,
     down: Option<Progress>,
+    uploads: Batch,
+    downloads: Batch,
+}
+
+impl Transfers {
+    /// Files are on their way, or the host has yet to say that it has them.
+    fn busy(&self) -> bool {
+        self.uploading || !self.sent.is_empty() || self.down.is_some()
+    }
+
+    /// The batches sent and received that are over, to be told of. `ended`: the session is, and
+    /// with it whatever was still on its way.
+    fn over(&mut self, ended: bool) -> [Option<Batch>; 2] {
+        if ended {
+            let queued = std::mem::take(&mut self.queue).into_iter().map(|p| file_name(&p));
+            for name in std::mem::take(&mut self.sent).into_values().chain(queued) {
+                self.uploads.failed(name, tr(Txt::Interrupted).to_string());
+            }
+            if let Some(p) = self.down.take() {
+                self.downloads.failed(p.name, tr(Txt::Interrupted).to_string());
+            }
+        }
+        let sent = ended || !self.uploading && self.sent.is_empty();
+        // The host does not say how many files it sends.
+        let received = ended || self.down.is_none() && self.downloads.at.is_some_and(|t| t.elapsed() >= NEXT_FILE);
+        [(sent, &mut self.uploads), (received, &mut self.downloads)].map(|(over, b)| (over && b.at.is_some()).then(|| std::mem::take(b)))
+    }
+}
+
+/// How the files fared that went one way together: told in one toast, as 300 dropped photos are
+/// not 300 pieces of news.
+#[derive(Default)]
+struct Batch {
+    done: usize,
+    /// The latest file that arrived, and where it is now.
+    last: (String, PathBuf),
+    failed: usize,
+    /// The first of those that did not (`PROBLEMS_TOLD`), and why.
+    problems: Vec<(String, String)>,
+    /// When it was clear what became of the latest one.
+    at: Option<Instant>,
+}
+
+impl Batch {
+    fn done(&mut self, name: String, place: PathBuf) {
+        self.done += 1;
+        self.last = (name, place);
+        self.at = Some(Instant::now());
+    }
+
+    fn failed(&mut self, name: String, why: String) {
+        self.failed += 1;
+        if self.problems.len() < PROBLEMS_TOLD {
+            self.problems.push((name, why));
+        }
+        self.at = Some(Instant::now());
+    }
+
+    /// The toast about files that were sent (`up`) or received: title and text.
+    fn summary(&self, up: bool) -> (Tone, String, String) {
+        let [one, many, some, not, saved] = if up {
+            [Txt::Sent, Txt::SentMany, Txt::SentSome, Txt::SendFailed, Txt::SavedOnHost]
+        } else {
+            [Txt::Received, Txt::ReceivedMany, Txt::ReceivedSome, Txt::ReceiveFailed, Txt::SavedTo]
+        };
+        let ((name, path), all) = (&self.last, self.done + self.failed);
+        match self.problems.as_slice() {
+            [] if all == 1 => (Tone::Success, trf(one, &[name]), trf(saved, &[&path.display()])),
+            [] => (Tone::Success, trf(many, &[&all]), trf(saved, &[&path.parent().unwrap_or(path).display()])),
+            [(name, why)] if all == 1 => (Tone::Error, trf(not, &[name]), why.clone()),
+            problems => {
+                let mut lines: Vec<String> = problems.iter().map(|(name, why)| format!("{name}: {why}")).collect();
+                if self.failed > lines.len() {
+                    lines.push(trf(Txt::AndMore, &[&(self.failed - lines.len())]));
+                }
+                let tone = if self.done == 0 { Tone::Error } else { Tone::Warning };
+                (tone, trf(some, &[&all, &self.done, &self.failed]), lines.join("\n"))
+            }
+        }
+    }
 }
 
 /// One authenticated connection and the threads serving it.
@@ -604,6 +688,8 @@ struct Ui {
     /// `last_notice` still needs a toast, and when the latest such toast appeared.
     notice_waiting: bool,
     notice_shown: Option<Instant>,
+    /// Asking whether to close while files are on their way (`close`).
+    asking: bool,
     /// Set once the window is going away; later events are ignored.
     closing: bool,
 }
@@ -729,6 +815,7 @@ fn run_window(target: &str, mut opts: ViewerOptions, psk: Secret<32>, alone: boo
         last_notice: None,
         notice_waiting: false,
         notice_shown: None,
+        asking: false,
         closing: false,
         opts,
     };
@@ -985,7 +1072,7 @@ impl Downloads {
                 self.active.insert(id, (inc, request));
                 self.progress(s);
             }
-            Err(e) => s.toast(Tone::Error, trf(Txt::ReceiveFailed, &[&name]), e.to_string(), None),
+            Err(e) => lock(&s.xfer).downloads.failed(name, e.to_string()),
         }
     }
 
@@ -995,7 +1082,7 @@ impl Downloads {
         if let Err(e) = inc.write(data) {
             let name = inc.name.clone();
             self.active.remove(&id);
-            s.toast(Tone::Error, trf(Txt::ReceiveFailed, &[&name]), e.to_string(), None);
+            lock(&s.xfer).downloads.failed(name, e.to_string());
         }
         self.progress(s);
     }
@@ -1007,15 +1094,9 @@ impl Downloads {
         match inc.finish(sha256) {
             Ok(path) => {
                 log!("received {}", printable(&path.display().to_string()));
-                let folder = path.parent().map(Path::to_path_buf);
-                s.toast(
-                    Tone::Success,
-                    trf(Txt::Received, &[&name]),
-                    trf(Txt::SavedTo, &[&path.display()]),
-                    folder.map(PanelAction::OpenFolder),
-                );
+                lock(&s.xfer).downloads.done(name, path);
             }
-            Err(e) => s.toast(Tone::Error, trf(Txt::ReceiveFailed, &[&name]), e.to_string(), None),
+            Err(e) => lock(&s.xfer).downloads.failed(name, e.to_string()),
         }
         self.progress(s);
     }
@@ -1028,18 +1109,23 @@ impl Downloads {
 }
 
 fn file_result(s: &Session, id: u32, ok: bool, message: String) {
-    let Some(name) = lock(&s.xfer).sent.remove(&id) else {
+    let mut x = lock(&s.xfer);
+    let Some(name) = x.sent.remove(&id) else {
         log!("file result for an unknown transfer {id}");
         return;
     };
     let message = host_text(&message, false);
     if ok {
         log!("sent {name}");
-        s.toast(Tone::Success, trf(Txt::Sent, &[&name]), trf(Txt::SavedOnHost, &[&message]), None);
+        x.uploads.done(name, message.into());
     } else {
         log!("host rejected {name}: {message}");
-        s.toast(Tone::Error, trf(Txt::SendFailed, &[&name]), message, None);
+        x.uploads.failed(name, message);
     }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
 }
 
 /// Queues files for upload, starting the uploader thread if needed.
@@ -1051,16 +1137,18 @@ fn queue_upload(s: &Arc<Session>, paths: Vec<PathBuf>) {
         x.uploading = true;
         let s = s.clone();
         let spawned = std::thread::Builder::new().name("upload".into()).spawn(move || uploader(&s));
-        if spawned.is_err() {
+        if let Err(e) = spawned {
             x.uploading = false;
-            x.queue.clear();
+            for path in std::mem::take(&mut x.queue) {
+                x.uploads.failed(file_name(&path), e.to_string());
+            }
         }
     }
 }
 
 fn uploader(s: &Session) {
     loop {
-        let (path, id) = {
+        let (path, id, name) = {
             let mut x = lock(&s.xfer);
             let Some(path) = x.queue.pop_front() else {
                 x.uploading = false;
@@ -1070,23 +1158,26 @@ fn uploader(s: &Session) {
                 return;
             };
             x.next_id = x.next_id.wrapping_add(1).max(1);
-            (path, x.next_id)
+            let (id, name) = (x.next_id, file_name(&path));
+            // Before anything goes out: a small file's `FileResult` comes at once.
+            x.sent.insert(id, name.clone());
+            (path, id, name)
         };
-        let shown = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string());
-        match send_file(s, &path, id) {
+        let sent = if path.is_dir() { Err(tr(Txt::FoldersNotSupported).into()) } else { send_file(s, &path, id) };
+        let mut x = lock(&s.xfer);
+        match sent {
             Ok(true) => {}
-            Ok(false) => {
-                let mut x = lock(&s.xfer);
-                x.queue.clear();
-                x.uploading = false;
-                x.up = None;
-                drop(x);
-                s.toast(Tone::Warning, trf(Txt::SendFailed, &[&shown]), tr(Txt::Interrupted).to_string(), None);
-                return;
+            // The session has ended, which tells of its files (`Transfers::over`).
+            Ok(false) => return,
+            Err(e) => {
+                let e = e.to_string();
+                let why = e.strip_prefix(&format!("{}: ", path.display())).unwrap_or(&e);
+                if x.sent.remove(&id).is_some() {
+                    x.uploads.failed(name, why.to_string());
+                }
             }
-            Err(e) => s.toast(Tone::Error, trf(Txt::SendFailed, &[&shown]), e.to_string(), None),
         }
-        lock(&s.xfer).batch_done += 1;
+        x.batch_done += 1;
     }
 }
 
@@ -1095,16 +1186,8 @@ fn send_file(s: &Session, path: &Path, id: u32) -> Result<bool> {
     let mut f = files::Outgoing::open(path, id)?;
     let (name, size) = (f.name.clone(), f.size);
     lock(&s.xfer).up = Some(Progress { name: name.clone(), done: 0, total: size });
-    if !s.out.send_bulk(ClientMsg::FileBegin { id, size, name: name.clone() }) {
+    if !s.out.send_bulk(ClientMsg::FileBegin { id, size, name }) {
         return Ok(false);
-    }
-    // Registered before the data goes out, so a fast FileResult finds it.
-    {
-        let mut x = lock(&s.xfer);
-        if x.sent.len() >= 1024 {
-            x.sent.clear();
-        }
-        x.sent.insert(id, name);
     }
     let mut buf = Vec::new();
     let r = (|| -> Result<bool> {
@@ -1123,8 +1206,7 @@ fn send_file(s: &Session, path: &Path, id: u32) -> Result<bool> {
         Ok(true) => Ok(s.out.send_bulk(ClientMsg::FileEnd { id, sha256: f.finish() })),
         Ok(false) => Ok(false),
         Err(e) => {
-            // Make the host discard what it has (the checksum cannot match), quietly.
-            lock(&s.xfer).sent.remove(&id);
+            // Make the host discard what it has (the checksum cannot match).
             s.out.send_bulk(ClientMsg::FileEnd { id, sha256: [0; 32] });
             Err(e)
         }
@@ -1380,8 +1462,11 @@ impl Ui {
         }
         let session = APP.get().unwrap().session();
         let reconnected = session.as_ref().is_some_and(|s| s.reconnected);
-        let unnamed = session.is_some_and(|s| s.flags & F_INSTANCE != 0 && s.pulse.rtt_ms().is_none());
+        let unnamed = session.as_ref().is_some_and(|s| s.flags & F_INSTANCE != 0 && s.pulse.rtt_ms().is_none());
         self.drop_session();
+        if let Some(s) = session {
+            self.tell_transfers(&s, true);
+        }
         log!("connection to {} lost: {reason}", self.host);
         let reason = reason_text(kind, &reason);
         if !core::should_reconnect(kind, lifetime, reconnected, since_notice) {
@@ -1736,20 +1821,20 @@ impl Ui {
             self.toasts.show(Tone::Warning, &trf(Txt::SettingRefused, &[&tr(Txt::SendFiles)]), "", None);
             return;
         }
-        let (dirs, files): (Vec<PathBuf>, Vec<PathBuf>) = paths.into_iter().take(MAX_BATCH).partition(|p| p.is_dir());
-        if !dirs.is_empty() {
-            let names: Vec<String> = dirs
-                .iter()
-                .take(3)
-                .map(|d| d.file_name().map_or_else(|| d.display().to_string(), |n| n.to_string_lossy().into_owned()))
-                .collect();
-            self.toasts.show(Tone::Warning, tr(Txt::FoldersNotSupported), &names.join(", "), None);
-        }
-        if !files.is_empty() {
-            log!("sending {} file(s)", files.len());
-            queue_upload(&s, files);
-        }
+        log!("sending {} file(s)", paths.len());
+        queue_upload(&s, paths);
         self.refresh_bar();
+    }
+
+    /// Says what became of files sent and received, a toast for each batch that is over.
+    fn tell_transfers(&mut self, s: &Session, ended: bool) {
+        let over = lock(&s.xfer).over(ended);
+        for (batch, up) in over.into_iter().zip([true, false]) {
+            let Some(b) = batch else { continue };
+            let (tone, title, text) = b.summary(up);
+            let folder = b.last.1.parent().filter(|_| !up && b.done > 0).map(Path::to_path_buf);
+            self.toasts.show(tone, &title, &text, folder.map(PanelAction::OpenFolder));
+        }
     }
 
     /// Periodic work: statistics, the reconnect countdown, the bar.
@@ -1763,6 +1848,7 @@ impl Ui {
             if let Some((fps, mbps)) = self.meter.update(Instant::now(), frames, bytes) {
                 (self.fps, self.mbps) = (fps, mbps);
             }
+            self.tell_transfers(&s, false);
         }
         self.refresh_overlay();
         self.show_notice();
@@ -1987,18 +2073,28 @@ fn follow_up(hwnd: HWND, after: After) {
         After::OpenMenu(bar) => bar.open_menu(),
         After::ChooseFiles => {
             let host = with_ui(|ui| ui.host.clone()).unwrap_or_default();
-            match choose_files(hwnd, &host) {
-                Ok(paths) if !paths.is_empty() => {
-                    with_ui(|ui| ui.send_files(paths));
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    with_ui(|ui| ui.toasts.show(Tone::Warning, &e.to_string(), "", None));
-                }
+            // The dialog reads folders on this thread, also from the network: until it is closed,
+            // no key pressed on this PC waits for that.
+            let app = APP.get().unwrap();
+            let hooked = app.hook_active.load(Ordering::SeqCst);
+            unhook_keyboard(app);
+            let chosen = choose_files(hwnd, &host);
+            if hooked {
+                hook_keyboard(app);
             }
+            send_chosen(chosen);
         }
-        After::Quit => quit(hwnd),
+        After::Quit => close(hwnd),
     }
+}
+
+/// Sends the files that were picked in the dialog or dropped on the window.
+fn send_chosen(paths: Result<Vec<PathBuf>>) {
+    with_ui(|ui| match paths {
+        Ok(paths) if paths.is_empty() => {}
+        Ok(paths) => ui.send_files(paths),
+        Err(e) => ui.toasts.show(Tone::Warning, &e.to_string(), "", None),
+    });
 }
 
 /// Brings the window up, once: with the first picture, or without one after `SHOW_AFTER_MS`.
@@ -2028,6 +2124,21 @@ fn first_connected(hwnd: HWND, w: usize, h: usize) {
     if !hook_keyboard(app) {
         log!("warning: keyboard hook unavailable; system shortcuts stay local");
     }
+}
+
+/// The user wants to close the viewer: asks first while files are on their way.
+fn close(hwnd: HWND) {
+    if APP.get().unwrap().session().is_some_and(|s| lock(&s.xfer).busy()) {
+        // (Asked for again while the question is up, from the taskbar, say: one is enough.)
+        let Some(host) = with_ui(|ui| (!std::mem::replace(&mut ui.asking, true)).then(|| ui.host.clone())).flatten() else { return };
+        let (text, title) = (wide(&trf(Txt::StillTransferring, &[&host])), wide("safe-rdp"));
+        let sure = unsafe { MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_ICONWARNING | MB_YESNO | MB_DEFBUTTON2) } == IDYES;
+        with_ui(|ui| ui.asking = false);
+        if !sure {
+            return;
+        }
+    }
+    quit(hwnd);
 }
 
 /// Ends the viewer: stops the session and closes the window.
@@ -2094,11 +2205,15 @@ fn parse_multi_select(buf: &[u16]) -> Vec<PathBuf> {
     }
 }
 
-fn dropped_files(hdrop: HDROP) -> Vec<PathBuf> {
+fn dropped_files(hdrop: HDROP) -> Result<Vec<PathBuf>> {
     let mut paths = Vec::new();
     unsafe {
         let n = DragQueryFileW(hdrop, u32::MAX, null_mut(), 0);
-        for i in 0..n.min(MAX_BATCH as u32) {
+        if n > MAX_BATCH {
+            DragFinish(hdrop);
+            bail!("{}", tr(Txt::TooManyFiles));
+        }
+        for i in 0..n {
             let len = DragQueryFileW(hdrop, i, null_mut(), 0);
             if len == 0 {
                 continue;
@@ -2109,7 +2224,7 @@ fn dropped_files(hdrop: HDROP) -> Vec<PathBuf> {
         }
         DragFinish(hdrop);
     }
-    paths
+    Ok(paths)
 }
 
 // ---------------------------------------------------------------------------------------
@@ -3335,10 +3450,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 0
             }
             WM_DROPFILES => {
-                let paths = dropped_files(wp as HDROP);
-                if !paths.is_empty() {
-                    with_ui(|ui| ui.send_files(paths));
-                }
+                send_chosen(dropped_files(wp as HDROP));
                 0
             }
             WM_APP_CURSOR => {
@@ -3354,7 +3466,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 1
             }
             WM_CLOSE => {
-                quit(hwnd);
+                close(hwnd);
                 0
             }
             WM_ACTIVATE => {
@@ -3644,6 +3756,62 @@ mod tests {
         assert!(loopback_session(F_FILES, false).0.files_allowed());
         assert!(!loopback_session(F_FILES, true).0.files_allowed());
         assert!(!loopback_session(0, false).0.files_allowed());
+    }
+
+    #[test]
+    fn files_that_went_together_are_one_piece_of_news() {
+        let at = |name: &str| PathBuf::from("C:\\Users\\x\\Downloads\\safe-rdp").join(name);
+        let mut b = Batch::default();
+        b.done("a.txt".into(), at("a (1).txt"));
+        assert_eq!(b.summary(true), (Tone::Success, trf(Txt::Sent, &[&"a.txt"]), trf(Txt::SavedOnHost, &[&at("a (1).txt").display()])));
+        assert_eq!(b.summary(false).1, trf(Txt::Received, &[&"a.txt"]));
+        // Several: how many, and the folder they are all in.
+        b.done("b.txt".into(), at("b.txt"));
+        let folder = "C:\\Users\\x\\Downloads\\safe-rdp";
+        assert_eq!(b.summary(false), (Tone::Success, trf(Txt::ReceivedMany, &[&2]), trf(Txt::SavedTo, &[&folder])));
+        // Some failed: the first few by name, all of them in the count.
+        for n in 1..=5 {
+            b.failed(format!("{n}.bin"), "disk full".into());
+        }
+        let (tone, title, text) = b.summary(true);
+        assert_eq!((tone, title), (Tone::Warning, trf(Txt::SentSome, &[&7, &2, &5])));
+        assert_eq!(text, format!("1.bin: disk full\n2.bin: disk full\n3.bin: disk full\n{}", trf(Txt::AndMore, &[&2])));
+        let mut b = Batch::default();
+        b.failed("c".into(), "no".into());
+        assert_eq!(b.summary(false), (Tone::Error, trf(Txt::ReceiveFailed, &[&"c"]), "no".into()));
+        b.failed("d".into(), "no".into());
+        assert_eq!(b.summary(false).0, Tone::Error, "none of them arrived");
+    }
+
+    #[test]
+    fn a_batch_is_over_once_nothing_of_it_is_on_its_way() {
+        let mut x = Transfers::default();
+        let none = |over: [Option<Batch>; 2]| over.iter().all(Option::is_none);
+        assert!(!x.busy() && none(x.over(false)) && none(x.over(true)));
+        x.uploading = true;
+        x.uploads.done("a".into(), "/home/x/a".into());
+        assert!(x.busy() && none(x.over(false)), "the next one is being opened");
+        x.sent.insert(2, "b".into());
+        x.uploading = false;
+        assert!(x.busy() && none(x.over(false)), "the host has yet to confirm the last one");
+        x.sent.remove(&2);
+        x.uploads.failed("b".into(), "no".into());
+        assert!(!x.busy());
+        assert!(matches!(x.over(false), [Some(b), None] if (b.done, b.failed) == (1, 1)));
+        assert!(none(x.over(false)), "told once");
+        // Received ones: the host may be about to send another.
+        x.downloads.done("c".into(), "C:\\c".into());
+        assert!(none(x.over(false)));
+        x.downloads.at = Instant::now().checked_sub(NEXT_FILE);
+        assert!(matches!(x.over(false), [None, Some(b)] if b.done == 1));
+        // The session ends: what was under way is told as lost, in its order.
+        x.uploading = true;
+        x.queue.extend([PathBuf::from("C:\\f"), PathBuf::from("C:\\g")]);
+        x.sent.extend([(4, "e".into()), (3, "d".into())]);
+        x.down = Some(Progress { name: "h".into(), done: 1, total: 2 });
+        let [Some(up), Some(down)] = x.over(true) else { panic!() };
+        assert_eq!(up.problems.iter().map(|p| p.0.as_str()).collect::<Vec<_>>(), ["d", "e", "f"]);
+        assert_eq!((up.failed, down.problems[0].0.as_str()), (4, "h"));
     }
 
     #[test]
@@ -4603,11 +4771,14 @@ mod tests {
                             send(&ServerMsg::State { key, value });
                         }
                         ClientMsg::FilePull => {
-                            let data = b"Hello from the fake host.\r\n".repeat(40);
-                            let sha256 = crate::crypto::sha256(&[&data]);
-                            send(&ServerMsg::FileBegin { id: 7, size: data.len() as u64, name: "notes from host.txt".into() });
-                            send(&ServerMsg::FileData { id: 7, data: &data });
-                            send(&ServerMsg::FileEnd { id: 7, sha256 });
+                            // SRDP_FAKE_PULL=<n>: as many files are copied there.
+                            for id in 1..=env_num("SRDP_FAKE_PULL").unwrap_or(1) as u32 {
+                                let data = b"Hello from the fake host.\r\n".repeat(40);
+                                let sha256 = crate::crypto::sha256(&[&data]);
+                                send(&ServerMsg::FileBegin { id, size: data.len() as u64, name: format!("notes {id} from host.txt") });
+                                send(&ServerMsg::FileData { id, data: &data });
+                                send(&ServerMsg::FileEnd { id, sha256 });
+                            }
                         }
                         ClientMsg::FileBegin { id, name, .. } => {
                             uploads.insert(id, (name, 0));
@@ -4624,11 +4795,9 @@ mod tests {
                         ClientMsg::FileEnd { id, .. } => {
                             if let Some((name, n)) = uploads.remove(&id) {
                                 eprintln!("fake host: received {name} ({n} bytes)");
-                                send(&ServerMsg::FileResult {
-                                    id,
-                                    ok: true,
-                                    message: format!("C:\\Users\\host\\Downloads\\safe-rdp\\{name}"),
-                                });
+                                let ok = !name.contains("unwanted");
+                                let place = format!("C:\\Users\\host\\Downloads\\safe-rdp\\{name}");
+                                send(&ServerMsg::FileResult { id, ok, message: if ok { place } else { "the disk is full".into() } });
                             }
                         }
                         ClientMsg::Key { .. } | ClientMsg::Text(_) | ClientMsg::MouseButton { .. } | ClientMsg::Instance(_) => {
