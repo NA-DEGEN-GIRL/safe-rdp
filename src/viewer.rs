@@ -694,14 +694,14 @@ impl TileDecoder {
             self.since = None;
         }
         let shown = hdr.last || since.elapsed() >= PART_AFTER || self.drawn.len() > MAX_DRAWN;
-        if shown && !self.show(fb, live, resized) {
+        if shown && !self.show(fb, live, resized)? {
             return Ok(None);
         }
         Ok(Some(Update { frame: hdr.frame, last: hdr.last, shown }))
     }
 
     /// Copies what was drawn into `fb`; false if it is not `live`.
-    fn show(&mut self, fb: &FrameLock<Framebuffer>, live: impl Fn() -> bool, resized: impl FnOnce(&Framebuffer)) -> bool {
+    fn show(&mut self, fb: &FrameLock<Framebuffer>, live: impl Fn() -> bool, resized: impl FnOnce(&Framebuffer)) -> Result<bool> {
         let reader = || fb.reader().unwrap_or_else(PoisonError::into_inner);
         let mut parts = Vec::new();
         self.drawn.iter().for_each(|r| add_part(&mut parts, *r));
@@ -709,7 +709,7 @@ impl TileDecoder {
         loop {
             let mut fb = reader();
             if !live() {
-                return false;
+                return Ok(false);
             }
             if (fb.w, fb.h) != (self.w, self.h) {
                 break;
@@ -717,29 +717,39 @@ impl TileDecoder {
             if copy_rects(self.back.as_slice(), fb.px.as_mut_slice(), self.w, &self.drawn, &mut at, COPY_BYTES) {
                 fb.note(&parts);
                 self.drawn.clear();
-                return true;
+                return Ok(true);
             }
         }
-        // A new size: the new buffer (up to 256 MiB) is allocated, page-locked and filled, and
-        // the old one wiped, outside the lock. Under it they are only swapped.
-        let mut px = LockedBuf::new(self.w * self.h * 4);
-        px.as_mut_slice().copy_from_slice(self.back.as_slice());
+        // A new size: this copy becomes the framebuffer. Only then, with the old one wiped and
+        // freed, is another allocated, page-locked and filled: a screen is up to 256 MiB, and
+        // three of them are never held. Under the lock buffers are only swapped.
+        let whole = [Rect { x: 0, y: 0, w: self.w, h: self.h }];
+        self.drawn.clear();
         let old = {
             let mut fb = reader();
             if !live() {
-                return false;
+                return Ok(false);
             }
-            let old = std::mem::replace(&mut fb.px, px);
+            let old = std::mem::replace(&mut fb.px, std::mem::replace(&mut self.back, LockedBuf::new(0)));
             (fb.w, fb.h) = (self.w, self.h);
             fb.dirty = None;
-            fb.note(&[Rect { x: 0, y: 0, w: self.w, h: self.h }]);
+            fb.note(&whole);
             fb.resized = true;
             resized(&fb);
             old
         };
         drop(old);
-        self.drawn.clear();
-        true
+        self.back = LockedBuf::new(self.w * self.h * 4);
+        at = (0, 0);
+        loop {
+            let fb = reader();
+            if (fb.w, fb.h) != (self.w, self.h) {
+                bail!("the picture was cleared");
+            }
+            if copy_rects(fb.px.as_slice(), self.back.as_mut_slice(), self.w, &whole, &mut at, COPY_BYTES) {
+                return Ok(true);
+            }
+        }
     }
 }
 
