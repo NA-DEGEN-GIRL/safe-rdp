@@ -178,6 +178,7 @@ impl Renderer {
 
     fn run(&self, screen: &Screen) -> Result<()> {
         let mut gl = Gl::new()?;
+        let mut again = false;
         loop {
             let (command, stop) = {
                 let mut s = lock(&self.state);
@@ -209,7 +210,11 @@ impl Renderer {
                 return Ok(());
             }
             if gl.surface.is_some() {
-                gl.draw(screen);
+                // Once more after the surface was resized; not for ever, should the sizes differ.
+                again = !gl.draw(screen) && !again;
+                if again {
+                    self.redraw();
+                }
             }
         }
     }
@@ -225,15 +230,18 @@ void main() {
 }
 \0";
 
-/// `u_bgra`: the screen texture holds BGRA bytes uploaded as RGBA; the pointer's is RGBA.
+/// `u_bgra`: the screen texture holds BGRA bytes uploaded as RGBA; the pointer's is RGBA. The
+/// place in the texture is `highp`: half the precision does not tell the pixels of a 4K screen
+/// apart. Shrunk, the picture is taken from between the mipmap that fits and the next larger one,
+/// which keeps small text sharper.
 const FRAGMENT: &str = "#version 300 es
 precision mediump float;
 uniform sampler2D u_tex;
 uniform int u_bgra;
-in vec2 v_uv;
+in highp vec2 v_uv;
 out vec4 o;
 void main() {
-    vec4 c = texture(u_tex, v_uv);
+    vec4 c = texture(u_tex, v_uv, -0.5);
     o = u_bgra == 1 ? vec4(c.b, c.g, c.r, 1.0) : c;
 }
 \0";
@@ -314,6 +322,9 @@ impl Gl {
                 crate::bail!("eglMakeCurrent failed ({:#x})", eglGetError());
             }
             self.surface = Some((s, window));
+            // Swapping does not wait for the display: it is drawn to only when something changed,
+            // and a picture drawn before the last one was shown takes its place.
+            eglSwapInterval(self.display, 0);
             if self.program == 0 {
                 self.program = program()?;
                 self.u_rect = glGetUniformLocation(self.program, c"u_rect".as_ptr());
@@ -413,40 +424,37 @@ impl Gl {
         self.drop_context();
     }
 
-    fn draw(&mut self, screen: &Screen) {
-        let Some((surface, _)) = self.surface else { return };
-        let (mut sw, mut sh) = (0, 0);
+    /// Draws the picture. The surface has the size the app was told (`View`); after a change the
+    /// pictures get it only with the next swap, and Android stretches the one drawn until then.
+    /// False if this was such a one.
+    fn draw(&mut self, screen: &Screen) -> bool {
+        let Some((surface, _)) = self.surface else { return true };
+        let (mut w, mut h) = (0, 0);
         unsafe {
-            eglQuerySurface(self.display, surface, EGL_WIDTH, &mut sw);
-            eglQuerySurface(self.display, surface, EGL_HEIGHT, &mut sh);
-            if sw <= 0 || sh <= 0 {
-                return;
+            eglQuerySurface(self.display, surface, EGL_WIDTH, &mut w);
+            eglQuerySurface(self.display, surface, EGL_HEIGHT, &mut h);
+            if w <= 0 || h <= 0 {
+                return true;
             }
-            glViewport(0, 0, sw, sh);
+            glViewport(0, 0, w, h);
             glClearColor(0.0, 0.0, 0.0, 1.0);
             glClear(GL_COLOR_BUFFER_BIT);
         }
-        let view = {
-            let mut v = lock(&screen.view);
-            if (v.sw, v.sh) != (sw as f32, sh as f32) {
-                v.set_surface(sw as f32, sh as f32);
-            }
-            v.clone()
-        };
+        let view = lock(&screen.view).clone();
         if self.upload(screen, view.scale()) {
-            let (l, t, w, h) = view.rect();
-            self.quad(self.tex, true, (l, t, w, h), (sw as f32, sh as f32));
+            self.quad(self.tex, true, view.rect(), (view.sw, view.sh));
             let p = lock(&screen.pointer);
             let (shape, at, drawn) = (p.shape, p.at, p.drawn);
             drop(p);
             if drawn {
-                self.draw_pointer(shape, view.to_surface(at.0 + 0.5, at.1 + 0.5), screen.density, (sw as f32, sh as f32));
+                self.draw_pointer(shape, view.to_surface(at.0 + 0.5, at.1 + 0.5), screen.density, (view.sw, view.sh));
             }
         } else {
             // The framebuffer was wiped: the texture's copy goes too.
             unsafe { self.wipe_texture() };
         }
         unsafe { eglSwapBuffers(self.display, surface) };
+        (view.sw, view.sh) == (w as f32, h as f32)
     }
 
     /// Brings the texture up to date with the framebuffer; false if there is nothing to show.
@@ -541,8 +549,8 @@ impl Gl {
             }
         }
         let Some((_, s)) = &self.pointer else { return };
-        // About 20 dp tall, in whole multiples of the sprite's pixels.
-        let k = (density * 20.0 / s.h as f32).round().max(1.0);
+        // About a dp for each pixel of the sprite, in whole pixels of the surface.
+        let k = density.round().max(1.0);
         let rect = (x - s.hot.0 as f32 * k, y - s.hot.1 as f32 * k, s.w as f32 * k, s.h as f32 * k);
         unsafe {
             glEnable(GL_BLEND);

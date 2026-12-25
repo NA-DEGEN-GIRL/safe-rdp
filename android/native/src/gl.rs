@@ -39,6 +39,7 @@ unsafe extern "C" {
     pub fn eglCreateWindowSurface(d: EGLDisplay, c: EGLConfig, win: *mut ANativeWindow, attrs: *const i32) -> EGLSurface;
     pub fn eglDestroySurface(d: EGLDisplay, s: EGLSurface) -> u32;
     pub fn eglMakeCurrent(d: EGLDisplay, draw: EGLSurface, read: EGLSurface, ctx: EGLContext) -> u32;
+    pub fn eglSwapInterval(d: EGLDisplay, interval: i32) -> u32;
     pub fn eglSwapBuffers(d: EGLDisplay, s: EGLSurface) -> u32;
     pub fn eglQuerySurface(d: EGLDisplay, s: EGLSurface, attr: i32, value: *mut i32) -> u32;
     pub fn eglGetError() -> i32;
