@@ -190,15 +190,59 @@ pub(crate) struct Notes {
     pub(crate) progress: Option<String>,
     /// A short message, until the time given.
     pub(crate) toast: Option<(String, Instant)>,
+    /// The files told of in the latest message about any: those received and those sent.
+    batches: [Batch; 2],
+    /// That message shows until then.
+    batches_until: Option<Instant>,
 }
 
 impl Notes {
+    /// Shows how far a transfer is (none is going on: `None`). Files that come after the message
+    /// about others is gone are not told of together with those.
+    fn transfer(&mut self, p: Option<String>, now: Instant) {
+        if self.progress.is_none() && self.batches_until.is_some_and(|t| t <= now) {
+            (self.batches, self.batches_until) = Default::default();
+        }
+        self.progress = p;
+    }
+
     pub(crate) fn current(&self, now: Instant) -> Option<&str> {
         fn live(n: &Option<(String, Instant)>, now: Instant) -> Option<&str> {
             n.as_ref().filter(|(_, until)| now < *until).map(|(t, _)| t.as_str())
         }
         let link = self.link.as_deref().or(self.quiet.as_deref());
         link.or(live(&self.ask, now)).or(self.progress.as_deref()).or(live(&self.toast, now)).or(self.blocked.then_some(SCREEN_BLOCKED))
+    }
+}
+
+/// How the files fared that went one way together: told in one message, so that the news of one
+/// that failed is not covered by that of the next.
+#[derive(Default)]
+struct Batch {
+    done: usize,
+    failed: usize,
+    /// What there was to say of the first that failed.
+    problem: String,
+}
+
+impl Batch {
+    /// Counts a file that went as `text` says; returns what to show.
+    fn add(&mut self, sent: bool, ok: bool, text: &str) -> String {
+        if ok {
+            self.done += 1;
+        } else {
+            if self.failed == 0 {
+                self.problem = text.into();
+            }
+            self.failed += 1;
+        }
+        match (self.done, self.failed) {
+            (1, 0) | (0, 1) => text.into(),
+            (done, 0) => format!("{text} and {} more", done - 1),
+            (done, failed) => {
+                format!("{} ({done} of {} files {})", self.problem, done + failed, if sent { "sent" } else { "received" })
+            }
+        }
     }
 }
 
@@ -338,6 +382,17 @@ impl Shared {
         self.notes(|n| n.toast = Some((text, Instant::now() + TOAST)));
     }
 
+    /// Says how a file `sent` or received fared (and logs it), together with those before it.
+    fn fared(&self, sent: bool, ok: bool, text: String) {
+        let text = printable(&text);
+        log!("{text}");
+        self.notes(|n| {
+            let until = Instant::now() + TOAST;
+            n.toast = Some((n.batches[sent as usize].add(sent, ok, &text), until));
+            n.batches_until = Some(until);
+        });
+    }
+
     /// The framebuffer, locked on the window thread (`FrameLock`).
     pub(crate) fn ui_fb(&self) -> MutexGuard<'_, Framebuffer> {
         self.fb.ui().unwrap()
@@ -438,7 +493,7 @@ impl Downloads {
                 self.active.insert(id, inc);
                 self.progress(shared);
             }
-            Err(e) => shared.toast(format!("cannot receive {shown}: {e}")),
+            Err(e) => shared.fared(false, false, format!("cannot receive {shown}: {e}")),
         }
     }
 
@@ -448,7 +503,7 @@ impl Downloads {
         if let Err(e) = inc.write(data) {
             let name = printable(&inc.name);
             self.active.remove(&id);
-            shared.toast(format!("cannot receive {name}: {e}"));
+            shared.fared(false, false, format!("cannot receive {name}: {e}"));
         }
         self.progress(shared);
     }
@@ -457,8 +512,8 @@ impl Downloads {
         let Some(inc) = self.active.remove(&id) else { return };
         let name = printable(&inc.name);
         match inc.finish(sha256) {
-            Ok(path) => shared.toast(format!("received {}", printable(&path.display().to_string()))),
-            Err(e) => shared.toast(format!("cannot receive {name}: {e}")),
+            Ok(path) => shared.fared(false, true, format!("received {}", path.display())),
+            Err(e) => shared.fared(false, false, format!("cannot receive {name}: {e}")),
         }
         // Counted from here: the disk may have taken long to have it for good.
         shared.pull.lock().unwrap().progress(shared.ms());
@@ -467,14 +522,13 @@ impl Downloads {
 
     pub(crate) fn progress(&self, shared: &Shared) {
         let p = self.active.values().next().map(|i| format!("receiving {} ({} %)", printable(&i.name), core::percent(i.received(), i.size)));
-        shared.notes(|n| n.progress = p);
+        shared.notes(|n| n.transfer(p, Instant::now()));
     }
-}
 
-impl Drop for Downloads {
-    fn drop(&mut self) {
-        if !self.active.is_empty() {
-            log!("{} unfinished file(s) from the host discarded", self.active.len());
+    /// The connection is over: what is not complete by now will not be.
+    pub(crate) fn over(self, shared: &Shared) {
+        for f in self.active.values() {
+            shared.fared(false, false, format!("cannot receive {}: the connection was lost", printable(&f.name)));
         }
     }
 }
@@ -501,6 +555,7 @@ fn save_files(shared: &Shared, out: &OutQueue, files: &Backlog<Arrived>) {
             Arrived::End { id, sha256 } => downloads.end(shared, id, &sha256),
         }
     }
+    downloads.over(shared);
 }
 
 /// Reads the host's messages until the connection ends.
@@ -579,11 +634,8 @@ pub(crate) fn file_result(shared: &Shared, id: u32, ok: bool, message: &str) {
         return;
     };
     let message = printable(message);
-    if ok {
-        shared.toast(format!("sent {name} ({message})"));
-    } else {
-        shared.toast(format!("the host did not take {name}: {message}"));
-    }
+    let text = if ok { format!("sent {name} ({message})") } else { format!("the host did not take {name}: {message}") };
+    shared.fared(true, ok, text);
 }
 
 /// Queues dropped files for the host, starting the uploader thread if needed.
@@ -621,19 +673,23 @@ pub(crate) fn uploader(shared: &Shared) {
             Some(out) => send_file(shared, &out, &path, id),
             None => Ok(false),
         };
-        shared.notes(|n| n.progress = None);
+        shared.notes(|n| n.transfer(None, Instant::now()));
         match r {
             Ok(true) => {}
             Ok(false) => {
-                shared.uploads.lock().unwrap().queue.clear();
-                shared.toast(format!("cannot send {shown}: the connection was lost"));
+                // What waits is not sent either.
+                let left = std::mem::take(&mut shared.uploads.lock().unwrap().queue);
+                for name in std::iter::once(shown).chain(left.iter().map(|p| printable(&files::name_of(p)))) {
+                    shared.fared(true, false, format!("cannot send {name}: the connection was lost"));
+                }
             }
-            Err(e) => shared.toast(format!("cannot send {shown}: {e}")),
+            Err(e) => shared.fared(true, false, format!("cannot send {shown}: {e}")),
         }
     }
 }
 
-/// Sends one file in bulk messages on `out`. Ok(false): that connection ended meanwhile.
+/// Sends one file in bulk messages on `out`. Ok(false): that connection ended meanwhile, and the
+/// file is not among those `connection` tells of then (`Uploads::sent`).
 pub(crate) fn send_file(shared: &Shared, out: &OutQueue, path: &Path, id: u32) -> Result<bool> {
     let mut f = files::Outgoing::open(path, id)?;
     let (name, size) = (printable(&f.name), f.size);
@@ -655,24 +711,23 @@ pub(crate) fn send_file(shared: &Shared, out: &OutQueue, path: &Path, id: u32) -
                 return Ok(false);
             }
             let p = format!("sending {name} ({} %)", core::percent(f.sent(), size));
-            shared.notes(|n| n.progress = Some(p));
+            shared.notes(|n| n.transfer(Some(p), Instant::now()));
         }
         Ok(true)
     })();
     crate::util::wipe(&mut buf);
-    match r {
-        Ok(true) => Ok(out.send_bulk(ClientMsg::FileEnd { id, sha256: f.finish() })),
-        Ok(false) => {
-            shared.uploads.lock().unwrap().sent.remove(&id);
-            Ok(false)
-        }
-        Err(e) => {
-            // Make the host discard what it has (the checksum cannot match), quietly.
-            shared.uploads.lock().unwrap().sent.remove(&id);
-            out.send_bulk(ClientMsg::FileEnd { id, sha256: [0; 32] });
-            Err(e)
-        }
+    if matches!(r, Ok(true)) && out.send_bulk(ClientMsg::FileEnd { id, sha256: f.finish() }) {
+        return Ok(true);
     }
+    // Whoever takes it out of there tells of it: here, or `connection` when that has ended.
+    if shared.uploads.lock().unwrap().sent.remove(&id).is_none() {
+        return Ok(true);
+    }
+    if r.is_err() {
+        // Make the host discard what it has (the checksum cannot match), quietly.
+        out.send_bulk(ClientMsg::FileEnd { id, sha256: [0; 32] });
+    }
+    r.map(|_| false)
 }
 
 /// One connection, until it ends: how and why.
@@ -755,9 +810,15 @@ pub(crate) fn connection(shared: &Shared, conn: Connection, clip: Option<&Clipbo
         let _ = h.join();
     }
     shared.uninstall();
-    shared.notes(|n| (n.progress, n.quiet, n.blocked) = (None, None, false));
+    shared.notes(|n| {
+        n.transfer(None, Instant::now());
+        (n.quiet, n.blocked) = (None, false);
+    });
     // What this connection's host was asked or told ends with it.
-    shared.uploads.lock().unwrap().sent.clear();
+    let sent = std::mem::take(&mut shared.uploads.lock().unwrap().sent);
+    for name in sent.into_values() {
+        shared.fared(true, false, format!("{name} may not have arrived: the connection was lost"));
+    }
     *shared.pull.lock().unwrap() = core::Pull::default();
     match r {
         Ok(()) => (EndKind::Closed, "the host closed the connection".into()),
@@ -837,7 +898,52 @@ pub(crate) fn control(shared: &Shared, target: &str, psk: &Secret<32>, mut conn:
             }
         };
         log!("reconnected");
-        shared.notes(|n| n.link = None);
+        shared.notes(|n| {
+            n.link = None;
+            // What was said meanwhile, as of files lost with the connection, shows from now on.
+            if let Some((_, until)) = n.toast.as_mut().filter(|t| t.1 > since) {
+                *until = Instant::now() + TOAST;
+            }
+        });
         reconnected = true;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn files_that_go_together_are_told_of_together() {
+        let mut b = Batch::default();
+        assert_eq!(b.add(false, true, "received /d/a"), "received /d/a");
+        assert_eq!(b.add(false, true, "received /d/b"), "received /d/b and 1 more");
+        // One that failed is not covered by those after it.
+        assert_eq!(b.add(false, false, "cannot receive c: disk full"), "cannot receive c: disk full (2 of 3 files received)");
+        assert_eq!(b.add(false, false, "cannot receive d: gone"), "cannot receive c: disk full (2 of 4 files received)");
+        assert_eq!(b.add(false, true, "received /d/e"), "cannot receive c: disk full (3 of 5 files received)");
+        assert_eq!(Batch::default().add(true, false, "cannot send a: gone"), "cannot send a: gone");
+    }
+
+    #[test]
+    fn files_are_told_of_together_while_the_message_shows() {
+        let t = Instant::now();
+        let mut n = Notes::default();
+        let told = |n: &mut Notes, at: Instant| {
+            n.batches_until = Some(at + TOAST);
+            n.batches[1].add(true, true, "sent x")
+        };
+        n.transfer(Some("sending a".into()), t);
+        // A large file takes longer than the message about the one before it shows.
+        assert_eq!(told(&mut n, t), "sent x");
+        n.transfer(Some("sending b".into()), t + TOAST * 9);
+        n.transfer(None, t + TOAST * 9);
+        assert_eq!(told(&mut n, t + TOAST * 9), "sent x and 1 more");
+        n.transfer(Some("sending c".into()), t + TOAST * 9 + TOAST / 2);
+        n.transfer(None, t + TOAST * 9 + TOAST / 2);
+        assert_eq!(told(&mut n, t + TOAST * 9 + TOAST / 2), "sent x and 2 more");
+        // Files sent later are news of their own.
+        n.transfer(Some("sending d".into()), t + TOAST * 11);
+        assert_eq!(told(&mut n, t + TOAST * 11), "sent x");
     }
 }

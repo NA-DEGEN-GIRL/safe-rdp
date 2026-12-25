@@ -92,7 +92,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     private static final int[] KNOWN = {
         0, R.string.taken_over, R.string.closed_again, R.string.no_copied_files, R.string.already_sending, R.string.monitor_gone,
         R.string.other_monitor, R.string.no_answer, R.string.not_sharing, R.string.not_found, R.string.wrong_key, R.string.other_version,
-        R.string.not_safe_rdp, R.string.turned_away, R.string.no_screen,
+        R.string.not_safe_rdp, R.string.turned_away, R.string.no_screen, R.string.connection_lost,
     };
     // proto.rs host flags.
     private static final int F_CLIPBOARD = 1, F_VIEW_ONLY = 2, F_SAS = 4, F_AUDIO = 8, F_FILES = 16, F_PRIVACY = 32, F_TEXT = 256;
@@ -678,7 +678,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                 boolean ok = b.get() != 0;
                 int len = b.getShort() & 0xffff;
                 String name = Ui.utf8(java.util.Arrays.copyOfRange(e, b.position(), b.position() + len));
-                String detail = Ui.utf8(java.util.Arrays.copyOfRange(e, b.position() + len, e.length));
+                String detail = known(e, b.position() + len);
                 if (what == FILE_TOO_LATE) {
                     done(getString(R.string.pull_too_late));
                 } else if (what == FILE_SENT) {
@@ -1437,12 +1437,12 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         else done(getString(up ? R.string.files_sent_some : R.string.files_received_some, all, b.done, b.failed) + "\n" + b.problem);
     }
 
-    /** Shows how a transfer went, for a few seconds. */
+    /** Shows how a transfer went, for a few seconds; out of sight, until the user is back ({@link #onStart}). */
     private void done(String text) {
         if (isDestroyed()) return;
         doneText = text;
         ui.removeCallbacks(doneOver);
-        ui.postDelayed(doneOver, 6000);
+        if (!stopped) ui.postDelayed(doneOver, 6000);
         showTransfer();
     }
 
@@ -1540,6 +1540,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         ui.removeCallbacks(graceOver);
         SessionService.stop();
         command(Native.CMD_RESUME);
+        if (doneText != null) done(doneText);
         if (locked) unlock();
     }
 

@@ -96,6 +96,8 @@ fn known(text: &str) -> u8 {
 }
 /// That the host closed the connection again, right after it was made again by itself.
 const CLOSED_AGAIN: u8 = 2;
+/// Why a file did not arrive (number 15 of `SessionActivity.KNOWN`).
+const LOST: &str = "the connection was lost";
 
 /// Files from the host received at once at most.
 const MAX_DOWNLOADS: usize = 8;
@@ -116,7 +118,8 @@ pub enum Event {
     Haptic,
     /// A file going up or coming down: bytes done of `total`. No name: none is under way.
     Transfer { up: bool, done: u64, total: u64, name: String },
-    /// A file sent (the host's answer) or received (`detail`: where it was saved), or not.
+    /// A file sent (the host's answer) or received (`detail`: where it was saved), or not
+    /// (why: `LOST` in the user's language).
     FileDone { kind: u8, ok: bool, name: String, detail: String },
     /// Seconds the host has given no answer (0: it answers again).
     Quiet(u32),
@@ -172,6 +175,7 @@ impl Event {
                 b.extend([10, *kind, *ok as u8]);
                 b.extend((name.len() as u16).to_le_bytes());
                 b.extend(name.as_bytes());
+                b.push(if detail == LOST { 15 } else { 0 });
                 b.extend(detail.as_bytes());
             }
             Event::Quiet(secs) => {
@@ -684,6 +688,11 @@ impl Session {
             let _ = s.shutdown(Shutdown::Both);
         }
         *lock(&self.out) = None;
+        // The host said nothing about these.
+        let sent = std::mem::take(&mut lock(&self.uploads).sent);
+        for name in sent.into_values() {
+            self.file_failed(FILE_SENT, name, LOST);
+        }
         let stalled = out.stalled();
         // The silence was too long for the watch, or for the user (`CMD_RETRY`).
         let mut given_up = silent.into_inner();
@@ -741,8 +750,10 @@ impl Session {
             }
         }
         if !downloads.is_empty() {
-            drop(downloads);
-            self.emit(Event::Transfer { up: false, done: 0, total: 0, name: String::new() });
+            for (_, f) in downloads.drain() {
+                self.file_failed(FILE_RECEIVED, f.name.clone(), LOST);
+            }
+            self.download_progress(&downloads);
         }
     }
 
@@ -928,7 +939,7 @@ impl Session {
                 downloads.insert(id, inc);
                 self.download_progress(downloads);
             }
-            Err(e) => self.emit(Event::FileDone { kind: FILE_RECEIVED, ok: false, name: name.to_string(), detail: e.to_string() }),
+            Err(e) => self.file_failed(FILE_RECEIVED, name.to_string(), e),
         }
     }
 
@@ -938,7 +949,7 @@ impl Session {
         if let Err(e) = inc.write(data) {
             let name = inc.name.clone();
             downloads.remove(&id);
-            self.emit(Event::FileDone { kind: FILE_RECEIVED, ok: false, name, detail: e.to_string() });
+            self.file_failed(FILE_RECEIVED, name, e);
         }
         self.download_progress(downloads);
     }
@@ -965,6 +976,10 @@ impl Session {
             None => Event::Transfer { up: false, done: 0, total: 0, name: String::new() },
         };
         self.emit(e);
+    }
+
+    fn file_failed(&self, kind: u8, name: String, why: impl std::fmt::Display) {
+        self.emit(Event::FileDone { kind, ok: false, name, detail: why.to_string() });
     }
 
     /// Queues `file` to be sent as `name`.
@@ -1008,15 +1023,16 @@ impl Session {
                     // The connection is gone: what waits is not sent either.
                     let left: Vec<String> = lock(&self.uploads).queue.drain(..).map(|(_, n)| printable(&n)).collect();
                     for n in std::iter::once(shown).chain(left) {
-                        self.emit(Event::FileDone { kind: FILE_SENT, ok: false, name: n, detail: "the connection was lost".into() });
+                        self.file_failed(FILE_SENT, n, LOST);
                     }
                 }
-                Err(e) => self.emit(Event::FileDone { kind: FILE_SENT, ok: false, name: shown, detail: e.to_string() }),
+                Err(e) => self.file_failed(FILE_SENT, shown, e),
             }
         }
     }
 
-    /// Sends one file in bulk messages. Ok(false): no connection, or it ended meanwhile.
+    /// Sends one file in bulk messages. Ok(false): no connection, or it ended meanwhile and the
+    /// file is not among those `run` tells of then (`Uploads::sent`).
     fn upload(&self, file: File, name: String, id: u32) -> Result<bool> {
         let mut f = files::Outgoing::from_file(file, name, id)?;
         let Some(out) = lock(&self.out).clone() else { return Ok(false) };
@@ -1044,19 +1060,18 @@ impl Session {
             Ok(true)
         })();
         crate::util::wipe(&mut buf);
-        match r {
-            Ok(true) => Ok(out.send_bulk(ClientMsg::FileEnd { id, sha256: f.finish() })),
-            Ok(false) => {
-                lock(&self.uploads).sent.remove(&id);
-                Ok(false)
-            }
-            Err(e) => {
-                // Make the host discard what it has (the checksum cannot match), quietly.
-                lock(&self.uploads).sent.remove(&id);
-                out.send_bulk(ClientMsg::FileEnd { id, sha256: [0; 32] });
-                Err(e)
-            }
+        if matches!(r, Ok(true)) && out.send_bulk(ClientMsg::FileEnd { id, sha256: f.finish() }) {
+            return Ok(true);
         }
+        // Whoever takes it out of there tells of it: here, or `run` when the connection has ended.
+        if lock(&self.uploads).sent.remove(&id).is_none() {
+            return Ok(true);
+        }
+        if r.is_err() {
+            // Make the host discard what it has (the checksum cannot match), quietly.
+            out.send_bulk(ClientMsg::FileEnd { id, sha256: [0; 32] });
+        }
+        r.map(|_| false)
     }
 
     /// Lets `f` at the input, the view and the pointer, and has the screen drawn again if what

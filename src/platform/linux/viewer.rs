@@ -1406,10 +1406,12 @@ mod tests {
         // A name that is a path is refused.
         d.begin(&shared, 5, 1, "../evil");
         assert!(d.active.is_empty());
-        // Unfinished at the end of the connection: discarded.
+        // Unfinished at the end of the connection: discarded, and told of with the others.
         d.begin(&shared, 6, data.len() as u64, "d.txt");
         d.data(&shared, 6, &data[..3]);
-        drop(d);
+        d.over(&shared);
+        let toast = shared.notes.lock().unwrap().toast.clone().unwrap().0;
+        assert!(toast.starts_with("cannot receive c.txt: ") && toast.ends_with(" (1 of 4 files received)"), "{toast}");
         // A view-only session takes none.
         shared.opts.lock().unwrap().view_only = true;
         let mut d = Downloads { active: HashMap::new(), dir: Some(dir.clone()) };
