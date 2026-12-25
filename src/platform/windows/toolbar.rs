@@ -2,10 +2,11 @@
 //! of a window; in full screen a bar that slides in when the pointer touches the top edge),
 //! its menus, hover hints, toasts and the centred status overlay. Everything is a child of
 //! the viewer window, so it shares the window's capture exclusion. Text follows the user's
-//! UI language: Korean when it is Korean, English otherwise.
+//! UI language: Korean when it is Korean, English otherwise (`SAFE_RDP_LANG=en|ko` picks one).
 
 use crate::proto::{MONITOR_ALL, MonitorInfo};
 use crate::util::{Error, Result, wide};
+use crate::viewer::Failure;
 use std::cell::RefCell;
 use std::fmt::Display;
 use std::path::PathBuf;
@@ -150,12 +151,43 @@ texts! {
     AllFiles => "All files", "모든 파일";
     TooManyFiles => "Too many files were selected at once.", "한 번에 너무 많은 파일을 선택했습니다.";
     SasDisabled => "Ctrl+Alt+Del forwarding is not enabled on this host.", "이 호스트에서는 Ctrl+Alt+Del 전달이 켜져 있지 않습니다.";
+    // Why a connection failed, and on a second line what to do about it (`advice`).
+    FailOffline => "{} is offline.\nTurn it on or wake it up, and check that Tailscale is connected there.",
+        "{}이(가) 오프라인 상태입니다.\nPC를 켜거나 절전 모드를 해제하고, 그 PC에 Tailscale이 연결되어 있는지 확인하세요.";
+    FailNoAnswer => "{} did not answer.\nIt may be off or asleep, or Tailscale may be disconnected on one of the two computers.",
+        "{}에서 응답이 없습니다.\nPC가 꺼져 있거나 절전 모드일 수 있고, 두 PC 중 한쪽의 Tailscale 연결이 끊겨 있을 수도 있습니다.";
+    FailNotSharing => "{} is not being shared.\nThe computer answered, but safe-rdp is not waiting for connections there. Start sharing \
+        on it (Share this PC), or install its background service to reach it at any time.",
+        "{}에서 공유가 켜져 있지 않습니다.\nPC는 응답했지만 safe-rdp가 접속을 기다리고 있지 않습니다. 그 PC의 '이 PC 공유'에서 공유를 \
+        시작하거나, 언제든 접속할 수 있도록 백그라운드 서비스를 설치하세요.";
+    FailNotFound => "There is no computer named {}.\nCheck the spelling, or use its Tailscale IP address. Device names are only found \
+        while Tailscale is connected.",
+        "{}(이)라는 이름의 PC를 찾지 못했습니다.\n이름을 확인하거나 Tailscale IP 주소를 입력하세요. 기기 이름은 Tailscale이 연결되어 있을 \
+        때만 찾을 수 있습니다.";
+    FailWrongKey => "{} does not have this computer's key, or something is impersonating it.\nBoth need the same key. Compare the key \
+        fingerprints on their Key tabs: if they differ, import one computer's key on the other. If they match, its background service \
+        may still have an earlier key (Share this PC, Update key).",
+        "{}의 키가 이 PC의 키와 다르거나, 누군가 그 PC를 사칭하고 있습니다.\n두 PC의 키가 같아야 합니다. '보안 키' 탭에서 키 지문을 \
+        비교해 다르면 한쪽의 키를 다른 쪽으로 가져오세요. 같다면 그 PC의 백그라운드 서비스가 이전 키를 쓰고 있을 수 있으니 '이 PC 공유'에서 \
+        키를 업데이트하세요.";
+    FailVersion => "{} has a version of safe-rdp that does not work with this one.\nInstall the same version on both computers.",
+        "{}의 safe-rdp 버전이 이 PC의 버전과 호환되지 않습니다.\n두 PC에 같은 버전을 설치하세요.";
+    FailNotSafeRdp => "Something other than safe-rdp answered on {}.\nCheck the address, and the port if you gave one.",
+        "{}에서 safe-rdp가 아닌 프로그램이 응답했습니다.\n주소를 확인하고, 포트를 입력했다면 포트도 확인하세요.";
+    FailTurnedAway => "{} closed the connection right away.\nIt may only accept other addresses, or be pausing after failed attempts: try \
+        again in a minute. Its activity log tells why.",
+        "{}에서 연결을 바로 닫았습니다.\n다른 주소의 접속만 받거나, 실패한 시도가 많아 잠시 막고 있을 수 있습니다. 잠시 후 다시 시도하세요. \
+        자세한 이유는 그 PC의 활동 기록에 남습니다.";
 }
 
-/// True when the user's UI language is Korean (primary language 0x12).
+/// Korean when the user's UI language is (primary language 0x12); `SAFE_RDP_LANG` overrides.
 pub fn korean() -> bool {
     static KO: OnceLock<bool> = OnceLock::new();
-    *KO.get_or_init(|| unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() } & 0x3ff == 0x12)
+    *KO.get_or_init(|| match std::env::var("SAFE_RDP_LANG").as_deref() {
+        Ok(l) if l.starts_with("ko") => true,
+        Ok(l) if l.starts_with("en") => false,
+        _ => unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() & 0x3ff == 0x12 },
+    })
 }
 
 pub fn tr(t: Txt) -> &'static str {
@@ -181,6 +213,28 @@ fn fill(template: &str, args: &[&dyn Display]) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// What kept a connection to `host` from being made and what to do about it, for the failures
+/// that have advice; the others say all there is in their own words. `offline`: Tailscale lists
+/// the host as offline.
+pub fn advice(f: Failure, host: &str, offline: bool) -> Option<(String, &'static str)> {
+    let (what, how) = tr(advice_text(f, offline)?).split_once('\n')?;
+    Some((fill(what, &[&host]), how))
+}
+
+fn advice_text(f: Failure, offline: bool) -> Option<Txt> {
+    Some(match f {
+        Failure::NoAnswer if offline => Txt::FailOffline,
+        Failure::NoAnswer => Txt::FailNoAnswer,
+        Failure::NotSharing => Txt::FailNotSharing,
+        Failure::NotFound => Txt::FailNotFound,
+        Failure::WrongKey => Txt::FailWrongKey,
+        Failure::Version => Txt::FailVersion,
+        Failure::NotSafeRdp => Txt::FailNotSafeRdp,
+        Failure::TurnedAway => Txt::FailTurnedAway,
+        Failure::Other => return None,
+    })
 }
 
 /// Characters that change how the text around them is shown without being visible
@@ -1945,6 +1999,27 @@ mod tests {
         assert_eq!(fill("{}에 저장", &[&"C:\\x"]), "C:\\x에 저장");
         assert_eq!(fill("no args {}", &[]), "no args ");
         assert_eq!(fill("plain", &[&5]), "plain");
+    }
+
+    #[test]
+    fn every_failure_has_advice() {
+        use Failure::*;
+        for f in [NoAnswer, NotSharing, NotFound, WrongKey, Version, NotSafeRdp, TurnedAway] {
+            for offline in [false, true] {
+                let (en, ko) = advice_text(f, offline).unwrap().pair();
+                for text in [en, ko] {
+                    // What happened, naming the host, and on a line of its own what to do.
+                    let (what, how) = text.split_once('\n').unwrap();
+                    assert!(what.contains("{}") && !how.contains("{}") && !how.contains('\n') && how.len() > 20, "{text}");
+                    assert!(!text.contains("  "), "{text}");
+                }
+            }
+            let (what, how) = advice(f, "desk", false).unwrap();
+            assert!(what.contains("desk") && !what.contains('\n') && !how.is_empty());
+        }
+        assert_ne!(advice(NoAnswer, "desk", true), advice(NoAnswer, "desk", false));
+        assert_eq!(advice(NotSharing, "desk", true), advice(NotSharing, "desk", false), "it answered: not offline");
+        assert_eq!(advice(Other, "desk", true), None);
     }
 
     fn model() -> BarModel {

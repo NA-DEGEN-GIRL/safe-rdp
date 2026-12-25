@@ -931,6 +931,58 @@ pub fn retryable(e: &Error) -> bool {
         .any(|p| s.starts_with(p))
 }
 
+/// What kept a connection from being made, as far as its error tells: what a viewer can give
+/// advice about, in its own words and language.
+#[cfg_attr(not(windows), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// Nothing answered: the PC is off, asleep or not on the network.
+    NoAnswer,
+    /// The PC answered that nothing listens there: safe-rdp does not share it now.
+    NotSharing,
+    /// No PC of that name.
+    NotFound,
+    /// The keys differ, or something is impersonating the host.
+    WrongKey,
+    /// Versions of safe-rdp that do not understand each other.
+    Version,
+    /// Something other than safe-rdp answered.
+    NotSafeRdp,
+    /// Closed without a word, as a host does that takes no connections from this address, or none
+    /// for now.
+    TurnedAway,
+    Other,
+}
+
+/// The `Failure` behind error `e` of `connect`. What the system said is told by its number, as
+/// its words come in the user's language.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn failure(e: &str) -> Failure {
+    let system = |e: &str| e.rsplit_once("(os error ")?.1.strip_suffix(')')?.parse::<u32>().ok();
+    if e.starts_with("cannot resolve ") || e.ends_with(" has no addresses") {
+        Failure::NotFound
+    } else if e.starts_with("host failed authentication") {
+        Failure::WrongKey
+    } else if e.starts_with("protocol version mismatch") {
+        Failure::Version
+    } else if e.starts_with("peer is not a safe-rdp endpoint") {
+        Failure::NotSafeRdp
+    } else if e == channel::CLOSED {
+        Failure::TurnedAway
+    } else if e.ends_with("connection timed out") {
+        Failure::NoAnswer
+    } else if e.starts_with("cannot connect to ") {
+        // Refused; timed out, network or host unreachable, host down: on Windows, Linux, macOS.
+        match system(e) {
+            Some(10061 | 111 | 61) => Failure::NotSharing,
+            Some(10060 | 10051 | 10065 | 10064 | 110 | 101 | 113 | 112 | 60 | 51 | 65 | 64) => Failure::NoAnswer,
+            _ => Failure::Other,
+        }
+    } else {
+        Failure::Other
+    }
+}
+
 /// A host notice this shortly before an orderly close means the host announced the end.
 pub const NOTICE_GRACE: Duration = Duration::from_secs(3);
 /// An auto-reconnected session closed by the host within this time was most likely taken
@@ -1641,6 +1693,33 @@ mod tests {
         assert!(!retryable(&format!("{REFUSED}another viewer is using this host").into()));
         let ids: Vec<u64> = (0..4).map(|_| new_instance().unwrap()).collect();
         assert!(ids.iter().all(|&i| i != 0) && ids.windows(2).all(|w| w[0] != w[1]), "{ids:?}");
+    }
+
+    #[test]
+    fn failures_are_told_apart_whatever_language_the_system_speaks() {
+        for (e, want) in [
+            ("cannot connect to 100.64.0.1:47300: connection timed out", Failure::NoAnswer),
+            ("cannot connect to 100.64.0.1:47300: 연결된 호스트에서 응답이 없습니다. (os error 10060)", Failure::NoAnswer),
+            ("cannot connect to 100.64.0.1:47300: No route to host (os error 113)", Failure::NoAnswer),
+            ("cannot connect to [fd7a::1]:47300: Network is unreachable (os error 51)", Failure::NoAnswer),
+            ("connection timed out", Failure::NoAnswer),
+            ("cannot connect to 100.64.0.1:47300: 대상 컴퓨터에서 연결을 거부했습니다. (os error 10061)", Failure::NotSharing),
+            ("cannot connect to 100.64.0.1:47300: Connection refused (os error 111)", Failure::NotSharing),
+            ("cannot resolve pc: 알려진 호스트가 없습니다. (os error 11001)", Failure::NotFound),
+            ("pc has no addresses", Failure::NotFound),
+            ("host failed authentication (wrong key, or someone is impersonating the host)", Failure::WrongKey),
+            ("protocol version mismatch (peer 2, ours 1)", Failure::Version),
+            ("peer is not a safe-rdp endpoint", Failure::NotSafeRdp),
+            (channel::CLOSED, Failure::TurnedAway),
+            ("cannot connect to 100.64.0.1:47300: Access is denied. (os error 5)", Failure::Other),
+            ("key unavailable: the screen is locked (os error 10061)", Failure::Other),
+            ("", Failure::Other),
+        ] {
+            assert_eq!(failure(e), want, "{e}");
+            // What trying again cannot mend is not tried again.
+            let hopeless = matches!(want, Failure::WrongKey | Failure::Version | Failure::NotSafeRdp) || e.starts_with(KEY_UNAVAILABLE);
+            assert_eq!(retryable(&e.into()), !hopeless, "{e}");
+        }
     }
 
     const KEY: [u8; 32] = [0x6b; 32];

@@ -18,12 +18,13 @@
 //! Testing knobs: `SAFE_RDP_LANG=en|ko` picks the language; `SAFE_RDP_LAUNCHER_BIND=<ip>` and
 //! `SAFE_RDP_LAUNCHER_PORT=<n>` make "Start sharing" listen there (e.g. on 127.0.0.1).
 
-use super::{clipboard, keystore, service};
+use super::{clipboard, keystore, service, toolbar};
 use crate::keys;
 use crate::qr;
 use crate::proto::DEFAULT_PORT;
 use crate::tailscale::{self, Device, Problem};
-use crate::util::{wide, wipe};
+use crate::util::{Error, wide, wipe};
+use crate::viewer::{Failure, failure, retryable};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, VecDeque};
 use std::io::{BufRead, BufReader, Read};
@@ -37,14 +38,13 @@ use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
-use windows_sys::Win32::Globalization::GetUserDefaultUILanguage;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
 use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber};
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::System::SystemServices::{LANG_KOREAN, SS_ENDELLIPSIS, SS_LEFT, SS_LEFTNOWORDWRAP, SS_NOPREFIX};
+use windows_sys::Win32::System::SystemServices::{SS_ENDELLIPSIS, SS_LEFT, SS_LEFTNOWORDWRAP, SS_NOPREFIX};
 use windows_sys::Win32::System::Threading::{CreateMutexW, DETACHED_PROCESS, GetExitCodeProcess, INFINITE, WaitForSingleObject};
 use windows_sys::Win32::UI::Accessibility::{HCF_HIGHCONTRASTON, HIGHCONTRASTW};
 use windows_sys::Win32::UI::Controls::*;
@@ -165,6 +165,10 @@ struct Text {
     connected: fn(&str) -> String,
     ended: fn(&str) -> String,
     connect_failed: fn(&str, &str) -> String,
+    /// Below the advice about a failure (`toolbar::advice`): the error in its own words.
+    fail_details: fn(&str) -> String,
+    /// This PC's key, where the other PC has a different one.
+    fail_my_key: fn(&str) -> String,
     lost: fn(&str, &str) -> String,
     viewer_crashed: &'static str,
     need_host: &'static str,
@@ -232,6 +236,7 @@ struct Text {
     key_welcome: &'static str,
     key_need: &'static str,
     key_stored: &'static str,
+    key_fingerprint: fn(&str) -> String,
     key_missing: &'static str,
     key_unreadable: &'static str,
     key_about: &'static str,
@@ -321,6 +326,8 @@ static EN: Text = Text {
     connected: |h| format!("Connected to {h}. The remote screen is in its own window."),
     ended: |h| format!("Disconnected from {h}."),
     connect_failed: |h, e| format!("Could not connect to {h}: {e}"),
+    fail_details: |e| format!("Details: {e}"),
+    fail_my_key: |fp| format!("Key fingerprint of this PC: {fp}"),
     lost: |h, e| format!("The connection to {h} ended: {e}"),
     viewer_crashed: "the viewer closed unexpectedly",
     need_host: "Pick a device from the list, or type a device name or Tailscale IP.",
@@ -399,6 +406,7 @@ static EN: Text = Text {
                   your other PC. If you already created one on another PC, import it here.",
     key_need: "You need a key before you can connect or share. Create one, or import the key from your other PC.",
     key_stored: "● A key is stored on this PC (encrypted for your Windows account).",
+    key_fingerprint: |fp| format!("Key fingerprint: {fp} (the same on every PC that has this key)"),
     key_missing: "● No key on this PC yet.",
     key_unreadable: "● The stored key cannot be read (it may belong to another Windows account). Create or import a key to replace it.",
     key_about: "Anyone who has this key and can reach a sharing PC through your tailnet can control it. Treat it like a \
@@ -510,6 +518,8 @@ static KO: Text = Text {
     connected: |h| format!("{h}에 연결되었습니다. 원격 화면은 별도 창에 표시됩니다."),
     ended: |h| format!("{h} 연결을 종료했습니다."),
     connect_failed: |h, e| format!("{h}에 접속하지 못했습니다: {e}"),
+    fail_details: |e| format!("자세한 정보: {e}"),
+    fail_my_key: |fp| format!("이 PC의 키 지문: {fp}"),
     lost: |h, e| format!("{h} 연결이 끊어졌습니다: {e}"),
     viewer_crashed: "뷰어가 예기치 않게 종료되었습니다",
     need_host: "목록에서 기기를 고르거나 기기 이름 또는 Tailscale IP를 입력하세요.",
@@ -585,6 +595,7 @@ static KO: Text = Text {
                   이미 다른 PC에서 만들었다면 여기에서 가져오세요.",
     key_need: "접속하거나 공유하려면 먼저 키가 필요합니다. 새로 만들거나 다른 PC의 키를 가져오세요.",
     key_stored: "● 이 PC에 키가 저장되어 있습니다 (Windows 계정 전용으로 암호화됨).",
+    key_fingerprint: |fp| format!("키 지문: {fp} (같은 키를 가진 PC는 모두 지문이 같습니다)"),
     key_missing: "● 이 PC에는 아직 키가 없습니다.",
     key_unreadable: "● 저장된 키를 읽을 수 없습니다 (다른 Windows 계정의 키일 수 있습니다). 새로 만들거나 가져와서 바꾸세요.",
     key_about: "이 키를 가진 사람은 tailnet을 통해 공유 중인 PC를 조작할 수 있습니다. 비밀번호처럼 다루고, 내 PC에만 옮기며 \
@@ -650,15 +661,6 @@ static KO: Text = Text {
     bad_key: |e| format!("올바른 키가 아닙니다: {e}"),
     key_failed: |e| format!("키를 저장하지 못했습니다: {e}"),
 };
-
-/// Korean when the Windows display language is Korean; `SAFE_RDP_LANG` overrides.
-fn use_korean() -> bool {
-    match std::env::var("SAFE_RDP_LANG").as_deref() {
-        Ok(l) if l.starts_with("ko") => true,
-        Ok(l) if l.starts_with("en") => false,
-        _ => u32::from(unsafe { GetUserDefaultUILanguage() }) & 0x3ff == LANG_KOREAN,
-    }
-}
 
 // ---------------------------------------------------------------------------------------
 // Options, settings and command lines (no Win32 here)
@@ -1198,7 +1200,8 @@ enum Event {
     HostExit(u64),
     /// A host that `stop_sharing` stopped has exited (its port is free again).
     HostStopped(u64),
-    Viewer { host: String, entry: String, update: ViewerUpdate },
+    /// From the viewer of this process id.
+    Viewer { pid: u32, update: ViewerUpdate },
     Service(ServiceInfo),
     ServiceDone { op: SvcOp, result: Result<u32, Elevation> },
 }
@@ -1233,11 +1236,8 @@ enum SvcOp {
 
 enum ViewerUpdate {
     Connected,
-    /// `error` is set when the viewer failed (empty if it gave no reason).
-    Exited {
-        connected: bool,
-        error: Option<String>,
-    },
+    /// Why it failed, if it did (empty if it gave no reason).
+    Exited(Option<String>),
 }
 
 enum Elevation {
@@ -1656,6 +1656,18 @@ impl Svc {
     }
 }
 
+/// A viewer this window started, until it exits.
+struct Viewer {
+    pid: u32,
+    /// What it connects to (`resolve_target`), and the name shown for it.
+    target: String,
+    label: String,
+    /// What the host is remembered as once it connects (recent hosts, its options).
+    entry: String,
+    opts: ConnectOptions,
+    connected: bool,
+}
+
 struct State {
     banner: Option<Banner>,
     key: KeyState,
@@ -1669,9 +1681,7 @@ struct State {
     recent: Vec<String>,
     /// The options each host was last connected with (`Settings::hosts`).
     host_opts: Vec<(String, ConnectOptions)>,
-    /// Viewers started and not connected yet: the host field's text and the options they got,
-    /// kept for that host once it connects.
-    launched: Vec<(String, ConnectOptions)>,
+    viewers: Vec<Viewer>,
     host: Option<HostProc>,
     host_gen: u64,
     /// The key file as it was just before the running host read it (`read_key_file`).
@@ -1750,6 +1760,7 @@ struct Controls {
     k_sub: HWND,
     k_banner: HWND,
     k_status: HWND,
+    k_fingerprint: HWND,
     k_about: HWND,
     k_create: HWND,
     k_show: HWND,
@@ -1952,6 +1963,7 @@ fn create_controls(parent: HWND, t: &Text) -> (Controls, HashMap<usize, Tone>) {
     let k_banner = b.para("", Body, Tone::Normal);
     b.surface = Surface::Page;
     let k_status = b.para("", Bold, Tone::Muted);
+    let k_fingerprint = b.label("", Body, Tone::Normal);
     let k_about = b.para(t.key_about, Body, Tone::Muted);
     let k_create = b.drawn(t.create, ID_CREATE, Bold);
     let k_show = b.button(t.show, ID_SHOW);
@@ -2041,6 +2053,7 @@ fn create_controls(parent: HWND, t: &Text) -> (Controls, HashMap<usize, Tone>) {
         k_sub,
         k_banner,
         k_status,
+        k_fingerprint,
         k_about,
         k_create,
         k_show,
@@ -2485,7 +2498,7 @@ fn run_window() -> crate::util::Result<()> {
             INITCOMMONCONTROLSEX { dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32, dwICC: ICC_LISTVIEW_CLASSES | ICC_STANDARD_CLASSES };
         InitCommonControlsEx(&icc);
     }
-    let korean = use_korean();
+    let korean = toolbar::korean();
     let t: &'static Text = if korean { &KO } else { &EN };
     let hwnd = create_main_window()?;
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
@@ -2522,7 +2535,7 @@ fn run_window() -> crate::util::Result<()> {
             ts_updated: None,
             recent: Vec::new(),
             host_opts: Vec::new(),
-            launched: Vec::new(),
+            viewers: Vec::new(),
             host: None,
             host_gen: 0,
             host_key: None,
@@ -3035,14 +3048,16 @@ impl App {
 
     fn apply_visibility(&self) {
         let page = self.page.get();
-        let (banner, key_shown) = {
+        let (banner, key_shown, key_stored) = {
             let st = self.st.borrow();
-            (st.banner.is_some(), st.key_shown)
+            (st.banner.is_some(), st.key_shown, st.key == KeyState::Present)
         };
         for &(h, p) in &self.c.pages {
             let mut visible = p.is_none_or(|p| p == page);
             if h == self.c.k_banner {
                 visible &= banner;
+            } else if h == self.c.k_fingerprint {
+                visible &= key_stored;
             } else if self.c.key_display().contains(&h) {
                 visible &= key_shown;
             }
@@ -3078,9 +3093,9 @@ impl App {
         }
         let dpi = self.dpi.get() as i32;
         let (w, h) = (mul_div(cw, 96, dpi), mul_div(ch, 96, dpi));
-        let (banner, key_shown) = {
+        let (banner, key_shown, key_stored) = {
             let st = self.st.borrow();
-            (st.banner.is_some(), st.key_shown)
+            (st.banner.is_some(), st.key_shown, st.key == KeyState::Present)
         };
         let c = &self.c;
         let page = self.page.get();
@@ -3181,7 +3196,11 @@ impl App {
         }
         let status_h = self.text_height(c.k_status, cw).max(22);
         put(c.k_status, x, y, cw, status_h);
-        y += status_h + 8;
+        y += status_h + 6;
+        if key_stored {
+            put(c.k_fingerprint, x, y, cw, 22);
+            y += 28;
+        }
         let about_h = self.text_height(c.k_about, cw);
         put(c.k_about, x, y, cw, about_h);
         y += about_h + 16;
@@ -3474,7 +3493,7 @@ impl App {
                 Event::HostLine(generation, line) => log_changed |= self.on_host_line(generation, &line),
                 Event::HostExit(generation) => self.on_host_exit(generation),
                 Event::HostStopped(generation) => self.on_host_stopped(generation),
-                Event::Viewer { host, entry, update } => self.on_viewer(&host, &entry, update),
+                Event::Viewer { pid, update } => self.on_viewer(pid, update),
                 Event::Service(r) => self.on_service_status(r),
                 Event::ServiceDone { op, result } => self.on_service_done(op, result),
             }
@@ -3728,73 +3747,85 @@ impl App {
             unsafe { SetFocus(self.c.c_host) };
             return;
         };
-        let opts = self.connect_options();
-        let args = viewer_args(&target, &opts);
-        let mut child = match spawn_self(&args, false) {
+        // Remembered (recent hosts, its options) under what was typed, or under the address of
+        // a device whose name cannot be kept as a host ("Beta box"): its options are found again
+        // through that device.
+        let entry = if valid_host(&typed) { typed } else { target.clone() };
+        self.launch(Viewer { pid: 0, target, label, entry, opts: self.connect_options(), connected: false });
+    }
+
+    /// Starts the viewer process for `v` and follows it (`on_viewer`).
+    fn launch(&self, mut v: Viewer) {
+        let t = self.t;
+        self.say(self.c.c_msg, &(t.connecting)(&v.label), Tone::Accent);
+        // Shown before the process is started, which can take a moment.
+        unsafe { UpdateWindow(self.c.c_msg) };
+        let mut child = match spawn_self(&viewer_args(&v.target, &v.opts), false) {
             Ok(c) => c,
             Err(e) => {
                 self.say(self.c.c_msg, &(t.launch_failed)(&e.to_string()), Tone::Bad);
                 return;
             }
         };
-        let stderr = child.stderr.take();
-        let n = self.notifier.clone();
-        // Remembered (recent hosts, its options) under what was typed, or under the address of
-        // a device whose name cannot be kept as a host ("Beta box"): its options are found again
-        // through that device.
-        let entry = if valid_host(&typed) { typed } else { target.clone() };
-        {
-            let mut st = self.st.borrow_mut();
-            st.launched.retain(|(h, _)| !h.eq_ignore_ascii_case(&entry));
-            st.launched.push((entry.clone(), opts));
-        }
-        let host = label.clone();
-        if !spawn_thread("viewer-watch", move || watch_viewer(child, stderr, host, entry, n)) {
+        v.pid = child.id();
+        let (stderr, n) = (child.stderr.take(), self.notifier.clone());
+        if !spawn_thread("viewer-watch", move || watch_viewer(child, stderr, n)) {
             self.say(self.c.c_msg, &(t.launch_failed)("cannot start a thread"), Tone::Bad);
             return;
         }
-        self.say(self.c.c_msg, &(t.connecting)(&label), Tone::Accent);
+        self.st.borrow_mut().viewers.push(v);
         self.save_settings();
     }
 
-    fn on_viewer(&self, host: &str, entry: &str, update: ViewerUpdate) {
+    fn on_viewer(&self, pid: u32, update: ViewerUpdate) {
         let t = self.t;
         match update {
             ViewerUpdate::Connected => {
-                self.say(self.c.c_msg, &(t.connected)(host), Tone::Good);
-                // Only hosts that worked are remembered, so typos do not pile up.
-                {
+                let label = {
                     let mut st = self.st.borrow_mut();
-                    add_recent(&mut st.recent, entry);
+                    let st = &mut *st;
+                    let Some(v) = st.viewers.iter_mut().find(|v| v.pid == pid) else { return };
+                    v.connected = true;
+                    // Only hosts that worked are remembered, so typos do not pile up.
+                    add_recent(&mut st.recent, &v.entry);
                     write_data_file("recent.txt", &(st.recent.join("\n") + "\n"));
-                    if let Some(i) = st.launched.iter().position(|(h, _)| h.eq_ignore_ascii_case(entry)) {
-                        let (_, o) = st.launched.remove(i);
-                        remember_host(&mut st.host_opts, entry, &o);
-                    }
-                }
+                    remember_host(&mut st.host_opts, &v.entry, &v.opts);
+                    v.label.clone()
+                };
+                self.say(self.c.c_msg, &(t.connected)(&label), Tone::Good);
                 self.fill_recent();
                 self.save_settings();
             }
-            ViewerUpdate::Exited { error: None, .. } => {
-                self.forget_launched(entry);
-                self.say(self.c.c_msg, &(t.ended)(host), Tone::Muted)
-            }
-            ViewerUpdate::Exited { connected, error: Some(e) } => {
-                self.forget_launched(entry);
-                let reason = if e.is_empty() { t.viewer_crashed } else { tidy_error(&e) };
-                if connected {
-                    self.say(self.c.c_msg, &(t.lost)(host, reason), Tone::Warn);
-                } else {
-                    let text = (t.connect_failed)(host, reason);
-                    self.say(self.c.c_msg, &text, Tone::Bad);
-                    message_box(self.hwnd, &text, MB_OK | MB_ICONWARNING);
+            ViewerUpdate::Exited(error) => {
+                let v = {
+                    let mut st = self.st.borrow_mut();
+                    let Some(i) = st.viewers.iter().position(|v| v.pid == pid) else { return };
+                    st.viewers.remove(i)
+                };
+                match error {
+                    None => self.say(self.c.c_msg, &(t.ended)(&v.label), Tone::Muted),
+                    Some(e) if v.connected => {
+                        let reason = if e.is_empty() { t.viewer_crashed } else { &e };
+                        self.say(self.c.c_msg, &(t.lost)(&v.label, reason), Tone::Warn);
+                    }
+                    Some(e) => self.connect_failed(v, &e),
                 }
             }
         }
     }
 
-    fn forget_launched(&self, entry: &str) {
-        self.st.borrow_mut().launched.retain(|(h, _)| !h.eq_ignore_ascii_case(entry));
+    /// Tells why viewer `v` could not connect and what to do about it, and tries again if asked to.
+    fn connect_failed(&self, v: Viewer, error: &str) {
+        let offline = {
+            let st = self.st.borrow();
+            st.devices.iter().any(|d| !d.online && d.matches(&v.target))
+        };
+        let (line, text) = failure_texts(self.t, &v.label, error, offline, keystore::user_key_fingerprint().as_deref());
+        self.say(self.c.c_msg, &line, Tone::Bad);
+        let buttons = if retryable(&Error::msg(error)) { MB_RETRYCANCEL } else { MB_OK };
+        if message_box(self.hwnd, &text, buttons | MB_ICONWARNING) == IDRETRY {
+            self.launch(v);
+        }
     }
 
     // ----- Share
@@ -4340,6 +4371,10 @@ impl App {
             KeyState::Unreadable => (t.key_unreadable, Tone::Bad),
         };
         self.say(self.c.k_status, text, tone);
+        if key == KeyState::Present {
+            let fp = keystore::user_key_fingerprint();
+            set_text(self.c.k_fingerprint, &fp.map_or(String::new(), |fp| (t.key_fingerprint)(&fp)));
+        }
         set_text(
             self.c.k_banner,
             match banner {
@@ -4676,14 +4711,15 @@ impl App {
 }
 
 /// Follows one viewer process: reports when it connects and how it ended.
-fn watch_viewer(mut child: Child, stderr: Option<std::process::ChildStderr>, host: String, entry: String, n: Notifier) {
+fn watch_viewer(mut child: Child, stderr: Option<std::process::ChildStderr>, n: Notifier) {
+    let pid = child.id();
     let mut connected = false;
     let mut error = None;
     if let Some(err) = stderr {
         for_each_line(err, |line| match viewer_line(split_log(&line).1) {
             Some(ViewerLine::Connected) if !connected => {
                 connected = true;
-                n.send(Event::Viewer { host: host.clone(), entry: entry.clone(), update: ViewerUpdate::Connected });
+                n.send(Event::Viewer { pid, update: ViewerUpdate::Connected });
             }
             Some(ViewerLine::Error(e)) => error = Some(e),
             _ => {}
@@ -4692,7 +4728,26 @@ fn watch_viewer(mut child: Child, stderr: Option<std::process::ChildStderr>, hos
     // A failing viewer logs "error: ..." last; an empty reason means it died without one.
     let failed = !child.wait().is_ok_and(|s| s.success());
     let error = failed.then(|| error.unwrap_or_default());
-    n.send(Event::Viewer { host, entry, update: ViewerUpdate::Exited { connected, error } });
+    n.send(Event::Viewer { pid, update: ViewerUpdate::Exited(error) });
+}
+
+/// What to say about `error`, which kept a viewer from connecting to `host`: a line for the
+/// window, and the message box with what to do about it. `offline`: Tailscale lists the host as
+/// offline; `key`: the fingerprint of the stored key.
+fn failure_texts(t: &Text, host: &str, error: &str, offline: bool, key: Option<&str>) -> (String, String) {
+    let reason = if error.is_empty() { t.viewer_crashed } else { tidy_error(error) };
+    let kind = failure(error);
+    let Some((what, how)) = toolbar::advice(kind, host, offline) else {
+        let text = (t.connect_failed)(host, reason);
+        return (text.clone(), text);
+    };
+    let mut text = format!("{what}\n\n{how}\n\n");
+    if let (Failure::WrongKey, Some(fp)) = (kind, key) {
+        text.push_str(&(t.fail_my_key)(fp));
+        text.push('\n');
+    }
+    text.push_str(&(t.fail_details)(reason));
+    (what, text)
 }
 
 /// Drops the "cannot connect to ADDR: " prefix the viewer puts before the OS error.
@@ -5094,6 +5149,27 @@ mod tests {
         assert_eq!(tidy_error("cannot connect to [fd7a::1]:47300: timed out"), "timed out");
         assert_eq!(tidy_error("cannot resolve pc: no such host"), "cannot resolve pc: no such host");
         assert_eq!(tidy_error("cannot connect to x"), "cannot connect to x");
+    }
+
+    #[test]
+    fn a_failed_connection_says_what_to_do() {
+        let t = if toolbar::korean() { &KO } else { &EN };
+        let fp = "891d3768f5c4f960";
+        let refused = "cannot connect to 100.64.0.2:47300: refused (os error 10061)";
+        let (line, text) = failure_texts(t, "desk", refused, false, Some(fp));
+        assert!(line.contains("desk") && !line.contains("10061") && !line.contains('\n'), "{line}");
+        assert!(text.starts_with(&line) && text.ends_with("refused (os error 10061)") && !text.contains(fp), "{text}");
+        // The key is named only where it is the matter.
+        let wrong = "host failed authentication (wrong key, or someone is impersonating the host)";
+        assert!(failure_texts(t, "desk", wrong, false, Some(fp)).1.contains(&(t.fail_my_key)(fp)));
+        assert!(failure_texts(t, "desk", wrong, false, None).1.ends_with(wrong));
+        // A PC Tailscale lists as offline is not said to have not answered.
+        let silent = "cannot connect to 100.64.0.2:47300: connection timed out";
+        assert_ne!(failure_texts(t, "desk", silent, true, None), failure_texts(t, "desk", silent, false, None));
+        // Nothing known about it: its own words.
+        let (line, text) = failure_texts(t, "desk", "unexpected first message from host", false, None);
+        assert!(line == text && line == (t.connect_failed)("desk", "unexpected first message from host"));
+        assert!(failure_texts(t, "desk", "", false, None).0.contains(t.viewer_crashed));
     }
 
     #[test]
