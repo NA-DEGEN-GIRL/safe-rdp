@@ -49,6 +49,9 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use crate::audio::AudioReceiver;
 
+/// The class of viewers' windows, by which the launcher finds them.
+pub const CLASS: &str = "SafeRdpViewer";
+
 const WM_APP_FRAME: u32 = WM_APP + 1;
 const WM_APP_CURSOR: u32 = WM_APP + 2;
 const WM_APP_EVENT: u32 = WM_APP + 3;
@@ -454,7 +457,7 @@ struct Reconnect {
     /// When the next attempt starts; `None` while one is running.
     due: Option<Instant>,
     in_flight: Option<u64>,
-    /// Why the session ended, and the error of the latest failed attempt.
+    /// Why the session ended (in words for the user), and the error of the latest failed attempt.
     cause: String,
     last_error: Option<String>,
     /// An attempt whose hello carried the instance was closed unanswered (`HELLO_UNANSWERED`):
@@ -478,7 +481,7 @@ impl Reconnect {
         let named = self.names(announced);
         let text = e.to_string();
         self.attempt += 1;
-        self.last_error = Some(short_error(&text));
+        self.last_error = Some(text.clone());
         self.instance_unanswered |= text == core::HELLO_UNANSWERED;
         // A hello left without the instance after one went unanswered was turned away. Only a
         // host that knows instances does that, and it takes them in the hello: the link, not the
@@ -1196,12 +1199,7 @@ impl Ui {
         // An earlier session's reader was stopped with its session and ends by itself.
         self.reader = r.ok();
         *lock(&app.session) = Some(session);
-        let title = wide(&if self.host == self.target {
-            format!("{} - safe-rdp", self.shown_name())
-        } else {
-            format!("{} ({}) - safe-rdp", self.shown_name(), self.target)
-        });
-        unsafe { SetWindowTextW(self.hwnd, title.as_ptr()) };
+        unsafe { SetWindowTextW(self.hwnd, wide(&window_title(&self.shown_name(), &self.target)).as_ptr()) };
         if view_only && !reconnected {
             let why = if self.opts.view_only { Txt::ViewOnlyChosen } else { Txt::ViewOnlyThere };
             let hint = if self.opts.view_only { "" } else { tr(Txt::AllowedThere) };
@@ -1493,7 +1491,7 @@ impl Ui {
             }
             Phase::Reconnecting(rc) => {
                 let cause = match &rc.last_error {
-                    Some(e) => trf(Txt::AttemptFailed, &[&rc.attempt, e]),
+                    Some(e) => trf(Txt::AttemptFailed, &[&rc.attempt, &attempt_error(&self.host, e)]),
                     None => trf(Txt::LostBecause, &[&rc.cause]),
                 };
                 let next = match rc.due {
@@ -1901,11 +1899,18 @@ fn short_error(e: &str) -> String {
     }
 }
 
+/// Why an attempt to connect failed, in a few words.
+fn attempt_error(host: &str, e: &str) -> String {
+    toolbar::advice(core::failure(e), host, false).map_or_else(|| short_error(e), |(what, _)| what)
+}
+
 /// User-facing wording for why a session ended.
 fn reason_text(kind: EndKind, raw: &str) -> String {
     match kind {
         EndKind::Closed => tr(Txt::HostClosed).to_string(),
-        EndKind::Network if raw == "connection timed out" => tr(Txt::NoAnswer).to_string(),
+        EndKind::Network if [core::SILENT, "connection timed out"].contains(&raw) => tr(Txt::NoAnswer).to_string(),
+        // A reset, a network that is gone: the system's words for it are in the log.
+        EndKind::Network if raw.contains("(os error ") => tr(Txt::LinkBroke).to_string(),
         _ => raw.to_string(),
     }
 }
@@ -2090,10 +2095,22 @@ fn dropped_files(hdrop: HDROP) -> Vec<PathBuf> {
 // ---------------------------------------------------------------------------------------
 // Window
 
+/// The title of a window that shows the host `name` (`target` until it has said its name).
+fn window_title(name: &str, target: &str) -> String {
+    if name == target { format!("{target} - safe-rdp") } else { format!("{name} ({target}) - safe-rdp") }
+}
+
+/// What the viewer whose window has this title was told to connect to.
+pub fn titled_target(title: &str) -> Option<&str> {
+    let t = title.strip_suffix(" - safe-rdp")?;
+    // A host may have brackets in its name; no target has any.
+    Some(t.strip_suffix(')').and_then(|t| t.rsplit_once(" (")).map_or(t, |(_, target)| target))
+}
+
 fn create_window(target: &str, opts: &ViewerOptions) -> Result<HWND> {
     unsafe {
         let hinst = GetModuleHandleW(null());
-        let class = wide("SafeRdpViewer");
+        let class = wide(CLASS);
         // Shared icons from the resource build.rs embeds (null in test builds: the default icon).
         let icon = |metric| {
             let size = GetSystemMetrics(metric);
@@ -2114,7 +2131,7 @@ fn create_window(target: &str, opts: &ViewerOptions) -> Result<HWND> {
         if RegisterClassExW(&wc) == 0 {
             return Err(Error::last_os("RegisterClassExW"));
         }
-        let title = wide(&format!("safe-rdp - {target}"));
+        let title = wide(&window_title(target, target));
         let hwnd = CreateWindowExW(
             0,
             class.as_ptr(),
@@ -3519,6 +3536,16 @@ mod tests {
         assert!(loopback_session(F_FILES, false).0.files_allowed());
         assert!(!loopback_session(F_FILES, true).0.files_allowed());
         assert!(!loopback_session(0, false).0.files_allowed());
+    }
+
+    #[test]
+    fn a_title_tells_what_its_window_is_connected_to() {
+        let windows = [("100.64.0.2", "100.64.0.2"), ("desk", "100.64.0.2"), ("desk (old) (x)", "desk:47301"), ("(", "[fd7a::1]:5")];
+        for (name, target) in windows {
+            assert_eq!(titled_target(&window_title(name, target)), Some(target), "{name}");
+        }
+        assert_eq!(titled_target("safe-rdp"), None);
+        assert_eq!(titled_target("desk - other"), None);
     }
 
     #[test]

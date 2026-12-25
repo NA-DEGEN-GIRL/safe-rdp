@@ -18,7 +18,7 @@
 //! Testing knobs: `SAFE_RDP_LANG=en|ko` picks the language; `SAFE_RDP_LAUNCHER_BIND=<ip>` and
 //! `SAFE_RDP_LAUNCHER_PORT=<n>` make "Start sharing" listen there (e.g. on 127.0.0.1).
 
-use super::{clipboard, keystore, service, toolbar};
+use super::{clipboard, keystore, service, toolbar, viewer};
 use crate::keys;
 use crate::qr;
 use crate::proto::DEFAULT_PORT;
@@ -164,6 +164,7 @@ struct Text {
     monitors: [&'static str; 6],
     connecting: fn(&str) -> String,
     connected: fn(&str) -> String,
+    already_open: fn(&str) -> String,
     ended: fn(&str) -> String,
     connect_failed: fn(&str, &str) -> String,
     /// Below the advice about a failure (`toolbar::advice`): the error in its own words.
@@ -325,6 +326,7 @@ static EN: Text = Text {
     monitors: ["Default", "1", "2", "3", "4", "All"],
     connecting: |h| format!("Connecting to {h}…"),
     connected: |h| format!("Connected to {h}. The remote screen is in its own window."),
+    already_open: |h| format!("{h} is open in a window already. To connect with other options, close that window first."),
     ended: |h| format!("Disconnected from {h}."),
     connect_failed: |h, e| format!("Could not connect to {h}: {e}"),
     fail_details: |e| format!("Details: {e}"),
@@ -517,6 +519,7 @@ static KO: Text = Text {
     monitors: ["기본", "1", "2", "3", "4", "전체"],
     connecting: |h| format!("{h}에 접속하는 중…"),
     connected: |h| format!("{h}에 연결되었습니다. 원격 화면은 별도 창에 표시됩니다."),
+    already_open: |h| format!("{h} 창이 이미 열려 있습니다. 다른 옵션으로 접속하려면 먼저 그 창을 닫으세요."),
     ended: |h| format!("{h} 연결을 종료했습니다."),
     connect_failed: |h, e| format!("{h}에 접속하지 못했습니다: {e}"),
     fail_details: |e| format!("자세한 정보: {e}"),
@@ -2488,15 +2491,28 @@ pub fn run() -> crate::util::Result<()> {
 /// Brings an already running launcher to the front.
 fn activate_existing() {
     let class = wide(CLASS);
-    unsafe {
-        let h = FindWindowW(class.as_ptr(), null());
-        if !h.is_null() {
-            if IsIconic(h) != 0 {
-                ShowWindow(h, SW_RESTORE);
-            }
-            SetForegroundWindow(h);
-        }
+    let h = unsafe { FindWindowW(class.as_ptr(), null()) };
+    if !h.is_null() {
+        bring_to_front(h);
     }
+}
+
+/// Activates another process's window. (Asked for, not waited for: it may be busy.)
+fn bring_to_front(h: HWND) {
+    unsafe {
+        if IsIconic(h) != 0 {
+            ShowWindowAsync(h, SW_RESTORE);
+        }
+        SetForegroundWindow(h);
+    }
+}
+
+/// The windows of all viewers, whoever started them.
+fn viewer_windows() -> Vec<HWND> {
+    let class = wide(viewer::CLASS);
+    let next = |after: &HWND| Some(unsafe { FindWindowExW(null_mut(), *after, class.as_ptr(), null()) }).filter(|h| !h.is_null());
+    let all = std::iter::successors(next(&null_mut()), next).take(256);
+    all.filter(|&h| unsafe { IsWindowVisible(h) != 0 && IsHungAppWindow(h) == 0 }).collect()
 }
 
 fn run_window() -> crate::util::Result<()> {
@@ -3754,11 +3770,30 @@ impl App {
             unsafe { SetFocus(self.c.c_host) };
             return;
         };
+        // One window per PC: a second one would only take the session from the first.
+        let starting = self.st.borrow().viewers.iter().any(|v| !v.connected && v.target.eq_ignore_ascii_case(&target));
+        if let Some(h) = self.viewer_window(&target) {
+            self.say(self.c.c_msg, &(t.already_open)(&label), Tone::Muted);
+            bring_to_front(h);
+            return;
+        } else if starting {
+            return;
+        }
         // Remembered (recent hosts, its options) under what was typed, or under the address of
         // a device whose name cannot be kept as a host ("Beta box"): its options are found again
         // through that device.
         let entry = if valid_host(&typed) { typed } else { target.clone() };
         self.launch(Viewer { pid: 0, target, label, entry, opts: self.connect_options(), connected: false });
+    }
+
+    /// The window of a viewer of `target` (as `resolve_target` gives it), connected or not.
+    fn viewer_window(&self, target: &str) -> Option<HWND> {
+        let st = self.st.borrow();
+        let same = |shown: &str| {
+            let known = st.devices.iter().chain(st.me.iter());
+            resolve_target(shown, known).is_some_and(|(t, _)| t.eq_ignore_ascii_case(target))
+        };
+        viewer_windows().into_iter().find(|&h| viewer::titled_target(&get_text(h)).is_some_and(same))
     }
 
     /// Starts the viewer process for `v` and follows it (`on_viewer`).

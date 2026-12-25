@@ -154,6 +154,7 @@ texts! {
     NotConnectedShort => "Not connected", "연결 안 됨";
     HostClosed => "the host closed the connection", "호스트가 연결을 닫음";
     NoAnswer => "the host stopped responding", "호스트 응답 없음";
+    LinkBroke => "the network connection broke off", "네트워크 연결이 끊김";
     Received => "Received {}", "{} 받음";
     SavedTo => "Saved to {}", "저장 위치: {}";
     Sent => "Sent {}", "{} 보냄";
