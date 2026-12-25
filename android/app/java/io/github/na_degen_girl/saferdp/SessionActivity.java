@@ -273,7 +273,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         bar.setVisibility(View.GONE);
         top.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         handle = Ui.row(this);
-        handle.setBackgroundColor(0x80202428);
+        handle.setBackgroundColor(0xc0202428);
         handle.setAlpha(HANDLE_IDLE);
         Button more = Ui.button(this, "⋯", v -> toggleBar());
         more.setTextColor(Color.WHITE);
