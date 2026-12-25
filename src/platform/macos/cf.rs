@@ -54,6 +54,7 @@ unsafe extern "C" {
     pub static kCFBooleanTrue: CFTypeRef;
 
     pub fn CFRelease(cf: CFTypeRef);
+    pub fn CFGetTypeID(cf: CFTypeRef) -> usize;
     pub fn CFDataCreate(alloc: CFAllocatorRef, bytes: *const u8, len: CFIndex) -> CFDataRef;
     pub fn CFDataGetBytePtr(d: CFDataRef) -> *const u8;
     pub fn CFDataGetLength(d: CFDataRef) -> CFIndex;
@@ -65,6 +66,7 @@ unsafe extern "C" {
         key_cb: *const CFDictionaryKeyCallBacks,
         value_cb: *const CFDictionaryValueCallBacks,
     ) -> CFDictionaryRef;
+    pub fn CFDictionaryGetTypeID() -> usize;
     pub fn CFDictionaryGetValue(d: CFDictionaryRef, key: CFTypeRef) -> CFTypeRef;
     pub fn CFNumberCreate(alloc: CFAllocatorRef, kind: CFIndex, value: *const c_void) -> CFNumberRef;
     pub fn CFNumberGetValue(n: CFNumberRef, kind: CFIndex, out: *mut c_void) -> u8;
