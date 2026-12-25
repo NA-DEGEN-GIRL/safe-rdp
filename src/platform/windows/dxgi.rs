@@ -5,18 +5,21 @@
 //! Outputs are duplicated with `IDXGIOutput5::DuplicateOutput1` asking for B8G8R8A8, so the OS
 //! converts HDR / advanced-color and other non-BGRA desktops; systems without it fall back to
 //! `IDXGIOutput1::DuplicateOutput`. Rotated outputs are turned upright while copying, and after
-//! the first frame only the regions DXGI reports as dirty or moved are copied off the GPU.
+//! the first frame only the regions DXGI reports as dirty or moved are copied off the GPU (and
+//! compared by the encoder: `DxgiCapture::changes`).
 //!
 //! windows-sys has no COM interface bindings, so the handful of vtable slots used here are
 //! declared by hand. Slot numbers and IIDs were taken from the Windows SDK 10.0.26100 headers
 //! (dxgi.h, dxgi1_2.h, dxgi1_5.h, d3d11.h, C interface section).
 
 use super::mem::LockedBuf;
+use crate::codec::Rect;
 use crate::screen::Area;
 use crate::util::{Error, Result};
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{POINT, RECT};
 use windows_sys::core::GUID;
@@ -63,12 +66,26 @@ const D3D11_MAP_READ: u32 = 1;
 
 /// How long opening waits for each output's first image (normally it is there at once).
 const FIRST_FRAME_MS: u32 = 200;
+/// How long the devices of a closed capture are kept for the next one.
+const KEEP_DEVICES: Duration = Duration::from_secs(300);
 /// With several outputs: how long to block in one output's wait before looking at the others.
 const WAIT_SLICE_MS: u32 = 8;
 /// Above this many changed regions (or 3/4 of the screen) one full copy is cheaper.
 const MAX_REGIONS: usize = 256;
 /// Sanity limit for the dirty/move rectangle lists DXGI asks us to make room for.
 const MAX_META_ENTRIES: usize = 1 << 20;
+/// Changed regions remembered for `DxgiCapture::changes`; beyond that, everything has changed.
+const MAX_CHANGES: usize = 4096;
+
+#[repr(C)]
+struct DxgiAdapterDesc {
+    description: [u16; 128],
+    /// Vendor, device, subsystem and revision.
+    ids: [u32; 4],
+    /// Dedicated video, dedicated system and shared memory.
+    memory: [usize; 3],
+    luid: [u32; 2],
+}
 
 #[repr(C)]
 struct DxgiOutputDesc {
@@ -419,6 +436,89 @@ fn enum_outputs() -> Result<(Vec<Com>, Vec<Found>)> {
     }
 }
 
+/// The adapter's identity, which changes when its driver restarts.
+fn luid(adapter: &Com) -> Result<[u32; 2]> {
+    unsafe {
+        let get_desc: unsafe extern "system" fn(*mut c_void, *mut DxgiAdapterDesc) -> HRESULT = adapter.slot(8);
+        let mut d: DxgiAdapterDesc = std::mem::zeroed();
+        hr(get_desc(adapter.0, &mut d), "IDXGIAdapter::GetDesc")?;
+        Ok(d.luid)
+    }
+}
+
+/// A D3D11 device and its immediate context. Only one capture uses it at a time.
+struct Device {
+    adapter: [u32; 2],
+    device: Com,
+    context: Com,
+}
+
+// Handed from one thread to another as a whole: whoever owns it is the only one to use it.
+unsafe impl Send for Device {}
+
+impl Device {
+    /// Lets go of what was used with it, and says whether it still works.
+    fn rest(&self) -> bool {
+        unsafe {
+            let (flush, removed): (unsafe extern "system" fn(*mut c_void), unsafe extern "system" fn(*mut c_void) -> HRESULT) =
+                (self.context.slot(111), self.device.slot(39));
+            // The staging textures, and with them the pictures in them, go only now.
+            flush(self.context.0);
+            removed(self.device.0) >= 0
+        }
+    }
+}
+
+/// Devices of closed captures. Creating one takes 200 to 400 ms: nearly all of the time it takes
+/// to show another monitor, or a user prompt and the desktop after it, and a good part of
+/// coming back after a short break.
+struct Kept {
+    /// Each with the time until which it is kept.
+    devices: Vec<(Device, Instant)>,
+    /// The latest capture did not open, with new devices either: it is not up to them (a full
+    /// screen program, a prompt only the service can see).
+    blameless: bool,
+    /// A thread is there to let go of them when their time is up.
+    swept: bool,
+}
+
+static KEPT: Mutex<Kept> = Mutex::new(Kept { devices: Vec::new(), blameless: false, swept: false });
+
+fn kept() -> MutexGuard<'static, Kept> {
+    KEPT.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Keeps `devices` for `KEEP_DEVICES`, or until the next capture takes them.
+fn keep(devices: Vec<Device>) {
+    let until = Instant::now() + KEEP_DEVICES;
+    let devices: Vec<_> = devices.into_iter().filter(Device::rest).map(|d| (d, until)).collect();
+    let mut k = kept();
+    k.devices.extend(devices);
+    if k.devices.is_empty() || std::mem::replace(&mut k.swept, true) {
+        return;
+    }
+    drop(k);
+    let sweeper = std::thread::Builder::new().name("dxgi-idle".into()).spawn(|| {
+        loop {
+            let mut k = kept();
+            let now = Instant::now();
+            let old: Vec<_> = k.devices.extract_if(.., |d| d.1 <= now).collect();
+            let Some(until) = k.devices.iter().map(|d| d.1).min() else {
+                k.swept = false;
+                return;
+            };
+            drop(k);
+            drop(old);
+            std::thread::sleep(until - now);
+        }
+    });
+    if sweeper.is_err() {
+        let mut k = kept();
+        k.devices.clear();
+        k.swept = false;
+    }
+}
+
 /// D3D11 device and immediate context on `adapter`.
 fn create_device(adapter: &Com) -> Result<(Com, Com)> {
     unsafe {
@@ -476,7 +576,7 @@ enum FrameUse {
 
 /// `image`: the frame came with a desktop image; `presented`: the image changed since the last
 /// frame (a nonzero LastPresentTime; zero means only the pointer moved or changed shape, and
-/// such a frame may come without an image); `have_first`: an image was copied before.
+/// such a frame may come without an image); `have_first`: a presented image was copied before.
 fn frame_use(image: bool, presented: bool, have_first: bool) -> FrameUse {
     match (image, presented) {
         (false, true) => FrameUse::Broken,
@@ -501,14 +601,31 @@ struct Output {
     rotation: Rotation,
     /// Image size and the rotation applied to it, fixed by the first frame.
     texture: Option<(u32, u32, Rotation)>,
+    /// A presented image was copied. The one that comes with a frame for a moving pointer right
+    /// after the start is all black.
+    presented: bool,
     dirty: Vec<RECT>,
     moves: Vec<MoveRect>,
 }
 
+/// Where the picture changed since the encoder last asked (None: anywhere).
+struct Changes(Option<Vec<Rect>>);
+
+impl Changes {
+    fn add(&mut self, r: Region, ox: usize, oy: usize) {
+        match &mut self.0 {
+            Some(v) if v.len() < MAX_CHANGES => {
+                v.push(Rect { x: ox + r.x0 as usize, y: oy + r.y0 as usize, w: (r.x1 - r.x0) as usize, h: (r.y1 - r.y0) as usize });
+            }
+            all => *all = None,
+        }
+    }
+}
+
 impl Output {
-    /// Waits up to `timeout_ms` for a new image and copies what changed into `dst` (`stride`
-    /// bytes per row). Ok(true) if any pixels were updated.
-    fn poll(&mut self, timeout_ms: u32, dst: &mut [u8], stride: usize) -> Result<bool> {
+    /// Waits up to `timeout_ms` for a new image, copies what changed into `dst` (`stride` bytes
+    /// per row) and adds it to `changes`. Ok(true) if any pixels were updated.
+    fn poll(&mut self, timeout_ms: u32, dst: &mut [u8], stride: usize, changes: &mut Changes) -> Result<bool> {
         unsafe {
             type Acquire = unsafe extern "system" fn(*mut c_void, u32, *mut DxgiOutduplFrameInfo, *mut *mut c_void) -> HRESULT;
             let acquire: Acquire = self.dupl.slot(8);
@@ -522,8 +639,9 @@ impl Output {
             hr(r, "AcquireNextFrame")?;
             let resource = Com(res);
             // The frame is held until released, whatever it carries.
-            let changed = match frame_use(!resource.0.is_null(), info.last_present_time != 0, self.texture.is_some()) {
-                FrameUse::Copy => self.update(&resource, &info, dst, stride),
+            let presented = info.last_present_time != 0;
+            let changed = match frame_use(!resource.0.is_null(), presented, self.presented) {
+                FrameUse::Copy => self.update(&resource, &info, dst, stride, changes).inspect(|_| self.presented |= presented),
                 FrameUse::Skip => Ok(false),
                 FrameUse::Broken => Err("AcquireNextFrame returned no image".into()),
             };
@@ -534,7 +652,14 @@ impl Output {
     }
 
     /// Copies the acquired image (all of it, or only what changed) into `dst`.
-    unsafe fn update(&mut self, resource: &Com, info: &DxgiOutduplFrameInfo, dst: &mut [u8], stride: usize) -> Result<bool> {
+    unsafe fn update(
+        &mut self,
+        resource: &Com,
+        info: &DxgiOutduplFrameInfo,
+        dst: &mut [u8],
+        stride: usize,
+        changes: &mut Changes,
+    ) -> Result<bool> {
         unsafe {
             let tex = resource.query(&IID_ID3D11TEXTURE2D)?;
             let get_desc: unsafe extern "system" fn(*mut c_void, *mut D3d11Texture2dDesc) = tex.slot(10);
@@ -555,8 +680,8 @@ impl Output {
                 })?,
             };
             // Until the first image is in, everything has to be copied.
-            let regions = match (self.texture, info.total_metadata_buffer_size) {
-                (Some(_), n) if n > 0 => self.changed_regions(n, tw, th),
+            let regions = match info.total_metadata_buffer_size {
+                n if n > 0 && self.presented => self.changed_regions(n, tw, th),
                 _ => None,
             };
             if regions.as_ref().is_some_and(Vec::is_empty) {
@@ -586,16 +711,17 @@ impl Output {
             let mut m: D3d11MappedSubresource = std::mem::zeroed();
             hr(map(ctx.0, staging, 0, D3D11_MAP_READ, 0, &mut m), "Map")?;
             let pitch = m.row_pitch as usize;
+            let full = [Region::full(tw, th)];
+            let list = regions.as_deref().unwrap_or(&full);
             let ok = !m.data.is_null() && pitch >= tw as usize * 4 && {
                 let src = std::slice::from_raw_parts(m.data as *const u8, (th as usize - 1) * pitch + tw as usize * 4);
-                let full = [Region::full(tw, th)];
-                let list = regions.as_deref().unwrap_or(&full);
                 list.iter().all(|&r| blit(src, pitch, tw, th, rot, r, dst, stride, self.ox, self.oy))
             };
             unmap(ctx.0, staging, 0);
             if !ok {
                 return Err("desktop image does not fit the capture buffer".into());
             }
+            list.iter().for_each(|&r| changes.add(rot.map_region(tw, th, r), self.ox, self.oy));
             self.texture = Some((tw, th, rot));
             Ok(true)
         }
@@ -651,7 +777,10 @@ impl Output {
 pub struct DxgiCapture {
     pub area: Area,
     outputs: Vec<Output>,
+    /// The devices the outputs use, and any others kept from the capture before.
+    devices: Vec<Device>,
     pixels: LockedBuf,
+    changes: Changes,
     /// The first image was read while opening and has not been reported by `next_frame` yet.
     primed: bool,
     /// Output whose wait `next_frame` blocks in next (several outputs only).
@@ -677,8 +806,26 @@ impl DxgiCapture {
         if monitors.is_empty() || !monitors.iter().all(|m| contains(area, *m)) {
             return Err("monitors do not fit the capture area".into());
         }
+        let (ready, blameless) = {
+            let mut k = kept();
+            (std::mem::take(&mut k.devices), k.blameless)
+        };
+        let mut devices: Vec<Device> = ready.into_iter().map(|d| d.0).filter(Device::rest).collect();
+        let reused = !devices.is_empty();
+        let mut r = DxgiCapture::open_with(area, monitors, &mut devices);
+        if r.is_err() && reused && !blameless {
+            devices.clear();
+            r = DxgiCapture::open_with(area, monitors, &mut devices);
+        }
+        kept().blameless = r.is_err();
+        keep(devices);
+        r
+    }
+
+    /// Opens with `devices` as far as they fit, adding what is missing; the capture takes them
+    /// all along.
+    fn open_with(area: Area, monitors: &[Area], devices: &mut Vec<Device>) -> Result<DxgiCapture> {
         let (adapters, found) = enum_outputs()?;
-        let mut devices: Vec<Option<(Com, Com)>> = adapters.iter().map(|_| None).collect();
         let mut outputs = Vec::with_capacity(monitors.len());
         for m in monitors {
             let o = found
@@ -686,14 +833,20 @@ impl DxgiCapture {
                 .find(|o| o.rect == *m)
                 .ok_or_else(|| Error::msg(format!("no DXGI output shows the monitor at ({}, {})", m.left, m.top)))?;
             let rotation = Rotation::from_dxgi(o.rotation).ok_or("unknown display rotation")?;
-            let (device, context) = match &mut devices[o.adapter] {
-                Some(d) => &*d,
-                slot => &*slot.insert(create_device(&adapters[o.adapter])?),
+            let adapter = luid(&adapters[o.adapter])?;
+            let i = match devices.iter().position(|d| d.adapter == adapter) {
+                Some(i) => i,
+                None => {
+                    let (device, context) = create_device(&adapters[o.adapter])?;
+                    devices.push(Device { adapter, device, context });
+                    devices.len() - 1
+                }
             };
-            let dupl = duplicate(&o.output, device)?;
+            let d = &devices[i];
+            let dupl = duplicate(&o.output, &d.device)?;
             outputs.push(Output {
-                device: device.share(),
-                context: context.share(),
+                device: d.device.share(),
+                context: d.context.share(),
                 dupl,
                 staging: None,
                 width: m.width as u32,
@@ -702,54 +855,60 @@ impl DxgiCapture {
                 oy: (m.top - area.top) as usize,
                 rotation,
                 texture: None,
+                presented: false,
                 dirty: Vec::new(),
                 moves: Vec::new(),
             });
         }
         let len = area.width as usize * area.height as usize * 4;
-        let mut cap = DxgiCapture { area, outputs, pixels: LockedBuf::new(len), primed: false, turn: 0 };
+        let (mut pixels, mut changes, mut primed) = (LockedBuf::new(len), Changes(None), false);
         // Read the first images now: they are normally there at once, and this proves that the
         // format and size are usable before the caller commits to DXGI.
         let stride = area.width as usize * 4;
-        for o in &mut cap.outputs {
+        for o in &mut outputs {
             // A frame for a moving pointer may come first: wait on for the image while there is time.
             let deadline = Instant::now() + Duration::from_millis(FIRST_FRAME_MS as u64);
             loop {
                 let left = deadline.saturating_duration_since(Instant::now()).as_millis() as u32;
-                cap.primed |= o.poll(left, cap.pixels.as_mut_slice(), stride)?;
-                if o.texture.is_some() || left == 0 {
+                primed |= o.poll(left, pixels.as_mut_slice(), stride, &mut changes)?;
+                if o.presented || left == 0 {
                     break;
                 }
             }
         }
-        Ok(cap)
+        Ok(DxgiCapture { area, outputs, devices: std::mem::take(devices), pixels, changes, primed, turn: 0 })
     }
 
     pub fn pixels(&self) -> &[u8] {
         self.pixels.as_slice()
     }
 
+    /// Where `pixels()` changed since the last call; None: anywhere.
+    pub fn changes(&mut self) -> Option<Vec<Rect>> {
+        self.changes.0.replace(Vec::new())
+    }
+
     /// Waits up to `timeout_ms` for a new desktop image. Ok(true) if `pixels()` was updated.
     pub fn next_frame(&mut self, timeout_ms: u32) -> Result<bool> {
         let stride = self.area.width as usize * 4;
-        let dst = self.pixels.as_mut_slice();
+        let (dst, changes) = (self.pixels.as_mut_slice(), &mut self.changes);
         if std::mem::take(&mut self.primed) {
             // Report the image read while opening, with anything newer folded in.
             for o in &mut self.outputs {
-                o.poll(0, dst, stride)?;
+                o.poll(0, dst, stride, changes)?;
             }
             return Ok(true);
         }
         match self.outputs.as_mut_slice() {
             [] => return Ok(false),
-            [only] => return only.poll(timeout_ms, dst, stride),
+            [only] => return only.poll(timeout_ms, dst, stride, changes),
             _ => {}
         }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
         loop {
             let mut changed = false;
             for o in &mut self.outputs {
-                changed |= o.poll(0, dst, stride)?;
+                changed |= o.poll(0, dst, stride, changes)?;
             }
             let left = deadline.saturating_duration_since(Instant::now()).as_millis().min(u32::MAX as u128) as u32;
             if changed || left == 0 {
@@ -757,13 +916,21 @@ impl DxgiCapture {
             }
             // Sleep in one output's wait for a moment, taking turns, then look at all of them.
             self.turn = (self.turn + 1) % self.outputs.len();
-            if self.outputs[self.turn].poll(left.min(WAIT_SLICE_MS), dst, stride)? {
+            if self.outputs[self.turn].poll(left.min(WAIT_SLICE_MS), dst, stride, changes)? {
                 for o in &mut self.outputs {
-                    o.poll(0, dst, stride)?;
+                    o.poll(0, dst, stride, changes)?;
                 }
                 return Ok(true);
             }
         }
+    }
+}
+
+impl Drop for DxgiCapture {
+    fn drop(&mut self) {
+        // The duplications and pictures go first.
+        self.outputs.clear();
+        keep(std::mem::take(&mut self.devices));
     }
 }
 
@@ -851,6 +1018,21 @@ mod tests {
         // A new picture without the image is not something DXGI does.
         assert_eq!(frame_use(false, true, true), FrameUse::Broken);
         assert_eq!(frame_use(false, true, false), FrameUse::Broken);
+    }
+
+    #[test]
+    fn changes_are_remembered_up_to_a_number() {
+        let r = Region { x0: 1, y0: 2, x1: 11, y1: 22 };
+        let mut c = Changes(None);
+        c.add(r, 100, 200);
+        assert_eq!(c.0, None);
+        c.0 = Some(Vec::new());
+        c.add(r, 100, 200);
+        assert_eq!(c.0, Some(vec![Rect { x: 101, y: 202, w: 10, h: 20 }]));
+        (1..MAX_CHANGES).for_each(|_| c.add(r, 0, 0));
+        assert_eq!(c.0.as_ref().map(Vec::len), Some(MAX_CHANGES));
+        c.add(r, 0, 0);
+        assert_eq!(c.0, None);
     }
 
     #[test]
@@ -1019,7 +1201,8 @@ mod tests {
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
-            while d.next_frame(30).unwrap() {}
+            // Until it is quiet, if it ever is.
+            while d.next_frame(30).unwrap() && t.elapsed() < Duration::from_secs(4) {}
             let mut g = GdiCapture::new(area).unwrap();
             let similarity = same(d.pixels(), g.capture().unwrap());
             eprintln!(
@@ -1032,5 +1215,44 @@ mod tests {
             );
             assert!(similarity > 0.97);
         }
+    }
+
+    #[test]
+    #[ignore = "captures the real screen; run with --ignored"]
+    fn reopening_is_quick_and_changes_are_complete() {
+        use crate::screen::MonitorSel;
+        use super::super::capture;
+        crate::platform::init_process();
+        let area = capture::resolve(MonitorSel::Primary).unwrap();
+        let mut took = Vec::new();
+        for _ in 0..4 {
+            let t = Instant::now();
+            let mut d = DxgiCapture::new(area).unwrap();
+            took.push(t.elapsed().as_millis());
+            assert!(d.next_frame(0).unwrap() && d.outputs.iter().all(|o| o.presented));
+            assert!(d.pixels().as_chunks::<4>().0.iter().any(|p| p[..3] != [0; 3]), "a black first picture");
+            assert_eq!(d.changes(), None);
+            // The picture before and the changes reported since make the new picture.
+            let (w, t) = (area.width as usize, Instant::now());
+            let mut before = d.pixels().to_vec();
+            let (mut frames, mut rects) = (0, 0);
+            while t.elapsed() < Duration::from_millis(1500) {
+                if !d.next_frame(20).unwrap() {
+                    continue;
+                }
+                let Some(changes) = d.changes() else { continue };
+                (frames, rects) = (frames + 1, rects + changes.len());
+                for r in changes {
+                    for y in r.y..r.y + r.h {
+                        let span = (y * w + r.x) * 4..(y * w + r.x + r.w) * 4;
+                        before[span.clone()].copy_from_slice(&d.pixels()[span]);
+                    }
+                }
+                assert!(before == d.pixels(), "something changed that was not reported");
+            }
+            eprintln!("{frames} frames, {rects} changes");
+        }
+        eprintln!("opened in {took:?} ms");
+        assert!(kept().devices.len() == 1 && kept().swept);
     }
 }

@@ -5,6 +5,7 @@ mod channel;
 mod codec;
 mod crypto;
 mod files;
+mod flow;
 mod host;
 mod json;
 mod keys;
@@ -67,7 +68,8 @@ HOST OPTIONS:
   --allow-non-tailscale    Permit binding/peers outside Tailscale ranges (not recommended)
   --monitor <n|all>        Monitor shown first, 1 = primary (default), or 'all'; viewers can
                            switch to any monitor of this machine
-  --fps <n>                Frame rate cap (default 30)
+  --fps <n>                Frame rate cap (default 60 while the viewer's mouse or keyboard
+                           is in use, else 30)
   --quality <q>            Picture quality for viewers that do not ask: lossless | balanced | low
   --clipboard              Allow text clipboard sharing (viewer must opt in too)
   --files                  Allow file transfer (uploads to Downloads/safe-rdp, pulling copied files)
@@ -339,7 +341,7 @@ fn parse_host(args: &[String], service: bool) -> Result<HostCli> {
         port: proto::DEFAULT_PORT,
         policy: PeerPolicy { allow: vec![], allow_non_tailscale: false, loopback_ok: false },
         monitor: MonitorSel::Primary,
-        max_fps: 30,
+        max_fps: None,
         clipboard: false,
         view_only: false,
         sas: false,
@@ -365,7 +367,7 @@ fn parse_host(args: &[String], service: bool) -> Result<HostCli> {
             }
             "--allow-non-tailscale" => o.policy.allow_non_tailscale = true,
             "--monitor" => o.monitor = parse_monitor(next(&mut it, a)?)?,
-            "--fps" => o.max_fps = next(&mut it, a)?.parse().ok().filter(|f| (1..=120).contains(f)).ok_or("--fps expects 1-120")?,
+            "--fps" => o.max_fps = Some(next(&mut it, a)?.parse().ok().filter(|f| (1..=120).contains(f)).ok_or("--fps expects 1-120")?),
             "--quality" => o.default_quality = parse_quality(next(&mut it, a)?)? as u32,
             "--clipboard" => o.clipboard = true,
             "--files" => o.files = true,

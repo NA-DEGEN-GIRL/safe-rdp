@@ -58,6 +58,9 @@ pub fn request_sas() -> bool {
     false
 }
 
+/// Whether the host goes before ordinary programs (nothing to do here).
+pub fn prioritise(_on: bool) {}
+
 /// This machine's name as shown to viewers (without `.local`).
 pub fn hostname() -> String {
     let mut buf = [0u8; 256];

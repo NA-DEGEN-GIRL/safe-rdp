@@ -75,6 +75,12 @@ pub const HELLO_PRIVACY: u8 = 2;
 /// The hello opens an automatic reconnect: it may take over only a session that its own viewer
 /// (the same `instance`) started, never another viewer's.
 pub const HELLO_RECONNECT: u8 = 4;
+/// The viewer takes `codec::ENC_COPY` tiles.
+pub const HELLO_COPY: u8 = 8;
+
+/// The notice of a host that has been unable to capture its screen for a while; the viewers
+/// know it and show it in the user's language until there is a picture again.
+pub const SCREEN_BLOCKED: &str = "the host cannot show its screen right now: it is locked or asks for an administrator (the service shows those too)";
 
 /// Settings the viewer can change during a session (`ClientMsg::Set`); the host confirms
 /// the value actually in effect with `ServerMsg::State` using the same key.

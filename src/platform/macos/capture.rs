@@ -451,6 +451,11 @@ impl Capturer {
         }
     }
 
+    /// Where `pixels()` changed since the last call; None: anywhere.
+    pub fn changes(&mut self) -> Option<Vec<crate::codec::Rect>> {
+        None
+    }
+
     /// The most recent image: BGRA, top-down, `width*height*4` bytes.
     pub fn pixels(&self) -> &[u8] {
         self.out.as_slice()

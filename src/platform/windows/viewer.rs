@@ -16,14 +16,13 @@
 
 use super::capture::CURSOR_IDS;
 use super::clipboard::Clipboard;
-use super::mem::LockedBuf;
 use super::toolbar::{self, Bar, BarModel, Feature, Overlay, ToastAction, Toasts, Tone, Txt, tr, trf};
 use crate::channel::{RecordReader, RecordWriter};
-use crate::codec::{self, Rect};
+use crate::codec::Rect;
 use crate::files;
 use crate::proto::*;
 use crate::util::{Error, Result, Secret, wide};
-use crate::viewer::{self as core, Connection, EndKind, Next, OutQueue, Pull, ViewerOptions};
+use crate::viewer::{self as core, Connection, EndKind, Framebuffer, Next, OutQueue, Pull, ViewerOptions};
 use crate::{bail, log};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -67,9 +66,6 @@ const MOD_CTRL: u8 = 1;
 const MOD_ALT: u8 = 2;
 const MOD_WIN: u8 = 4;
 
-const PING_EVERY: Duration = Duration::from_secs(2);
-/// Silence after which the bar warns that the host is not responding.
-const QUIET_WARN_MS: u64 = 6000;
 const MAX_DOWNLOADS: usize = 8;
 /// Events waiting for the UI thread beyond which host-driven ones (notices, settings,
 /// toasts) are dropped; notices and settings are merged into a queued one first.
@@ -91,14 +87,6 @@ const READER_EXIT_WAIT: Duration = Duration::from_secs(1);
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-struct Framebuffer {
-    w: usize,
-    h: usize,
-    px: LockedBuf,
-    dirty: Option<Rect>,
-    resizes: core::ResizePacer,
 }
 
 struct Saved {
@@ -183,13 +171,9 @@ impl App {
         post_event(&self.events, &self.events_posted, self.hwnd(), ev);
     }
 
-    /// The framebuffer, locked on the UI thread / on a session's reader (`core::FrameLock`).
+    /// The framebuffer, locked on the UI thread (`core::FrameLock`).
     fn ui_fb(&self) -> MutexGuard<'_, Framebuffer> {
         self.fb.ui().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    fn reader_fb(&self) -> MutexGuard<'_, Framebuffer> {
-        self.fb.reader().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -298,8 +282,7 @@ struct Session {
     ended: AtomicBool,
     frames: AtomicU64,
     rx_bytes: AtomicU64,
-    last_rx_ms: AtomicU64,
-    rtt_ms: AtomicU64,
+    pulse: Arc<core::Pulse>,
     last_notice_ms: AtomicU64,
     /// Play incoming audio.
     sound: AtomicBool,
@@ -563,13 +546,7 @@ fn run_window(target: &str, mut opts: ViewerOptions, psk: Secret<32>) -> Result<
     }
     let app = App {
         hwnd: AtomicUsize::new(0),
-        fb: core::FrameLock::new(Framebuffer {
-            w,
-            h,
-            px: LockedBuf::new(w * h * 4),
-            dirty: None,
-            resizes: core::ResizePacer::new(Instant::now()),
-        }),
+        fb: core::FrameLock::new(Framebuffer::new(w, h)),
         fb_w: AtomicU32::new(w as u32),
         fb_h: AtomicU32::new(h as u32),
         resized: AtomicBool::new(false),
@@ -692,7 +669,7 @@ fn run_window(target: &str, mut opts: ViewerOptions, psk: Secret<32>) -> Result<
     // Pending reconnect results hold live connections: close them.
     lock(&app.events).clear();
     // Wipe the remote screen contents before exiting.
-    app.ui_fb().px = LockedBuf::new(0);
+    app.ui_fb().clear();
     match ui.and_then(|u| u.exit_error) {
         Some(e) => Err(e.into()),
         None => Ok(()),
@@ -727,14 +704,9 @@ unsafe fn next_message(msg: &mut MSG, after_host: bool) -> bool {
 
 fn writer_loop(s: &Session, mut w: RecordWriter<TcpStream>) {
     let mut buf = Vec::with_capacity(64);
-    let mut last_ping: Option<Instant> = None;
     let r = (|| -> Result<()> {
         loop {
-            if last_ping.is_none_or(|t| t.elapsed() >= PING_EVERY) {
-                s.send(ClientMsg::Ping(s.ms()));
-                last_ping = Some(Instant::now());
-            }
-            match s.out.next(Duration::from_millis(500)) {
+            match s.out.next(Duration::from_secs(60)) {
                 Next::Closed => return Ok(()),
                 Next::Idle => {}
                 Next::Msg(m) => {
@@ -765,7 +737,7 @@ impl Drop for EndOnPanic<'_> {
     }
 }
 
-fn reader_loop(s: &Session, mut reader: RecordReader<TcpStream>) {
+fn reader_loop(s: &Session, mut reader: RecordReader<core::Heard>) {
     let _end = EndOnPanic(s);
     let mut audio = AudioSink::default();
     let mut downloads = Downloads::default();
@@ -779,7 +751,7 @@ type Ending = (EndKind, Error);
 
 fn read_session(
     s: &Session,
-    reader: &mut RecordReader<TcpStream>,
+    reader: &mut RecordReader<core::Heard>,
     audio: &mut AudioSink,
     downloads: &mut Downloads,
 ) -> std::result::Result<(), Ending> {
@@ -792,7 +764,6 @@ fn read_session(
             return Ok(());
         }
         s.rx_bytes.fetch_add(rec.len() as u64 + 20, Ordering::Relaxed);
-        s.last_rx_ms.store(s.ms(), Ordering::Relaxed);
         let msg = ServerMsg::decode(rec).map_err(|e| fatal(format!("protocol error: {e}").into()))?;
         match msg {
             ServerMsg::Tiles(p) => {
@@ -811,12 +782,7 @@ fn read_session(
                     c.set(t);
                 }
             }
-            ServerMsg::Pong(t) => {
-                let now = s.ms();
-                if t <= now {
-                    s.rtt_ms.store(now - t, Ordering::Relaxed);
-                }
-            }
+            ServerMsg::Pong(t) => s.pulse.pong(t),
             ServerMsg::Notice(text) => {
                 let text = host_text(&text, true);
                 log!("host: {}", host_line(&text));
@@ -836,81 +802,22 @@ fn read_session(
 
 /// Applies one tiles message of session `s`; returns true when it completed a frame.
 fn apply_tiles(app: &App, s: &Session, dec: &mut core::TileDecoder, p: &[u8]) -> Result<bool> {
-    let hdr = codec::parse_header(p)?;
-    let size = (hdr.width, hdr.height);
-    // A new size gets its buffer allocated and page-locked, and the old one wiped (up to
-    // 256 MiB each), outside the lock: under it only the buffers are swapped, so the UI thread
-    // never waits for either. Declared before `fb`, so even an early return drops them after
-    // the lock is released.
-    let (mut fresh, mut old) = (None, None);
-    let mut fb = loop {
-        let mut fb = app.reader_fb();
-        // Ended while it waited (paced, or allocating): the framebuffer may be a newer
-        // session's already, which an older message must not resize or draw on.
-        if s.is_ended() {
-            return Ok(false);
-        }
-        if (fb.w, fb.h) == size || fresh.is_some() {
-            break fb;
-        }
-        if hdr.width * hdr.height > MAX_PIXELS {
-            bail!("remote screen {}x{} is too large", hdr.width, hdr.height);
-        }
-        let wait = fb.resizes.wait(Instant::now());
-        drop(fb);
-        std::thread::sleep(wait);
-        // This reader's own copy of the screen goes first, so that two screens' worth is
-        // held at most: the old framebuffer and the new one, then the new one and a new copy.
-        dec.forget();
-        fresh = Some(LockedBuf::new(hdr.width * hdr.height * 4));
-    };
-    if (fb.w, fb.h) != size
-        && let Some(px) = fresh.take()
-    {
-        log!("remote screen is now {}x{}", hdr.width, hdr.height);
-        old = Some(std::mem::replace(&mut fb.px, px));
-        (fb.w, fb.h) = size;
-        fb.dirty = Some(Rect { x: 0, y: 0, w: fb.w, h: fb.h });
+    // Asked under the lock: once the session has ended, the framebuffer may be a newer one's.
+    let live = || !s.is_ended();
+    let resized = |fb: &Framebuffer| {
         app.fb_w.store(fb.w as u32, Ordering::SeqCst);
         app.fb_h.store(fb.h as u32, Ordering::SeqCst);
         app.resized.store(true, Ordering::SeqCst);
-    }
-    drop(fb);
-    // A replaced (or unneeded) buffer is wiped with the lock released, and before this reader
-    // makes its own copy of the screen at the new size.
-    drop((old, fresh));
-    // Decoded without the lock (`core::TileDecoder`): only copying the rects drawn takes it,
-    // a band at a time, so the UI thread waits for one band at most.
-    if let Some(b) = dec.decode(p, hdr.width, hdr.height)? {
-        let mut at = (0, 0);
-        loop {
-            let mut fb = app.reader_fb();
-            if s.is_ended() {
-                return Ok(false);
-            }
-            // Resized again meanwhile (by an older session's reader): this message is outdated.
-            if (fb.w, fb.h) != size {
-                break;
-            }
-            if dec.copy(fb.px.as_mut_slice(), &mut at) {
-                fb.dirty = Some(match fb.dirty {
-                    None => b,
-                    Some(d) => {
-                        let (x0, y0) = (d.x.min(b.x), d.y.min(b.y));
-                        let (x1, y1) = ((d.x + d.w).max(b.x + b.w), (d.y + d.h).max(b.y + b.h));
-                        Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
-                    }
-                });
-                break;
-            }
-        }
-    }
-    if hdr.last {
+    };
+    let Some(u) = dec.apply(p, &app.fb, live, resized)? else { return Ok(false) };
+    if u.last {
         // Acked on this session's own queue: never on a newer session after a reconnect.
-        s.send(ClientMsg::Ack(hdr.frame));
+        s.send(ClientMsg::Ack(u.frame));
+    }
+    if u.shown {
         post_once(app.hwnd(), &app.frame_posted, WM_APP_FRAME);
     }
-    Ok(hdr.last)
+    Ok(u.last)
 }
 
 /// Decodes and plays the host's audio while sound is on.
@@ -1122,7 +1029,7 @@ fn send_file(s: &Session, path: &Path, id: u32) -> Result<bool> {
 impl Ui {
     /// Makes `conn` the live session and starts its threads.
     fn install(&mut self, conn: Connection, reconnected: bool) {
-        let Connection { host_name, monitors, monitor, stream, reader, writer, flags, .. } = conn;
+        let Connection { host_name, monitors, monitor, stream, pulse, reader, writer, flags, .. } = conn;
         self.generation += 1;
         let view_only = self.opts.view_only || flags & F_VIEW_ONLY != 0;
         let session = Arc::new(Session {
@@ -1136,8 +1043,7 @@ impl Ui {
             ended: AtomicBool::new(false),
             frames: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
-            last_rx_ms: AtomicU64::new(0),
-            rtt_ms: AtomicU64::new(UNSET),
+            pulse,
             last_notice_ms: AtomicU64::new(UNSET),
             sound: AtomicBool::new(self.prefs.audio && flags & F_AUDIO != 0),
             pull: Mutex::new(Pull::default()),
@@ -1179,7 +1085,13 @@ impl Ui {
         let w = std::thread::Builder::new().name("send".into()).spawn(move || writer_loop(&s, writer));
         let s = session.clone();
         let r = std::thread::Builder::new().name("receive".into()).spawn(move || reader_loop(&s, reader));
-        if w.is_err() || r.is_err() {
+        let s = session.clone();
+        let l = std::thread::Builder::new().name("link".into()).spawn(move || {
+            if core::watch(&s.out, &s.pulse, |_| {}) {
+                s.end(EndKind::Network, core::SILENT.into());
+            }
+        });
+        if w.is_err() || r.is_err() || l.is_err() {
             session.end(EndKind::Network, "cannot start the session threads".into());
         }
         // An earlier session's reader was stopped with its session and ends by itself.
@@ -1291,7 +1203,7 @@ impl Ui {
         }
         let session = APP.get().unwrap().session();
         let reconnected = session.as_ref().is_some_and(|s| s.reconnected);
-        let unnamed = session.is_some_and(|s| s.flags & F_INSTANCE != 0 && s.rtt_ms.load(Ordering::Relaxed) == UNSET);
+        let unnamed = session.is_some_and(|s| s.flags & F_INSTANCE != 0 && s.pulse.rtt_ms().is_none());
         self.drop_session();
         log!("connection to {} lost: {reason}", self.host);
         let reason = reason_text(kind, &reason);
@@ -1641,14 +1553,12 @@ impl Ui {
                     m.status_short = format!("↓ {pct}%");
                     m.progress = Some(pct as f32 / 100.0);
                 } else {
-                    let quiet = s.ms().saturating_sub(s.last_rx_ms.load(Ordering::Relaxed));
-                    if quiet >= QUIET_WARN_MS {
-                        m.status = trf(Txt::NotResponding, &[&(quiet / 1000)]);
-                        m.status_short = format!("{} s", quiet / 1000);
+                    if let Some(quiet) = s.pulse.quiet() {
+                        m.status = trf(Txt::NotResponding, &[&quiet]);
+                        m.status_short = format!("{quiet} s");
                         m.warn = true;
                     } else {
-                        let rtt = s.rtt_ms.load(Ordering::Relaxed);
-                        let rtt = (rtt != UNSET).then_some(rtt);
+                        let rtt = s.pulse.rtt_ms();
                         m.status = core::stats_text(rtt, self.fps, self.mbps);
                         m.status_short = rtt.map_or_else(|| "– ms".to_string(), |r| format!("{} ms", r.min(9999)));
                     }
@@ -3274,8 +3184,7 @@ mod tests {
             ended: AtomicBool::new(false),
             frames: AtomicU64::new(0),
             rx_bytes: AtomicU64::new(0),
-            last_rx_ms: AtomicU64::new(0),
-            rtt_ms: AtomicU64::new(UNSET),
+            pulse: Arc::default(),
             last_notice_ms: AtomicU64::new(UNSET),
             sound: AtomicBool::new(false),
             pull: Mutex::new(Pull::default()),
@@ -4182,7 +4091,7 @@ mod tests {
             })
         };
 
-        let mut enc = codec::Encoder::new().unwrap();
+        let mut enc = crate::codec::Encoder::new().unwrap();
         let mut img = vec![0u8; w * h * 4];
         let start = Instant::now();
         let mut noticed = false;
@@ -4202,7 +4111,7 @@ mod tests {
                 }
             }
             frame = frame.wrapping_add(1);
-            for msg in codec::pack(frame, w, h, &enc.encode(&img, w, h)) {
+            for msg in crate::codec::pack(frame, w, h, &enc.encode(&img, w, h)) {
                 if lock(&writer).send(&msg).is_err() {
                     stop.store(true, Ordering::SeqCst);
                 }

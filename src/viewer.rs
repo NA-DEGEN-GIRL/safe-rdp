@@ -1,21 +1,23 @@
 //! Portable viewer plumbing: resolving the host, connecting, authenticating and the hello
 //! exchange (used by the platform viewers and by `probe`), plus the session helpers the
-//! platform viewers share: a prioritised send queue, the reconnect policy and link statistics.
+//! platform viewers share: a prioritised send queue, decoding pictures into the framebuffer,
+//! watching the link, the reconnect policy and link statistics.
 
 // The Windows viewer uses all of it; the X11 and Android viewers each leave some parts unused.
 #![cfg_attr(not(windows), allow(dead_code))]
 
 use crate::channel::{self, Deadline, Psk, RecordReader, RecordWriter};
-use crate::codec::{Decoder, Rect};
+use crate::codec::{self, Decoder, Rect};
 use crate::platform::mem::LockedBuf;
 use crate::proto::*;
 use crate::util::{Error, Result};
 use crate::{bail, log};
 use std::collections::VecDeque;
+use std::io::Read;
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Condvar, LockResult, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, LockResult, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 pub struct ViewerOptions {
     pub fullscreen: bool,
@@ -118,7 +120,8 @@ pub struct Connection {
     pub monitor: u8,
     pub addr: SocketAddr,
     pub stream: TcpStream,
-    pub reader: RecordReader<TcpStream>,
+    pub pulse: Arc<Pulse>,
+    pub reader: RecordReader<Heard>,
     pub writer: RecordWriter<TcpStream>,
     pub width: usize,
     pub height: usize,
@@ -165,7 +168,8 @@ fn greet<P: Psk + ?Sized>(stream: TcpStream, addr: SocketAddr, opts: &ViewerOpti
     let mut reader = RecordReader::new(Deadline { s: &stream, until }, keys.recv);
     let mut writer = RecordWriter::new(Deadline { s: &stream, until }, keys.send);
     let mut hello = Vec::new();
-    let mut flags = 0;
+    // Every viewer decodes with `TileDecoder`.
+    let mut flags = HELLO_COPY;
     if opts.audio {
         flags |= HELLO_AUDIO;
     }
@@ -198,7 +202,8 @@ fn greet<P: Psk + ?Sized>(stream: TcpStream, addr: SocketAddr, opts: &ViewerOpti
         s.set_write_timeout(Some(IO_TIMEOUT))?;
         Ok(s)
     };
-    let reader = reader.with_reader(session(stream.try_clone()?)?);
+    let pulse = Arc::new(Pulse::default());
+    let reader = reader.with_reader(Heard { s: session(stream.try_clone()?)?, pulse: pulse.clone() });
     let mut writer = writer.with_writer(session(stream.try_clone()?)?);
     let stream = session(stream)?;
     if opts.instance != 0 && instance == 0 && flags & F_INSTANCE != 0 {
@@ -207,7 +212,7 @@ fn greet<P: Psk + ?Sized>(stream: TcpStream, addr: SocketAddr, opts: &ViewerOpti
         writer.send(&named)?;
     }
     log!("connected to {host_name}: remote screen {width}x{height}");
-    Ok(Connection { host_name, monitors, monitor, addr, stream, reader, writer, width, height, flags })
+    Ok(Connection { host_name, monitors, monitor, addr, stream, pulse, reader, writer, width, height, flags })
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -378,6 +383,12 @@ impl OutQueue {
         }
     }
 
+    /// Waits `d` unless the queue is closed first; true if it is.
+    fn closed_within(&self, d: Duration) -> bool {
+        let r = self.space.wait_timeout_while(lock(&self.state), d, |s| !s.closed);
+        r.unwrap_or_else(PoisonError::into_inner).0.closed
+    }
+
     /// Drops everything queued and wakes all waiters; later sends fail.
     pub fn close(&self) {
         let mut s = lock(&self.state);
@@ -483,9 +494,51 @@ impl DecodeBudget {
     }
 }
 
+/// How long a frame that comes in several messages may take before what there is of it is shown.
+/// Quicker ones are shown whole: text that already scrolled over a page that did not yet looks
+/// broken, however briefly.
+const PART_AFTER: Duration = Duration::from_millis(100);
+/// Rects decoded and not shown yet beyond which they are shown, however soon that is.
+const MAX_DRAWN: usize = 1 << 16;
+
+/// The remote screen as the window shows it.
+pub struct Framebuffer {
+    pub w: usize,
+    pub h: usize,
+    /// BGRA, top-down.
+    pub px: LockedBuf,
+    /// What changed since the window last looked, and whether the size did.
+    pub dirty: Option<Rect>,
+    pub resized: bool,
+    resizes: ResizePacer,
+}
+
+impl Framebuffer {
+    pub fn new(w: usize, h: usize) -> Framebuffer {
+        let resizes = ResizePacer::new(Instant::now());
+        Framebuffer { w, h, px: LockedBuf::new(w * h * 4), dirty: None, resized: true, resizes }
+    }
+
+    /// Wipes the picture.
+    pub fn clear(&mut self) {
+        self.px = LockedBuf::new(0);
+        (self.w, self.h, self.dirty) = (0, 0, None);
+    }
+}
+
+/// What came of a tiles message.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Update {
+    pub frame: u32,
+    /// The frame is complete, for the viewer to acknowledge.
+    pub last: bool,
+    /// The framebuffer shows something new.
+    pub shown: bool,
+}
+
 /// A session reader's decoding. Each tiles message is decoded into the reader's own copy of
 /// the screen without any lock held, and only the rects it drew are then copied into the
-/// shared framebuffer, `COPY_BYTES` per turn at the lock (`copy`). A host can make one message
+/// shared framebuffer, `COPY_BYTES` per turn at the lock. A host can make one message
 /// take a second to decode (two screens of 64 Mpx), and the UI thread, which on Windows also
 /// serves the keyboard hook of the whole desktop, must never wait that long for the lock.
 pub struct TileDecoder {
@@ -494,44 +547,108 @@ pub struct TileDecoder {
     back: LockedBuf,
     w: usize,
     h: usize,
+    /// What is in it and not in the framebuffer yet.
+    drawn: Vec<Rect>,
+    /// When the frame that is coming in began to.
+    since: Option<Instant>,
     budget: DecodeBudget,
 }
 
 impl TileDecoder {
     pub fn new() -> Result<TileDecoder> {
-        Ok(TileDecoder { dec: Decoder::new()?, back: LockedBuf::new(0), w: 0, h: 0, budget: DecodeBudget::new(Instant::now()) })
+        let budget = DecodeBudget::new(Instant::now());
+        Ok(TileDecoder { dec: Decoder::new()?, back: LockedBuf::new(0), w: 0, h: 0, drawn: Vec::new(), since: None, budget })
     }
 
-    /// Decodes tiles message `p` for a `w`x`h` screen (a size the caller accepted) into the
-    /// reader's copy; returns the bounding box of what it drew, for `copy` to bring over.
-    pub fn decode(&mut self, p: &[u8], w: usize, h: usize) -> Result<Option<Rect>> {
-        check_screen_size(w, h)?;
+    /// Decodes tiles message `p` and brings `fb` up to date with the frame it completes, or with
+    /// what there is of one that takes long (`PART_AFTER`). A screen of another size replaces
+    /// the framebuffer then, not before: until the new picture is there the old one stays.
+    ///
+    /// `live` is asked with the framebuffer locked, before it is changed: false once it belongs
+    /// to a newer session, which a message for an older one must not draw on (`None`).
+    /// `resized` is told of a new size, under that lock as well.
+    pub fn apply(
+        &mut self,
+        p: &[u8],
+        fb: &FrameLock<Framebuffer>,
+        live: impl Fn() -> bool,
+        resized: impl FnOnce(&Framebuffer),
+    ) -> Result<Option<Update>> {
+        let hdr = codec::parse_header(p)?;
+        let (w, h) = (hdr.width, hdr.height);
         if (self.w, self.h) != (w, h) {
+            check_screen_size(w, h)?;
+            let wait = {
+                let mut fb = fb.reader().unwrap_or_else(PoisonError::into_inner);
+                if !live() {
+                    return Ok(None);
+                }
+                fb.resizes.wait(Instant::now())
+            };
+            std::thread::sleep(wait);
+            if self.w != 0 {
+                log!("remote screen is now {w}x{h}");
+            }
             // The old copy is wiped and freed before the new one is allocated.
             self.back = LockedBuf::new(0);
             self.back = LockedBuf::new(w * h * 4);
             (self.w, self.h) = (w, h);
+            self.drawn.clear();
+            self.since = None;
         }
-        let bbox = self.dec.apply(p, self.back.as_mut_slice(), w, h)?;
-        let pixels = self.dec.rects().iter().map(|r| r.w * r.h).sum();
-        if !self.budget.spend(Instant::now(), pixels, w * h) {
+        let since = *self.since.get_or_insert_with(Instant::now);
+        self.dec.apply(p, self.back.as_mut_slice(), w, h)?;
+        let rects = self.dec.rects();
+        if !self.budget.spend(Instant::now(), rects.iter().map(|r| r.w * r.h).sum(), w * h) {
             bail!("the host sends far more screen updates than a real host can");
         }
-        Ok(bbox)
+        self.drawn.extend_from_slice(rects);
+        if hdr.last {
+            self.since = None;
+        }
+        let shown = hdr.last || since.elapsed() >= PART_AFTER || self.drawn.len() > MAX_DRAWN;
+        if shown && !self.show(fb, live, resized) {
+            return Ok(None);
+        }
+        Ok(Some(Update { frame: hdr.frame, last: hdr.last, shown }))
     }
 
-    /// Wipes and frees the reader's copy of the screen; the next `decode` makes a new one. For a
-    /// size change, before the new framebuffer is allocated: the old one, the new one and this
-    /// copy (up to 256 MiB each) are then never held at once.
-    pub fn forget(&mut self) {
-        self.back = LockedBuf::new(0);
-        (self.w, self.h) = (0, 0);
-    }
-
-    /// Copies the rects the latest `decode` drew into `fb` (the same size), from `*at` (rect,
-    /// row) on, about `COPY_BYTES` per call; true once everything is copied.
-    pub fn copy(&self, fb: &mut [u8], at: &mut (usize, usize)) -> bool {
-        fb.len() != self.back.len() || copy_rects(self.back.as_slice(), fb, self.w, self.dec.rects(), at, COPY_BYTES)
+    /// Copies what was drawn into `fb`; false if it is not `live`.
+    fn show(&mut self, fb: &FrameLock<Framebuffer>, live: impl Fn() -> bool, resized: impl FnOnce(&Framebuffer)) -> bool {
+        let reader = || fb.reader().unwrap_or_else(PoisonError::into_inner);
+        let mut at = (0, 0);
+        loop {
+            let mut fb = reader();
+            if !live() {
+                return false;
+            }
+            if (fb.w, fb.h) != (self.w, self.h) {
+                break;
+            }
+            if copy_rects(self.back.as_slice(), fb.px.as_mut_slice(), self.w, &self.drawn, &mut at, COPY_BYTES) {
+                fb.dirty = self.drawn.drain(..).chain(fb.dirty).reduce(Rect::union);
+                return true;
+            }
+        }
+        // A new size: the new buffer (up to 256 MiB) is allocated, page-locked and filled, and
+        // the old one wiped, outside the lock. Under it they are only swapped.
+        let mut px = LockedBuf::new(self.w * self.h * 4);
+        px.as_mut_slice().copy_from_slice(self.back.as_slice());
+        let old = {
+            let mut fb = reader();
+            if !live() {
+                return false;
+            }
+            let old = std::mem::replace(&mut fb.px, px);
+            (fb.w, fb.h) = (self.w, self.h);
+            fb.dirty = Some(Rect { x: 0, y: 0, w: self.w, h: self.h });
+            fb.resized = true;
+            resized(&fb);
+            old
+        };
+        drop(old);
+        self.drawn.clear();
+        true
     }
 }
 
@@ -553,6 +670,144 @@ fn copy_rects(src: &[u8], dst: &mut [u8], w: usize, rects: &[Rect], at: &mut (us
         *at = (at.0 + 1, 0);
     }
     true
+}
+
+/// How often the viewer pings the host.
+pub const PING_EVERY: Duration = Duration::from_secs(2);
+/// A host not heard for this long is one the user should know about: it answers each ping, and
+/// says something itself every 5 seconds, which an answer waiting its turn on a slow link
+/// leaves alone.
+pub const QUIET_AFTER: Duration = Duration::from_secs(6);
+/// Silence after which the connection is given up, for a new one: when a network goes away
+/// (another Wi-Fi, a lift, a computer that was asleep), TCP alone would take minutes to notice.
+const DEAD_AFTER: Duration = Duration::from_secs(15);
+/// How soon a host has to be heard after the viewer itself did not run for a while.
+const AWAKE_FOR: Duration = Duration::from_secs(4);
+/// Why a session ends when the host is not heard any more.
+pub const SILENT: &str = "the host does not answer any more";
+
+/// What a session's threads know of its link: when the host was heard, and how far away it is.
+pub struct Pulse {
+    start: Instant,
+    /// When something last came from the host, in microseconds since `start`.
+    heard: AtomicU64,
+    /// The latest round trip in microseconds (`u64::MAX`: none yet).
+    rtt: AtomicU64,
+}
+
+impl Default for Pulse {
+    fn default() -> Self {
+        Pulse { start: Instant::now(), heard: AtomicU64::new(0), rtt: AtomicU64::new(u64::MAX) }
+    }
+}
+
+impl Pulse {
+    fn us(&self) -> u64 {
+        self.start.elapsed().as_micros() as u64
+    }
+
+    /// A ping to send now.
+    fn ping(&self) -> ClientMsg {
+        ClientMsg::Ping(self.us())
+    }
+
+    /// Something came from the host.
+    fn heard(&self) {
+        self.heard.store(self.us(), Ordering::Relaxed);
+    }
+
+    /// The host answered the ping that carried `t`.
+    pub fn pong(&self, t: u64) {
+        if let Some(d) = self.us().checked_sub(t) {
+            self.rtt.store(d, Ordering::Relaxed);
+        }
+    }
+
+    /// The latest round trip in milliseconds, once there was one.
+    pub fn rtt_ms(&self) -> Option<u64> {
+        Some(self.rtt.load(Ordering::Relaxed)).filter(|r| *r != u64::MAX).map(|r| r / 1000)
+    }
+
+    /// How long the host has not been heard.
+    pub fn silence(&self) -> Duration {
+        Duration::from_micros(self.us().saturating_sub(self.heard.load(Ordering::Relaxed)))
+    }
+
+    /// Seconds of silence to tell the user about, if any.
+    pub fn quiet(&self) -> Option<u64> {
+        Some(self.silence()).filter(|d| *d >= QUIET_AFTER).map(|d| d.as_secs())
+    }
+}
+
+/// A session's incoming stream. Every byte is a sign of life: a slow link can take longer than
+/// `DEAD_AFTER` for a single message.
+pub struct Heard {
+    s: TcpStream,
+    pulse: Arc<Pulse>,
+}
+
+impl Read for Heard {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.s.read(buf)?;
+        if n > 0 {
+            self.pulse.heard();
+        }
+        Ok(n)
+    }
+}
+
+/// When a silent link is given up (`watch`).
+struct Patience {
+    /// The latest look, by a clock that also runs while the computer sleeps.
+    looked: SystemTime,
+    /// The viewer was found not to have run for a while, and has since this long ago.
+    awake: Option<Instant>,
+}
+
+impl Patience {
+    /// Whether the link is to be given up at `now` (`wall` on the clock), after `silence`.
+    fn over(&mut self, now: Instant, wall: SystemTime, silence: Duration) -> bool {
+        let ran = wall.duration_since(self.looked).is_ok_and(|d| d < PING_EVERY + AWAKE_FOR);
+        self.looked = wall;
+        if !ran {
+            self.awake = Some(now);
+        }
+        match self.awake.map(|t| now.saturating_duration_since(t)) {
+            // Asleep (or stopped) it heard nothing: that says nothing of the host. What waited
+            // for it here, or an answer to a new ping, has to come soon, though.
+            Some(awake) if awake <= silence => awake >= AWAKE_FOR,
+            Some(_) => {
+                self.awake = None;
+                false
+            }
+            None => silence >= DEAD_AFTER,
+        }
+    }
+}
+
+/// Watches a session's link on a thread of its own, sending the pings: returns true once the
+/// host has not been heard for too long, and false once `out` is closed (the session ended).
+/// `quiet` is called whenever what to tell the user of the silence changes (`Pulse::quiet`).
+pub fn watch(out: &OutQueue, pulse: &Pulse, mut quiet: impl FnMut(Option<u64>)) -> bool {
+    let mut patience = Patience { looked: SystemTime::now(), awake: None };
+    let (mut pinged, mut told) = (None::<Instant>, None);
+    loop {
+        if pinged.is_none_or(|t| t.elapsed() >= PING_EVERY) {
+            pinged = Some(Instant::now());
+            out.send(pulse.ping());
+        }
+        if out.closed_within(Duration::from_millis(500)) {
+            return false;
+        }
+        if patience.over(Instant::now(), SystemTime::now(), pulse.silence()) {
+            return true;
+        }
+        let q = pulse.quiet();
+        if q != told {
+            told = q;
+            quiet(q);
+        }
+    }
 }
 
 /// How a session ended, as far as reconnecting is concerned.
@@ -602,7 +857,7 @@ pub const NOTICE_GRACE: Duration = Duration::from_secs(3);
 /// over by another viewer: stop instead of fighting over the host.
 pub const QUICK_CLOSE: Duration = Duration::from_secs(10);
 /// Reconnect attempts stop after this long.
-pub const RECONNECT_FOR: Duration = Duration::from_secs(120);
+pub const RECONNECT_FOR: Duration = Duration::from_secs(300);
 
 /// Whether to reconnect automatically after a session ended.
 ///
@@ -616,9 +871,10 @@ pub fn should_reconnect(kind: EndKind, lifetime: Duration, was_reconnect: bool, 
     }
 }
 
-/// Delay before reconnect attempt `attempt` (0-based): 1, 2, 4, 8, 16, then 30 s.
+/// Delay before reconnect attempt `attempt` (0-based): 1, 2, then 4 s, so that the picture is
+/// back soon after the network is. (Trying costs next to nothing.)
 pub fn reconnect_delay(attempt: u32) -> Duration {
-    Duration::from_secs((1u64 << attempt.min(5)).min(30))
+    Duration::from_secs(1 << attempt.min(2))
 }
 
 /// Frames per second and Mbit/s over windows of at least one second.
@@ -974,59 +1230,202 @@ mod tests {
     }
 
     #[test]
-    fn tiles_are_decoded_aside_and_copied_in_bands() {
+    fn rects_are_copied_in_bands() {
         let (w, h) = (64, 48);
-        let mut td = TileDecoder::new().unwrap();
-        let msg = crate::codec::pack(1, w, h, &[solid(0, 0, 8, 4, 10), solid(30, 20, 20, 25, 20)]).remove(0);
-        let bbox = td.decode(&msg[1..], w, h).unwrap();
-        assert_eq!(bbox, Some(Rect { x: 0, y: 0, w: 50, h: 45 }));
-        // Rows are copied up to the limit at a time (at least one), and only the rects drawn.
-        let mut fb = vec![7u8; w * h * 4];
+        let rects = [Rect { x: 0, y: 0, w: 8, h: 4 }, Rect { x: 30, y: 20, w: 20, h: 25 }];
+        let (src, mut dst) = (vec![9u8; w * h * 4], vec![7u8; w * h * 4]);
+        // Rows are copied up to the limit at a time (at least one), and only those of the rects.
         let (mut at, mut calls) = ((0, 0), 0);
-        while !copy_rects(td.back.as_slice(), &mut fb, w, td.dec.rects(), &mut at, 20 * 4 * 3) {
+        while !copy_rects(&src, &mut dst, w, &rects, &mut at, 20 * 4 * 3) {
             calls += 1;
             assert!(calls < 100);
         }
         // Three wide rows' worth per call: the 4 short rows and 2 wide ones, then 3 wide rows
         // per call; the 9th call copies the last 2 and is done.
         assert_eq!(calls, 8);
-        for (x, y) in (0..h).flat_map(|y| (0..w).map(move |x| (x, y))) {
-            let want = if x < 8 && y < 4 {
-                [10, 10, 10, 255]
-            } else if (30..50).contains(&x) && (20..45).contains(&y) {
-                [20, 20, 20, 255]
-            } else {
-                [7; 4]
-            };
-            assert_eq!(fb[(y * w + x) * 4..][..4], want, "pixel {x},{y}");
+        for (i, px) in dst.as_chunks::<4>().0.iter().enumerate() {
+            let (x, y) = (i % w, i / w);
+            let inside = (x < 8 && y < 4) || ((30..50).contains(&x) && (20..45).contains(&y));
+            assert_eq!(*px, [if inside { 9 } else { 7 }; 4], "pixel {x},{y}");
         }
-        let mut again = vec![7u8; w * h * 4];
-        let mut at = (0, 0);
-        assert!(td.copy(&mut again, &mut at));
-        assert_eq!(again, fb);
-        // A framebuffer of another size is left alone.
-        let mut other = vec![7u8; 16];
-        assert!(td.copy(&mut other, &mut (0, 0)) && other == [7; 16]);
-        // A new size gets a new copy of the screen; one forgotten before (a size change) as well.
-        let msg = crate::codec::pack(2, 16, 8, &[solid(0, 0, 16, 8, 30)]).remove(0);
-        assert_eq!(td.decode(&msg[1..], 16, 8).unwrap(), Some(Rect { x: 0, y: 0, w: 16, h: 8 }));
-        assert_eq!(td.back.len(), 16 * 8 * 4);
-        td.forget();
-        assert_eq!(td.back.len(), 0);
-        assert_eq!(td.decode(&msg[1..], 16, 8).unwrap(), Some(Rect { x: 0, y: 0, w: 16, h: 8 }));
-        let mut fb = vec![0u8; 16 * 8 * 4];
-        assert!(td.copy(&mut fb, &mut (0, 0)) && fb == [30, 30, 30, 255].repeat(16 * 8));
-        assert!(td.decode(&msg[1..], 8193, 8192).is_err());
+    }
+
+    /// `frame` of `rects` for a `w`x`h` screen, cut into messages of one rect each.
+    fn messages(frame: u32, w: usize, h: usize, rects: &[codec::EncodedRect]) -> Vec<Vec<u8>> {
+        let mut msgs: Vec<Vec<u8>> = rects.iter().map(|r| {
+            let r = codec::EncodedRect { rect: r.rect, enc: r.enc, data: r.data.clone() };
+            codec::pack(frame, w, h, &[r]).remove(0)[1..].to_vec()
+        }).collect();
+        let last = msgs.len() - 1;
+        msgs[..last].iter_mut().for_each(|m| m[4] = 0);
+        msgs
+    }
+
+    #[test]
+    fn frames_are_shown_whole_unless_they_take_long() {
+        let (w, h) = (64, 48);
+        let fb = FrameLock::new(Framebuffer::new(w, h));
+        fb.ui().unwrap().resized = false;
+        let mut td = TileDecoder::new().unwrap();
+        let mut apply = |m: &[u8]| td.apply(m, &fb, || true, |_| panic!("resized")).unwrap().unwrap();
+        let msgs = messages(7, w, h, &[solid(0, 0, 8, 4, 10), solid(30, 20, 20, 25, 20), solid(60, 40, 4, 8, 30)]);
+        for m in &msgs[..2] {
+            assert_eq!(apply(m), Update { frame: 7, last: false, shown: false });
+            let fb = fb.ui().unwrap();
+            assert!(fb.dirty.is_none() && fb.px.as_slice().iter().all(|b| *b == 0));
+        }
+        assert_eq!(apply(&msgs[2]), Update { frame: 7, last: true, shown: true });
+        {
+            let mut fb = fb.ui().unwrap();
+            assert_eq!(fb.dirty.take(), Some(Rect { x: 0, y: 0, w: 64, h: 48 }));
+            for (i, px) in fb.px.as_slice().as_chunks::<4>().0.iter().enumerate() {
+                let (x, y) = (i % w, i / w);
+                let want = match (x, y) {
+                    (0..8, 0..4) => [10, 10, 10, 255],
+                    (30..50, 20..45) => [20, 20, 20, 255],
+                    (60.., 40..) => [30, 30, 30, 255],
+                    _ => [0; 4],
+                };
+                assert_eq!(*px, want, "pixel {x},{y}");
+            }
+        }
+        // The next one is slow in coming: from then on each part is shown as it comes, and the
+        // part before with it. What the window has not looked at yet stays marked.
+        let msgs = messages(8, w, h, &[solid(0, 0, 8, 4, 1), solid(8, 0, 8, 4, 2), solid(16, 0, 8, 4, 3), solid(24, 0, 8, 4, 4)]);
+        assert!(!apply(&msgs[0]).shown);
+        std::thread::sleep(PART_AFTER);
+        assert_eq!(apply(&msgs[1]), Update { frame: 8, last: false, shown: true });
+        assert_eq!(fb.ui().unwrap().dirty, Some(Rect { x: 0, y: 0, w: 16, h: 4 }));
+        assert!(apply(&msgs[2]).shown);
+        assert_eq!(apply(&msgs[3]), Update { frame: 8, last: true, shown: true });
+        let shown = fb.ui().unwrap();
+        assert_eq!(shown.dirty, Some(Rect { x: 0, y: 0, w: 32, h: 4 }));
+        assert_eq!([0, 8, 16, 24].map(|x| shown.px.as_slice()[x * 4]), [1, 2, 3, 4]);
+        drop(shown);
+        // The one after that is whole again.
+        assert!(!apply(&messages(9, w, h, &[solid(0, 0, 1, 1, 1), solid(0, 0, 1, 1, 2)])[0]).shown);
+    }
+
+    #[test]
+    fn the_old_picture_stays_until_one_of_the_new_size_is_there() {
+        let fb = FrameLock::new(Framebuffer::new(4, 4));
+        let mut td = TileDecoder::new().unwrap();
+        let sizes = Mutex::new(Vec::new());
+        let mut apply = |m: &[u8], live: bool| td.apply(m, &fb, || live, |fb| lock(&sizes).push((fb.w, fb.h)));
+        let whole = |w: usize, h: usize, v: u8| messages(1, w, h, &[solid(0, 0, w, h / 2, v), solid(0, h / 2, w, h - h / 2, v)]);
+        for m in whole(4, 4, 5) {
+            apply(&m, true).unwrap().unwrap();
+        }
+        fb.ui().unwrap().resized = false;
+        let bigger = whole(16, 8, 30);
+        assert!(!apply(&bigger[0], true).unwrap().unwrap().shown);
+        {
+            let fb = fb.ui().unwrap();
+            assert!((fb.w, fb.h, fb.resized) == (4, 4, false) && fb.px.as_slice()[0] == 5);
+        }
+        assert!(lock(&sizes).is_empty());
+        assert!(apply(&bigger[1], true).unwrap().unwrap().shown);
+        {
+            let fb = fb.ui().unwrap();
+            assert_eq!((fb.w, fb.h, fb.resized, fb.dirty), (16, 8, true, Some(Rect { x: 0, y: 0, w: 16, h: 8 })));
+            assert_eq!(fb.px.as_slice(), [30, 30, 30, 255].repeat(16 * 8));
+        }
+        assert_eq!(*lock(&sizes), [(16, 8)]);
+        // A session that is over neither draws nor changes the size.
+        assert_eq!(apply(&whole(16, 8, 9)[1], false).unwrap(), None);
+        assert_eq!(apply(&whole(4, 4, 9)[1], false).unwrap(), None);
+        assert!(apply(&whole(8192, 8193, 9)[1], true).is_err());
+        let fb = fb.ui().unwrap();
+        assert!((fb.w, fb.h) == (16, 8) && fb.px.as_slice()[4 * 16 * 7] == 30);
     }
 
     #[test]
     fn a_host_cannot_keep_the_decoder_busy() {
         let (w, h) = (16, 16);
+        let fb = FrameLock::new(Framebuffer::new(w, h));
         let mut td = TileDecoder::new().unwrap();
         // Two whole screens per message, as fast as the decoder goes.
-        let msg = crate::codec::pack(1, w, h, &[solid(0, 0, w, h, 1), solid(0, 0, w, h, 2)]).remove(0);
-        let r = (0..100_000).try_for_each(|_| td.decode(&msg[1..], w, h).map(drop));
+        let msg = codec::pack(1, w, h, &[solid(0, 0, w, h, 1), solid(0, 0, w, h, 2)]).remove(0);
+        let r = (0..100_000).try_for_each(|_| td.apply(&msg[1..], &fb, || true, |_| {}).map(drop));
         assert!(r.is_err_and(|e| e.to_string().contains("far more screen updates")));
+    }
+
+    #[test]
+    fn a_silent_link_is_given_up() {
+        let (t0, w0) = (Instant::now(), SystemTime::now());
+        let secs = Duration::from_secs;
+        // Looks twice a second; silent since `t0`.
+        let given_up = |p: &mut Patience, from: u64, to: u64, silence: &dyn Fn(Duration) -> Duration| {
+            (from * 2..to * 2).map(|i| Duration::from_millis(i * 500)).find(|&d| p.over(t0 + d, w0 + d, silence(d)))
+        };
+        let patience = || Patience { looked: w0, awake: None };
+        assert_eq!(given_up(&mut patience(), 0, 60, &|d| d), Some(DEAD_AFTER));
+        assert_eq!(given_up(&mut patience(), 0, 60, &|d| secs(d.as_secs() % 14)), None);
+        // The computer slept for an hour. The host has `AWAKE_FOR` to be heard...
+        let mut p = patience();
+        assert_eq!(given_up(&mut p, 0, 3, &|_| Duration::ZERO), None);
+        assert_eq!(given_up(&mut p, 3600, 3700, &|d| d - secs(3)), Some(secs(3600) + AWAKE_FOR));
+        // ...or the link is as good as before.
+        let mut p = patience();
+        assert_eq!(given_up(&mut p, 0, 3, &|_| Duration::ZERO), None);
+        let heard = |d: Duration| if d < secs(3602) { d - secs(3) } else { d - secs(3602) };
+        assert_eq!(given_up(&mut p, 3600, 3700, &heard), Some(secs(3602) + DEAD_AFTER));
+        // The clock was set back, or runs while `Instant` stood still (Linux and macOS asleep).
+        let mut p = patience();
+        assert!(!p.over(t0 + secs(1), w0 - secs(9999), secs(1)));
+        assert!(!p.over(t0 + secs(2), w0 + secs(9999), secs(2)));
+        assert!(!p.over(t0 + secs(5), w0 + secs(10002), secs(5)));
+        assert!(p.over(t0 + secs(6), w0 + secs(10003), secs(6)));
+    }
+
+    #[test]
+    fn part_of_a_message_is_a_sign_of_life() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let s = TcpStream::connect(l.local_addr().unwrap()).unwrap();
+        let mut host = l.accept().unwrap().0;
+        let pulse = Arc::new(Pulse::default());
+        let mut stream = Heard { s, pulse: pulse.clone() };
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(pulse.silence() >= Duration::from_millis(50));
+        std::io::Write::write_all(&mut host, &[7]).unwrap();
+        let before = pulse.us();
+        assert_eq!(stream.read(&mut [0; 16]).unwrap(), 1);
+        assert!(pulse.heard.load(Ordering::Relaxed) >= before);
+        // Its end is none.
+        let heard = pulse.heard.load(Ordering::Relaxed);
+        drop(host);
+        assert!(!stream.read(&mut [0; 16]).is_ok_and(|n| n > 0));
+        assert_eq!(pulse.heard.load(Ordering::Relaxed), heard);
+    }
+
+    #[test]
+    fn the_watch_pings_and_tells_of_silence() {
+        let (out, pulse) = (OutQueue::default(), Pulse::default());
+        assert_eq!((pulse.rtt_ms(), pulse.quiet()), (None, None));
+        let told = Mutex::new(Vec::new());
+        std::thread::scope(|s| {
+            let watching = s.spawn(|| watch(&out, &pulse, |q| lock(&told).push(q)));
+            let Next::Msg(ClientMsg::Ping(t)) = out.next(Duration::from_secs(20)) else { panic!("no ping") };
+            pulse.pong(t);
+            assert!(pulse.rtt_ms().is_some_and(|ms| ms < 20_000));
+            // From the future: not an answer to anything.
+            pulse.pong(u64::MAX - 1);
+            assert!(pulse.rtt_ms().is_some_and(|ms| ms < 20_000));
+            let t = Instant::now();
+            while lock(&told).is_empty() {
+                assert!(t.elapsed() < Duration::from_secs(20), "the silence went untold");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            assert!(lock(&told)[0].is_some_and(|q| q >= QUIET_AFTER.as_secs()));
+            pulse.heard();
+            while lock(&told).last() != Some(&None) {
+                assert!(t.elapsed() < Duration::from_secs(20), "the end of the silence went untold");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            // It ends with the session.
+            out.close();
+            assert!(!watching.join().unwrap());
+        });
     }
 
     #[test]
@@ -1093,8 +1492,8 @@ mod tests {
         assert!(should_reconnect(EndKind::Closed, long, true, None));
 
         let delays: Vec<u64> = (0..9).map(|a| reconnect_delay(a).as_secs()).collect();
-        assert_eq!(delays, [1, 2, 4, 8, 16, 30, 30, 30, 30]);
-        assert_eq!(reconnect_delay(u32::MAX).as_secs(), 30);
+        assert_eq!(delays, [1, 2, 4, 4, 4, 4, 4, 4, 4]);
+        assert_eq!(reconnect_delay(u32::MAX).as_secs(), 4);
 
         assert!(!retryable(&"host failed authentication (wrong key, or someone is impersonating the host)".into()));
         assert!(!retryable(&"protocol version mismatch (peer 1, ours 2)".into()));
@@ -1146,7 +1545,7 @@ mod tests {
         // viewer; a newer one takes either hello and the instance message.
         let older: fn(&[u8]) -> bool = |h| h.len() == 5;
         let newer: fn(&[u8]) -> bool = |h| ClientMsg::decode(h).is_ok();
-        let hello = |flags| vec![C_HELLO, 1, QUALITY_DEFAULT, MONITOR_DEFAULT, flags];
+        let hello = |flags| vec![C_HELLO, 1, QUALITY_DEFAULT, MONITOR_DEFAULT, flags | HELLO_COPY];
         let mut named = Vec::new();
         ClientMsg::Instance(9).encode(&mut named);
         let first = || ViewerOptions { instance: 9, ..ViewerOptions::default() };
@@ -1170,8 +1569,8 @@ mod tests {
         assert!(r.is_ok() && seen == [hello(0), named], "{seen:?}");
         let (seen, r) = exchange(F_FILES | F_INSTANCE, newer, reconnect(true));
         assert!(r.is_ok() && seen.len() == 1, "{seen:?}");
-        let want =
-            ClientMsg::Hello { downscale: 1, quality: QUALITY_DEFAULT, monitor: MONITOR_DEFAULT, flags: HELLO_RECONNECT, instance: 9 };
+        let flags = HELLO_RECONNECT | HELLO_COPY;
+        let want = ClientMsg::Hello { downscale: 1, quality: QUALITY_DEFAULT, monitor: MONITOR_DEFAULT, flags, instance: 9 };
         assert_eq!(ClientMsg::decode(&seen[0]).unwrap(), want);
         // A viewer without an instance (Linux viewer, probe) names nothing.
         let (seen, r) = exchange(F_FILES | F_INSTANCE, newer, ViewerOptions::default());

@@ -20,6 +20,23 @@ pub fn init_process() {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
+/// Whether the host goes before ordinary programs, as it does while a viewer is connected: with
+/// every processor busy (a build, a render), input and pictures would otherwise wait their turn.
+/// Windows 11 also slows down programs that show no window, which the host is, unless told not to.
+pub fn prioritise(on: bool) {
+    use windows_sys::Win32::System::Threading::*;
+    let state = PROCESS_POWER_THROTTLING_STATE {
+        Version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        ControlMask: if on { PROCESS_POWER_THROTTLING_EXECUTION_SPEED | PROCESS_POWER_THROTTLING_IGNORE_TIMER_RESOLUTION } else { 0 },
+        StateMask: 0,
+    };
+    unsafe {
+        let me = GetCurrentProcess();
+        SetPriorityClass(me, if on { ABOVE_NORMAL_PRIORITY_CLASS } else { NORMAL_PRIORITY_CLASS });
+        SetProcessInformation(me, ProcessPowerThrottling, (&raw const state).cast(), size_of_val(&state) as u32);
+    }
+}
+
 /// Local wall-clock time: [year, month, day, hour, minute, second].
 pub fn local_time() -> [u16; 6] {
     use windows_sys::Win32::System::SystemInformation::GetLocalTime;

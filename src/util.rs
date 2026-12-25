@@ -166,6 +166,33 @@ pub fn wipe(buf: &mut [u8]) {
     compiler_fence(Ordering::SeqCst);
 }
 
+/// Text copied on another computer, with its lines ended as programs here expect. Pasted as it
+/// is, text from Windows presses Enter twice per line in a terminal elsewhere, and text from
+/// elsewhere is one long line in some Windows programs.
+pub fn native_lines(text: String) -> String {
+    end_lines(text, cfg!(windows))
+}
+
+fn end_lines(mut text: String, crlf: bool) -> String {
+    let (from, to) = if crlf { ("\n", "\r\n") } else { ("\r\n", "\n") };
+    let n = text.matches(from).count();
+    // For Windows, one with a CR in it is as Windows has them, or meant to be the way it is.
+    if n == 0 || crlf && text.contains('\r') {
+        return text;
+    }
+    // Room for all of it up front, so no copy is left behind by growing.
+    let mut new = String::with_capacity(text.len() + n);
+    for (i, line) in text.split(from).enumerate() {
+        if i > 0 {
+            new.push_str(to);
+        }
+        new.push_str(line);
+    }
+    // NUL bytes keep the string valid UTF-8.
+    unsafe { wipe(text.as_bytes_mut()) };
+    new
+}
+
 /// Fixed-size secret that is wiped when dropped.
 pub struct Secret<const N: usize>(pub [u8; N]);
 
@@ -292,6 +319,20 @@ mod tests {
         // Read to its end: what follows is not taken for the next answer.
         assert_eq!(r, b"next");
         assert!(read_secret_line(&mut &[0xff, b'\n'][..]).is_err());
+    }
+
+    #[test]
+    fn pasted_lines_end_as_programs_here_expect() {
+        let to = |t: &str, crlf| end_lines(t.into(), crlf);
+        for (windows, other) in [("a\r\nb\r\n\r\nc", "a\nb\n\nc"), ("\r\n", "\n"), ("한글\r\n끝", "한글\n끝"), ("one line", "one line"), ("", "")] {
+            assert_eq!((to(other, true).as_str(), to(windows, false).as_str()), (windows, other));
+            assert_eq!((to(windows, true).as_str(), to(other, false).as_str()), (windows, other));
+        }
+        // Odd ones stay as they are, except that a terminal gets no CR before a newline.
+        assert_eq!(to("a\rb\nc", true), "a\rb\nc");
+        assert_eq!(to("a\rb\r\nc\r", false), "a\rb\nc\r");
+        let n = to(&"x\n".repeat(1000), true);
+        assert_eq!((n.len(), n.capacity()), (3000, 3000));
     }
 
     #[test]

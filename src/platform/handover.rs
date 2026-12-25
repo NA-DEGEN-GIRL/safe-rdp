@@ -7,7 +7,7 @@
 //! while the same viewer can send texts of up to `MAX_CLIPBOARD` bytes as fast as it likes. At
 //! most one text waits here.
 
-use crate::util::wipe;
+use crate::util::{native_lines, wipe};
 use std::sync::{Mutex, MutexGuard};
 
 #[derive(Default)]
@@ -32,10 +32,11 @@ impl Handover {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// Leaves `text` for the bridge thread in place of any it has not taken yet. True when
-    /// nothing was waiting, so the thread must be woken (otherwise a wake-up is already due);
-    /// false, with `text` wiped, once closed.
+    /// Leaves `text`, its lines ended as they are here, for the bridge thread in place of any it
+    /// has not taken yet. True when nothing was waiting, so the thread must be woken (otherwise
+    /// a wake-up is already due); false, with `text` wiped, once closed.
     pub fn put(&self, text: String) -> bool {
+        let text = native_lines(text);
         let mut s = self.slot();
         if s.closed {
             drop(s);
@@ -97,7 +98,7 @@ mod tests {
         h.close();
         assert!(h.is_closed());
         assert_eq!(h.take(), None, "closing wipes what was left");
-        assert!(!h.put("f".into()));
+        assert!(!h.put("f\r\ng".into()));
         assert_eq!(h.take(), None, "nothing is kept once closed");
     }
 

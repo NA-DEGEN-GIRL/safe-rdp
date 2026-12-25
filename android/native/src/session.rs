@@ -15,12 +15,11 @@ use crate::codec;
 use crate::files;
 use crate::keymap;
 use crate::log;
-use crate::platform::mem::LockedBuf;
 use crate::proto::*;
-use crate::render::{Renderer, Screen, union};
+use crate::render::{Renderer, Screen};
 use crate::touch::{Action, Mode, Touch};
-use crate::util::{Error, Result};
-use crate::viewer::{self, Connection, EndKind, Next, OutQueue, Pull, RateMeter, TileDecoder, ViewerOptions};
+use crate::util::{Error, Result, native_lines};
+use crate::viewer::{self, Connection, EndKind, Next, OutQueue, Pull, Pulse, RateMeter, TileDecoder, ViewerOptions};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::net::{Shutdown, TcpStream};
@@ -442,7 +441,7 @@ impl Session {
 
     /// One connection, until it ends: how and why.
     fn run(&self, conn: Connection) -> (EndKind, String) {
-        let Connection { stream, mut reader, mut writer, width, height, flags, host_name, monitors, monitor, .. } = conn;
+        let Connection { stream, pulse, mut reader, mut writer, width, height, flags, host_name, monitors, monitor, .. } = conn;
         if self.stopped() {
             let _ = stream.shutdown(Shutdown::Both);
             return (EndKind::Closed, String::new());
@@ -450,6 +449,7 @@ impl Session {
         self.flags.store(flags, Ordering::SeqCst);
         self.unacked.store(u64::MAX, Ordering::SeqCst);
         let out = Arc::new(OutQueue::default());
+        let ender = stream.try_clone();
         *lock(&self.stream) = Some(stream);
         *lock(&self.out) = Some(out.clone());
         // `close` may have run between the check above and the stream being kept here.
@@ -474,15 +474,13 @@ impl Session {
         self.emit(Event::Status(CONNECTED, String::new()));
         let mut max_tex = self.fit_screen(width, height);
 
-        // Pings carry the time they were sent, since `epoch`; the host echoes it.
-        let epoch = Instant::now();
         let writer_thread = {
             let out = out.clone();
             std::thread::Builder::new().name("send".into()).spawn(move || -> Result<()> {
                 loop {
-                    let m = match out.next(Duration::from_secs(2)) {
+                    let m = match out.next(Duration::from_secs(60)) {
                         Next::Msg(m) => m,
-                        Next::Idle => ClientMsg::Ping(epoch.elapsed().as_micros() as u64),
+                        Next::Idle => continue,
                         Next::Closed => return Ok(()),
                     };
                     let mut b = Vec::with_capacity(16);
@@ -494,11 +492,29 @@ impl Session {
                 }
             })
         };
-        let r = match writer_thread {
-            Ok(_) => self.read(&mut reader, &out, (width, height), epoch, &mut max_tex),
-            Err(e) => Err(fatal(e.into())),
-        };
-        out.close();
+        let silent = AtomicBool::new(false);
+        let r = std::thread::scope(|s| {
+            let watching = std::thread::Builder::new().name("link".into()).spawn_scoped(s, || {
+                let quiet = |q: Option<u64>| {
+                    if let Some(q) = q {
+                        self.emit(Event::Stats(format!("– {q} s")));
+                    }
+                };
+                if viewer::watch(&out, &pulse, quiet) {
+                    silent.store(true, Ordering::SeqCst);
+                    if let Ok(s) = &ender {
+                        let _ = s.shutdown(Shutdown::Both);
+                    }
+                }
+            });
+            let r = match (writer_thread, watching) {
+                (Ok(_), Ok(_)) => self.read(&mut reader, &out, (width, height), &pulse, &mut max_tex),
+                (Err(e), _) | (_, Err(e)) => Err(fatal(e.into())),
+            };
+            // The watch ends with it.
+            out.close();
+            r
+        });
         if let Some(s) = lock(&self.stream).take() {
             let _ = s.shutdown(Shutdown::Both);
         }
@@ -508,6 +524,7 @@ impl Session {
             Ok(()) => (EndKind::Closed, "the host closed the connection".into()),
             Err((EndKind::Fatal, e)) => (EndKind::Fatal, e.to_string()),
             Err(_) if stalled => (EndKind::Network, viewer::STALLED.into()),
+            Err(_) if silent.into_inner() => (EndKind::Network, viewer::SILENT.into()),
             Err((kind, e)) => {
                 let reason = if kind == EndKind::Closed { "the host closed the connection".into() } else { e.to_string() };
                 (kind, reason)
@@ -540,10 +557,10 @@ impl Session {
     /// Reads the host's messages until the connection ends.
     fn read(
         &self,
-        reader: &mut channel::RecordReader<TcpStream>,
+        reader: &mut channel::RecordReader<viewer::Heard>,
         out: &OutQueue,
         mut size: (usize, usize),
-        epoch: Instant,
+        pulse: &Pulse,
         max_tex: &mut usize,
     ) -> std::result::Result<(), ReadEnd> {
         let mut dec = TileDecoder::new().map_err(fatal)?;
@@ -551,7 +568,6 @@ impl Session {
         let mut sound_warned = false;
         let (mut frames, mut bytes) = (0u64, 0u64);
         let mut meter = RateMeter::new(Instant::now());
-        let mut rtt_ms = None;
         // Dropped with the connection: what was not complete is deleted.
         let mut downloads: HashMap<u32, files::Incoming> = HashMap::new();
         let r = (|| -> std::result::Result<(), ReadEnd> {
@@ -579,12 +595,13 @@ impl Session {
                             }
                             *max_tex = self.fit_screen(hdr.width, hdr.height);
                         }
-                        if hdr.width * hdr.height <= MAX_PIXELS {
-                            self.tiles(&mut dec, p, hdr.width, hdr.height).map_err(fatal)?;
+                        if hdr.width * hdr.height <= MAX_PIXELS
+                            && dec.apply(p, &self.screen.fb, || true, |_| {}).map_err(fatal)?.is_some_and(|u| u.shown)
+                        {
+                            self.renderer.redraw();
                         }
                         if hdr.last {
                             frames += 1;
-                            self.renderer.redraw();
                             // Under the lock `CMD_RESUME` changes `paused` under: a frame noted after
                             // it had looked would be acknowledged at some later return, long out of
                             // date, and the host would hold its frames back.
@@ -603,6 +620,7 @@ impl Session {
                         self.emit(Event::Cursor(c));
                     }
                     ServerMsg::Clipboard(t) => {
+                        let t = native_lines(t);
                         if lock(&self.opts).clipboard {
                             // Out of sight it waits: it must not replace what the user copies in another
                             // app meanwhile. `CMD_RESUME` changes `paused` under the same lock.
@@ -662,7 +680,7 @@ impl Session {
                         }
                         self.emit(Event::State(key, value));
                     }
-                    ServerMsg::Pong(t) => rtt_ms = Some((epoch.elapsed().as_micros() as u64).saturating_sub(t) / 1000),
+                    ServerMsg::Pong(t) => pulse.pong(t),
                     ServerMsg::FileBegin { id, size, name } => self.download_begin(&mut downloads, id, size, &name),
                     ServerMsg::FileData { id, data } => {
                         if let Some(inc) = downloads.get_mut(&id) {
@@ -705,7 +723,7 @@ impl Session {
                     s.stop();
                 }
                 if let Some((fps, mbps)) = meter.update(Instant::now(), frames, bytes) {
-                    self.emit(Event::Stats(viewer::stats_text(rtt_ms, fps, mbps)));
+                    self.emit(Event::Stats(viewer::stats_text(pulse.rtt_ms(), fps, mbps)));
                 }
             }
         })();
@@ -842,43 +860,6 @@ impl Session {
                 Err(e)
             }
         }
-    }
-
-    /// Decodes a tiles message into the framebuffer (as the Linux viewer does: a new size gets its
-    /// buffer outside the lock the renderer takes, and the rects drawn are copied in bands).
-    fn tiles(&self, dec: &mut TileDecoder, p: &[u8], w: usize, h: usize) -> Result<()> {
-        let (mut fresh, mut old) = (None, None);
-        let mut fb = loop {
-            let mut fb = self.screen.fb.reader().unwrap_or_else(PoisonError::into_inner);
-            if (fb.w, fb.h) == (w, h) || fresh.is_some() {
-                break fb;
-            }
-            let wait = fb.resizes.wait(Instant::now());
-            drop(fb);
-            std::thread::sleep(wait);
-            dec.forget();
-            fresh = Some(LockedBuf::new(w * h * 4));
-        };
-        if (fb.w, fb.h) != (w, h)
-            && let Some(px) = fresh.take()
-        {
-            old = Some(std::mem::replace(&mut fb.px, px));
-            (fb.w, fb.h) = (w, h);
-            fb.dirty = Some(codec::Rect { x: 0, y: 0, w, h });
-        }
-        drop(fb);
-        drop((old, fresh));
-        if let Some(b) = dec.decode(p, w, h)? {
-            let mut at = (0, 0);
-            loop {
-                let mut fb = self.screen.fb.reader().unwrap_or_else(PoisonError::into_inner);
-                if dec.copy(fb.px.as_mut_slice(), &mut at) {
-                    fb.dirty = Some(union(fb.dirty, b));
-                    break;
-                }
-            }
-        }
-        Ok(())
     }
 
     fn act(&self, actions: Vec<Action>) {
@@ -1039,7 +1020,6 @@ impl Session {
                 if f != u64::MAX {
                     self.send(ClientMsg::Ack(f as u32));
                 }
-                self.send(ClientMsg::Refresh);
                 if let Some(t) = held {
                     self.emit(Event::Clipboard(t));
                 }

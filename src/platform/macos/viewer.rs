@@ -858,7 +858,7 @@ pub fn run(target: &str, mut opts: ViewerOptions, psk: Secret<32>) -> Result<()>
             unsafe { msg!(msg!(ui.view, c"layer" => Id), c"setContents:", NIL; Id => ()) };
         }
     });
-    shared.ui_fb().px = LockedBuf::new(0);
+    shared.ui_fb().clear();
     SPARE.lock().unwrap_or_else(PoisonError::into_inner).clear();
     match shared.closed.lock().unwrap_or_else(PoisonError::into_inner).take() {
         Some(reason) if reason != "closed" => Err(reason.into()),

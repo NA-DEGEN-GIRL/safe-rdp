@@ -2,10 +2,11 @@
 //!
 //! One session at a time; a new viewer replaces the current one (an automatic reconnect only
 //! its own viewer's, see `takes_over`), which is told why. Inside a session:
-//! * the capture thread grabs, encodes and sends frames (at most `MAX_IN_FLIGHT` unacknowledged),
+//! * the capture thread grabs, encodes and sends frames (as many as `Flow` lets on their way),
 //!   applies quality, scale and monitor changes and refines lossy regions once they settle;
 //! * the receiving thread reads what the viewer sends, and the input thread handles it: input,
-//!   clipboard, settings, uploads;
+//!   clipboard, settings. Nothing that takes time happens there: replies go out and uploads
+//!   are saved on threads of their own;
 //! * helpers run beside them: the text clipboard bridge, audio capture with its sender thread,
 //!   and a file-pull thread that yields the socket to frames between chunks.
 //!
@@ -15,6 +16,7 @@
 use crate::channel::{self, Deadline, RecordReader, RecordWriter};
 use crate::codec::{self, EncodedRect, Encoder};
 use crate::files::{self, Incoming, Outgoing};
+use crate::flow::Flow;
 use crate::net::{self, PeerPolicy};
 use crate::platform::audio::AudioCapture;
 use crate::platform::capture::{self, Capturer, CursorTracker};
@@ -35,7 +37,7 @@ use std::io::{ErrorKind, Read};
 use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, TryLockError, mpsc};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -44,7 +46,8 @@ pub struct HostOptions {
     pub port: u16,
     pub policy: PeerPolicy,
     pub monitor: MonitorSel,
-    pub max_fps: u32,
+    /// Frames per second at most (None: `LIVELY_FPS` or `CALM_FPS`).
+    pub max_fps: Option<u32>,
     pub clipboard: bool,
     pub view_only: bool,
     /// Ctrl+Alt+Del is forwarded to the service (only when running under it).
@@ -76,7 +79,7 @@ impl Default for HostOptions {
             port: DEFAULT_PORT,
             policy: PeerPolicy { allow: vec![], allow_non_tailscale: false, loopback_ok: false },
             monitor: MonitorSel::Primary,
-            max_fps: 30,
+            max_fps: None,
             clipboard: false,
             view_only: false,
             sas: false,
@@ -106,7 +109,23 @@ const MAX_PENDING_PER_NET: usize = 4;
 const FAILURE_PENALTY: Duration = Duration::from_secs(1);
 /// Failed handshakes serving their penalty at once; while this many are, nobody is admitted.
 const MAX_PENALTIES: usize = 64;
-const MAX_IN_FLIGHT: u32 = 2;
+/// Frames per second at most while the viewer's user is using the host (`LIVELY`), and when a
+/// picture changes by itself.
+const LIVELY_FPS: u32 = 60;
+const CALM_FPS: u32 = 30;
+/// How long after the last input the user still counts as using the host.
+const LIVELY: Duration = Duration::from_secs(2);
+/// How long a viewer may acknowledge nothing. A phone's does that while its app is out of sight,
+/// and has its picture back at once when it returns. (One that is gone sends nothing at all,
+/// which ends the session after `IO_TIMEOUT`.)
+const AWAY_FOR: Duration = Duration::from_secs(600);
+/// How soon input shortens the wait for the next frame while nobody was using the host.
+const PACE_SLICE: Duration = Duration::from_millis(5);
+/// How often a capturer that is polled looks at a screen on which nothing happens.
+const IDLE_POLL: Duration = Duration::from_millis(100);
+/// How long a problem with the screen lasts before the viewer is told: monitors go away for a
+/// moment when their mode changes, and a prompt may be answered at once.
+const TELL_AFTER: Duration = Duration::from_secs(3);
 /// How often the accept loop looks at its stop flag.
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
 /// How often `bind` looks for a Tailscale address.
@@ -138,12 +157,20 @@ const RECEIVED_QUEUE: usize = 4;
 const STOP_POLL: Duration = Duration::from_millis(50);
 /// Uploads a viewer may have open at once.
 const MAX_UPLOADS: usize = 4;
+/// Messages for the upload thread; input waits only once it is this far behind the network.
+const UPLOAD_QUEUE: usize = 32;
+/// How long the end of a session waits for the upload thread to remove what was not finished.
+const UPLOADS_END: Duration = Duration::from_secs(2);
+/// Replies of the input thread that wait to be sent before it waits for them.
+const REPLY_QUEUE: usize = 64;
 /// What the service's own upload folder may hold, uploads still arriving included: only an
 /// administrator can empty it.
 const OWN_DIR_BYTES: u64 = MAX_FILE_SIZE;
 const OWN_DIR_FILES: usize = 1000;
-/// Longest a file chunk waits for frames and replies to go first.
+/// Longest a file chunk waits for frames and replies to go first, and a further part of a frame
+/// for replies and sound.
 const BULK_YIELD: Duration = Duration::from_millis(100);
+const FRAME_YIELD: Duration = Duration::from_millis(20);
 /// Audio packet length: one message each.
 const AUDIO_PACKET_MS: usize = crate::audio::PACKET_MS as usize;
 /// Audio packets waiting for the network before new ones are dropped (~160 ms).
@@ -821,6 +848,7 @@ fn serve_session(host: &Arc<Host>, stream: TcpStream, peer: SocketAddr, keys: ch
     let started = !ctl.stopped();
     let r = if started {
         log!("session started: {peer}");
+        crate::platform::prioritise(true);
         run_session(host, out, reader, &hello, &ctl)
     } else {
         Ok(())
@@ -831,6 +859,8 @@ fn serve_session(host: &Arc<Host>, stream: TcpStream, peer: SocketAddr, keys: ch
         let mut cur = lock(&host.current);
         if cur.as_ref().is_some_and(|c| Arc::ptr_eq(c, &ctl)) {
             *cur = None;
+            // Under the lock: not after a session that starts now has asked for it.
+            crate::platform::prioritise(false);
         }
     }
     ctl.finished.store(true, Ordering::SeqCst);
@@ -847,7 +877,7 @@ fn serve_session(host: &Arc<Host>, stream: TcpStream, peer: SocketAddr, keys: ch
 struct Out {
     /// The writer; the farewell takes it away (`farewell`).
     w: Mutex<Option<RecordWriter<TcpStream>>>,
-    /// Threads waiting to send frames or replies; bulk file data lets them go first.
+    /// Threads waiting to send, but for bulk file data, which lets them go first.
     waiting: AtomicUsize,
     /// The writer is the farewell's: every other send fails.
     parting: AtomicBool,
@@ -890,12 +920,18 @@ impl Out {
         self.send_record(&b)
     }
 
-    /// Sends bulk data after anything that is waiting, so frames and replies keep flowing.
-    fn send_bulk(&self, m: &ServerMsg) -> Result<()> {
+    /// Waits, for `longest` at most, until no other thread is waiting to send: a thread that
+    /// sends one message after another would have the writer again before any of them wakes up.
+    fn give_way(&self, longest: Duration) {
         let t = Instant::now();
-        while self.waiting.load(Ordering::SeqCst) > 0 && t.elapsed() < BULK_YIELD {
+        while self.waiting.load(Ordering::SeqCst) > 0 && t.elapsed() < longest {
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Sends bulk data after anything that is waiting, so frames and replies keep flowing.
+    fn send_bulk(&self, m: &ServerMsg) -> Result<()> {
+        self.give_way(BULK_YIELD);
         let mut b = Vec::new();
         m.encode(&mut b);
         self.send_with(&mut lock(&self.w), &b)
@@ -935,14 +971,67 @@ struct View {
 }
 
 struct Shared {
-    /// The latest frame sent, and the latest the viewer acknowledged.
-    sent: AtomicU32,
-    acked: AtomicU32,
+    /// The frames on their way to the viewer.
+    flow: Mutex<Flow>,
     refresh: AtomicBool,
-    /// Milliseconds since session start of the latest input event.
-    last_input_ms: AtomicU64,
+    /// When the latest input came.
+    last_input: Mutex<Option<Instant>>,
     view: Mutex<View>,
-    start: Instant,
+    /// Something happened that the capture thread may be waiting for (`wake`, `nap`).
+    woken: Mutex<bool>,
+    bell: Condvar,
+}
+
+impl Shared {
+    fn new(view: View) -> Shared {
+        Shared {
+            flow: Mutex::new(Flow::new(Instant::now())),
+            refresh: AtomicBool::new(false),
+            last_input: Mutex::new(None),
+            view: Mutex::new(view),
+            woken: Mutex::new(false),
+            bell: Condvar::new(),
+        }
+    }
+
+    /// Ends the capture thread's `nap`, or else its next one.
+    fn wake(&self) {
+        *lock(&self.woken) = true;
+        self.bell.notify_one();
+    }
+
+    /// Waits for `wake`, `longest` at most.
+    fn nap(&self, longest: Duration) {
+        let r = self.bell.wait_timeout_while(lock(&self.woken), longest, |woken| !*woken);
+        *r.unwrap_or_else(PoisonError::into_inner).0 = false;
+    }
+
+    /// Whether the viewer's user is using the host right now.
+    fn lively(&self) -> bool {
+        lock(&self.last_input).is_some_and(|t| t.elapsed() < LIVELY)
+    }
+}
+
+/// Something wrong with the screen that the viewer is told about once it lasts.
+#[derive(Default)]
+struct Trouble {
+    /// Since when, and whether the viewer was told.
+    since: Option<(Instant, bool)>,
+}
+
+impl Trouble {
+    /// There it is, still or again: true once, when it is time to tell the viewer.
+    fn seen(&mut self, now: Instant) -> bool {
+        let (since, told) = self.since.get_or_insert((now, false));
+        let tell = !*told && now.saturating_duration_since(*since) >= TELL_AFTER;
+        *told |= tell;
+        tell
+    }
+
+    /// It is over: true if there was any.
+    fn over(&mut self) -> bool {
+        self.since.take().is_some()
+    }
 }
 
 /// How a session starts, from the viewer's hello and the host's options.
@@ -958,6 +1047,8 @@ struct Start {
     host_quality: bool,
     audio: bool,
     privacy: bool,
+    /// The viewer takes `codec::ENC_COPY`.
+    copies: bool,
 }
 
 fn negotiate(opts: &HostOptions, downscale: u8, quality: u8, monitor: u8, flags: u8, exists: impl Fn(MonitorSel) -> bool) -> Start {
@@ -977,6 +1068,7 @@ fn negotiate(opts: &HostOptions, downscale: u8, quality: u8, monitor: u8, flags:
         host_quality,
         audio: flags & HELLO_AUDIO != 0,
         privacy: flags & HELLO_PRIVACY != 0,
+        copies: flags & HELLO_COPY != 0,
     }
 }
 
@@ -1068,10 +1160,11 @@ fn run_session(host: &Arc<Host>, out: Arc<Out>, reader: RecordReader<TcpStream>,
         monitors,
         name: crate::platform::hostname(),
     })?;
+    let shared = Arc::new(Shared::new(View { area, downscale: d }));
     let (received_tx, received) = mpsc::sync_channel(RECEIVED_QUEUE);
     {
-        let ctl = ctl.clone();
-        std::thread::Builder::new().name("receive".into()).spawn(move || receive(reader, received_tx, &ctl))?;
+        let (ctl, shared) = (ctl.clone(), shared.clone());
+        std::thread::Builder::new().name("receive".into()).spawn(move || receive(reader, received_tx, &ctl, &shared))?;
     }
     // From here on a replacement can say goodbye: the viewer has its hello, and the receiving
     // thread is there to drain the connection afterwards.
@@ -1084,15 +1177,6 @@ fn run_session(host: &Arc<Host>, out: Arc<Out>, reader: RecordReader<TcpStream>,
         log!("the configured monitor is not connected; sharing the primary monitor");
         out.notice("the monitor this host is set to share is not connected; showing the primary monitor".into())?;
     }
-
-    let shared = Arc::new(Shared {
-        sent: AtomicU32::new(0),
-        acked: AtomicU32::new(0),
-        refresh: AtomicBool::new(false),
-        last_input_ms: AtomicU64::new(0),
-        view: Mutex::new(View { area, downscale: d }),
-        start: Instant::now(),
-    });
 
     let clip = if opts.clipboard {
         let o = out.clone();
@@ -1112,7 +1196,7 @@ fn run_session(host: &Arc<Host>, out: Arc<Out>, reader: RecordReader<TcpStream>,
         let wishes = (start.audio, start.privacy);
         std::thread::Builder::new().name("input".into()).spawn(move || {
             let _kick = KickOnDrop(ctl.clone());
-            Input::new(host, out, shared, ctl, clip, settings_tx, flags).run(received, wishes)
+            Input::new(host, out, shared, ctl, clip, settings_tx, flags)?.run(received, wishes)
         })?
     };
 
@@ -1132,10 +1216,17 @@ fn run_session(host: &Arc<Host>, out: Arc<Out>, reader: RecordReader<TcpStream>,
 /// The receiving thread: reads the viewer's messages for the input thread until the session or
 /// the connection ends (its last message is the error that ended it), then drains a replaced
 /// session's connection and closes it, a farewell still waiting to be sent included. It holds
-/// nothing of the session but the connection.
-fn receive(mut reader: RecordReader<TcpStream>, to_input: mpsc::SyncSender<Result<ClientMsg>>, ctl: &SessionCtl) {
+/// nothing of the session but the connection and `shared`.
+fn receive(mut reader: RecordReader<TcpStream>, to_input: mpsc::SyncSender<Result<ClientMsg>>, ctl: &SessionCtl, shared: &Shared) {
     while !ctl.stopped() {
         let m = reader.recv().and_then(ClientMsg::decode);
+        // Taken here: how long a frame was on its way must not include what the input thread
+        // was busy with.
+        if let Ok(ClientMsg::Ack(id)) = m {
+            lock(&shared.flow).acked(id, Instant::now());
+            shared.wake();
+            continue;
+        }
         // Named here, not by the input thread, which takes its first messages only once audio
         // and privacy mode are on: an automatic reconnect meanwhile would find the session
         // nameless, as another viewer's, and be turned away.
@@ -1158,6 +1249,8 @@ fn receive(mut reader: RecordReader<TcpStream>, to_input: mpsc::SyncSender<Resul
 struct Input {
     host: Arc<Host>,
     out: Arc<Out>,
+    /// Answers, sent by a thread of their own (`send_replies`).
+    replies: mpsc::SyncSender<ServerMsg<'static>>,
     shared: Arc<Shared>,
     ctl: Arc<SessionCtl>,
     clip: Option<Clipboard>,
@@ -1168,8 +1261,6 @@ struct Input {
     last_sync: Instant,
     /// Uploads and pulls are allowed in this session.
     files: bool,
-    uploads: HashMap<u32, Upload>,
-    upload_dir: Option<PathBuf>,
     pulling: Arc<AtomicBool>,
     /// The id of the next file pulled.
     pull_ids: Arc<AtomicU32>,
@@ -1177,16 +1268,19 @@ struct Input {
     refusals: LogBudget,
     audio: Toggle<AudioStream>,
     privacy: Toggle<Held>,
+    /// The thread that saves uploads, once there is one. Last: nothing else waits for it when
+    /// the session ends.
+    uploads: Option<UploadThread>,
 }
 
-/// Records that the viewer acknowledged frame `id`. Never backwards: an older acknowledgement
-/// arriving late (a viewer back from a pause) would hold frames back until the viewer
-/// acknowledged a newer one, which it then never gets. Nor past `sent`: a frame not sent yet
-/// would count as far behind, and hold every frame back the same way.
-fn advance_ack(acked: &AtomicU32, sent: &AtomicU32, id: u32) {
-    let last = acked.load(Ordering::SeqCst);
-    if id.wrapping_sub(last) <= sent.load(Ordering::SeqCst).wrapping_sub(last) {
-        acked.store(id, Ordering::SeqCst);
+/// The replies thread: while the link is busy with a frame, a reply waits its turn, and the
+/// input behind it must not.
+fn send_replies(replies: mpsc::Receiver<ServerMsg>, out: &Out, ctl: &SessionCtl) {
+    for m in replies {
+        if out.send(&m).is_err() {
+            ctl.kick();
+            return;
+        }
     }
 }
 
@@ -1199,10 +1293,16 @@ impl Input {
         clip: Option<Clipboard>,
         settings: mpsc::SyncSender<(u8, u32)>,
         flags: u32,
-    ) -> Input {
-        Input {
+    ) -> Result<Input> {
+        let (replies, waiting) = mpsc::sync_channel(REPLY_QUEUE);
+        {
+            let (out, ctl) = (out.clone(), ctl.clone());
+            std::thread::Builder::new().name("replies".into()).spawn(move || send_replies(waiting, &out, &ctl))?;
+        }
+        Ok(Input {
             host,
             out,
+            replies,
             shared,
             ctl,
             clip,
@@ -1211,14 +1311,22 @@ impl Input {
             follower: DesktopFollower::new(),
             last_sync: Instant::now() - Duration::from_secs(1),
             files: flags & F_FILES != 0,
-            uploads: HashMap::new(),
-            upload_dir: None,
             pulling: Arc::new(AtomicBool::new(false)),
             pull_ids: Arc::new(AtomicU32::new(1)),
             refusals: LogBudget(SESSION_LOG_LINES),
             audio: Toggle::new("audio", flags & F_AUDIO != 0),
             privacy: Toggle::new("privacy mode", flags & F_PRIVACY != 0),
-        }
+            uploads: None,
+        })
+    }
+
+    /// Sends an answer (see `send_replies`).
+    fn reply(&self, m: ServerMsg<'static>) -> Result<()> {
+        self.replies.send(m).map_err(|_| "the session is ending".into())
+    }
+
+    fn notice(&self, text: String) -> Result<()> {
+        self.reply(ServerMsg::Notice(short(text)))
     }
 
     fn run(mut self, received: mpsc::Receiver<Result<ClientMsg>>, wishes: (bool, bool)) -> Result<()> {
@@ -1247,7 +1355,7 @@ impl Input {
             }
             // Releases Windows refused, an earlier session's included, go out soon after the
             // input desktop is back, also when the viewer sends no input. Not only on the
-            // timeout: a viewer's frame acks may keep it from ever coming.
+            // timeout: other messages may keep it from ever coming.
             #[cfg(windows)]
             if !self.host.opts.view_only {
                 self.inj.retry_owed();
@@ -1258,11 +1366,10 @@ impl Input {
 
     fn handle(&mut self, m: ClientMsg) -> Result<()> {
         match m {
-            ClientMsg::Ack(id) => advance_ack(&self.shared.acked, &self.shared.sent, id),
             ClientMsg::Refresh => self.shared.refresh.store(true, Ordering::SeqCst),
-            ClientMsg::Ping(t) => self.out.send(&ServerMsg::Pong(t))?,
-            // The receiving thread names the session (`receive`).
-            ClientMsg::Hello { .. } | ClientMsg::Instance(_) => {}
+            ClientMsg::Ping(t) => self.reply(ServerMsg::Pong(t))?,
+            // The receiving thread takes the acknowledgements and names the session (`receive`).
+            ClientMsg::Hello { .. } | ClientMsg::Ack(_) | ClientMsg::Instance(_) => {}
             ClientMsg::Set { key: key @ (SET_QUALITY | SET_DOWNSCALE | SET_MONITOR), value } => {
                 // Waits while `SETTINGS_QUEUE` changes are pending (the capture thread takes them
                 // within a tick), so a flood slows down its sender instead of growing the queue.
@@ -1270,10 +1377,13 @@ impl Input {
                 let _ = self.settings.send((key, value));
             }
             ClientMsg::Set { key: key @ (SET_AUDIO | SET_PRIVACY), value } => self.set_feature(key, value)?,
-            ClientMsg::Set { key, .. } => self.out.send(&ServerMsg::State { key, value: STATE_UNAVAILABLE })?,
-            ClientMsg::FileBegin { id, size, name } => self.upload_begin(id, size, &name)?,
-            ClientMsg::FileData { id, data } => self.upload_data(id, &data)?,
-            ClientMsg::FileEnd { id, sha256 } => self.upload_end(id, &sha256)?,
+            ClientMsg::Set { key, .. } => self.reply(ServerMsg::State { key, value: STATE_UNAVAILABLE })?,
+            ClientMsg::FileBegin { id, size, name } if !self.files => {
+                let e = self.refusal();
+                self.log_refusal(format!("refused upload of {} ({size} bytes): {e}", printable(&name)));
+                self.reply(ServerMsg::FileResult { id, ok: false, message: e })?;
+            }
+            ClientMsg::FileBegin { .. } | ClientMsg::FileData { .. } | ClientMsg::FileEnd { .. } => self.upload(m)?,
             ClientMsg::FilePull => self.pull()?,
             ClientMsg::Clipboard(text) if accepts_clipboard(&self.host.opts) => {
                 if let Some(c) = &self.clip {
@@ -1317,7 +1427,9 @@ impl Input {
             m => m,
         };
         self.inj.handle(&m);
-        self.shared.last_input_ms.store(self.shared.start.elapsed().as_millis() as u64, Ordering::SeqCst);
+        *lock(&self.shared.last_input) = Some(Instant::now());
+        // A capture thread that polls does so slowly while nothing happens.
+        self.shared.wake();
     }
 
     /// `SET_AUDIO` / `SET_PRIVACY`: switches the feature and confirms the state in effect.
@@ -1331,13 +1443,9 @@ impl Input {
         };
         if let Some(e) = failure {
             log!("{e}");
-            self.out.notice(e)?;
+            self.notice(e)?;
         }
-        self.out.send(&ServerMsg::State { key, value: state })
-    }
-
-    fn file_result(&self, id: u32, ok: bool, message: String) -> Result<()> {
-        self.out.send(&ServerMsg::FileResult { id, ok, message: short(message) })
+        self.reply(ServerMsg::State { key, value: state })
     }
 
     fn log_refusal(&mut self, line: String) {
@@ -1354,8 +1462,105 @@ impl Input {
         }
     }
 
-    fn upload_dir(&mut self) -> Result<PathBuf> {
-        if let Some(d) = &self.upload_dir {
+    /// Hands part of an upload to the thread that saves them, started with the first one.
+    fn upload(&mut self, m: ClientMsg) -> Result<()> {
+        if self.uploads.is_none() {
+            // Data of an upload refused or given up before.
+            if !matches!(m, ClientMsg::FileBegin { .. }) {
+                return Ok(());
+            }
+            self.uploads = Some(UploadThread::start(&self.host, &self.out, &self.ctl)?);
+        }
+        // Waits while the disk is `UPLOAD_QUEUE` messages behind, and so slows down the viewer.
+        let taken = self.uploads.as_ref().is_some_and(|u| u.queue.as_ref().is_some_and(|q| q.send(m).is_ok()));
+        if taken { Ok(()) } else { Err("the upload thread ended".into()) }
+    }
+
+    /// `FilePull`: sends the files copied on the host from a thread of its own.
+    fn pull(&mut self) -> Result<()> {
+        if !self.files {
+            return self.notice(self.refusal());
+        }
+        if self.pulling.swap(true, Ordering::SeqCst) {
+            return self.notice("files are already being sent".into());
+        }
+        let (out, ctl, busy, ids) = (self.out.clone(), self.ctl.clone(), self.pulling.clone(), self.pull_ids.clone());
+        let copied = self.host.opts.copied_files;
+        let spawned = std::thread::Builder::new().name("file-pull".into()).spawn(move || {
+            pull_files(copied, &ids, &out, &ctl);
+            busy.store(false, Ordering::SeqCst);
+        });
+        if let Err(e) = spawned {
+            self.pulling.store(false, Ordering::SeqCst);
+            return self.notice(format!("cannot send files: {e}"));
+        }
+        Ok(())
+    }
+}
+
+/// The thread that saves a session's uploads: a disk that takes its time, above all to have a
+/// finished file on it for good, must not hold up the input that comes behind.
+struct UploadThread {
+    queue: Option<mpsc::SyncSender<ClientMsg>>,
+    thread: JoinHandle<()>,
+}
+
+impl UploadThread {
+    fn start(host: &Arc<Host>, out: &Arc<Out>, ctl: &Arc<SessionCtl>) -> Result<UploadThread> {
+        let (queue, messages) = mpsc::sync_channel(UPLOAD_QUEUE);
+        let (host, out, ctl) = (host.clone(), out.clone(), ctl.clone());
+        let thread = std::thread::Builder::new().name("uploads".into()).spawn(move || {
+            let mut uploads = Uploads { host, out, uploads: HashMap::new(), dir: None, refusals: LogBudget(SESSION_LOG_LINES) };
+            for m in messages {
+                // What a session that ended left behind is not worth saving.
+                if ctl.stopped() || uploads.handle(m).is_err() {
+                    ctl.kick();
+                    return;
+                }
+            }
+        })?;
+        Ok(UploadThread { queue: Some(queue), thread })
+    }
+}
+
+impl Drop for UploadThread {
+    /// Lets the thread remove the partial files; one that is still busy with the disk does so
+    /// later, without holding up the next session.
+    fn drop(&mut self) {
+        self.queue = None;
+        let t = Instant::now();
+        while !self.thread.is_finished() && t.elapsed() < UPLOADS_END {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// The uploads of a session, on their thread. Dropping it removes the partial files.
+struct Uploads {
+    host: Arc<Host>,
+    out: Arc<Out>,
+    uploads: HashMap<u32, Upload>,
+    /// Where they are saved, once known.
+    dir: Option<PathBuf>,
+    refusals: LogBudget,
+}
+
+impl Uploads {
+    fn handle(&mut self, m: ClientMsg) -> Result<()> {
+        match m {
+            ClientMsg::FileBegin { id, size, name } => self.begin(id, size, &name),
+            ClientMsg::FileData { id, data } => self.data(id, &data),
+            ClientMsg::FileEnd { id, sha256 } => self.end(id, &sha256),
+            _ => Ok(()),
+        }
+    }
+
+    fn file_result(&self, id: u32, ok: bool, message: String) -> Result<()> {
+        self.out.send(&ServerMsg::FileResult { id, ok, message: short(message) })
+    }
+
+    fn dir(&mut self) -> Result<PathBuf> {
+        if let Some(d) = &self.dir {
             return Ok(d.clone());
         }
         let d = match &self.host.opts.transfer_dir {
@@ -1365,20 +1570,18 @@ impl Input {
             }
             None => files::transfer_dir()?,
         };
-        self.upload_dir = Some(d.clone());
+        self.dir = Some(d.clone());
         Ok(d)
     }
 
-    fn upload_begin(&mut self, id: u32, size: u64, name: &str) -> Result<()> {
-        let r = if !self.files {
-            Err(self.refusal().into())
-        } else if self.uploads.remove(&id).is_some() {
+    fn begin(&mut self, id: u32, size: u64, name: &str) -> Result<()> {
+        let r = if self.uploads.remove(&id).is_some() {
             // A reused id makes the stream ambiguous: abort the earlier upload as well.
             Err(format!("upload {id} was already in progress; both are cancelled").into())
         } else if self.uploads.len() >= MAX_UPLOADS {
             Err(format!("too many uploads at once (at most {MAX_UPLOADS})").into())
         } else {
-            self.open_upload(id, size, name)
+            self.open(id, size, name)
         };
         match r {
             Ok(up) => {
@@ -1387,7 +1590,9 @@ impl Input {
                 Ok(())
             }
             Err(e) => {
-                self.log_refusal(format!("refused upload of {} ({size} bytes): {e}", printable(name)));
+                if let Some(line) = self.refusals.line(format!("refused upload of {} ({size} bytes): {e}", printable(name))) {
+                    log!("{line}");
+                }
                 self.file_result(id, false, e.to_string())
             }
         }
@@ -1397,11 +1602,11 @@ impl Input {
     /// saves uploads as the user signed in on the console, like pulls, and so takes them only
     /// while somebody is; into the service's own folder it saves them itself, also at the
     /// sign-in screen, leaving that folder's volume the larger reserve.
-    fn open_upload(&mut self, id: u32, size: u64, name: &str) -> Result<Upload> {
+    fn open(&mut self, id: u32, size: u64, name: &str) -> Result<Upload> {
         let own = self.host.opts.own_transfer_dir;
         let user = upload_user(own, FileUser::get)?;
         let file = as_user(user.as_ref(), || -> Result<Incoming> {
-            let dir = self.upload_dir()?;
+            let dir = self.dir()?;
             if own {
                 let arriving = self.uploads.values().map(|u| u.file.size - u.file.received()).sum();
                 own_dir_room(&dir, arriving, size, OWN_DIR_BYTES, OWN_DIR_FILES)?;
@@ -1412,7 +1617,7 @@ impl Input {
         Ok(Upload { file, user })
     }
 
-    fn upload_data(&mut self, id: u32, data: &[u8]) -> Result<()> {
+    fn data(&mut self, id: u32, data: &[u8]) -> Result<()> {
         // Data for an upload that was refused or failed earlier is dropped silently.
         let Some(up) = self.uploads.get_mut(&id) else { return Ok(()) };
         // Written through the open file: no path is looked up, so no need to act as the user.
@@ -1423,7 +1628,7 @@ impl Input {
         self.file_result(id, false, e.to_string())
     }
 
-    fn upload_end(&mut self, id: u32, sha256: &[u8; 32]) -> Result<()> {
+    fn end(&mut self, id: u32, sha256: &[u8; 32]) -> Result<()> {
         let Some(up) = self.uploads.remove(&id) else { return Ok(()) };
         let (name, size) = (up.file.name.clone(), up.file.size);
         match up.finish(sha256) {
@@ -1436,27 +1641,6 @@ impl Input {
                 self.file_result(id, false, e.to_string())
             }
         }
-    }
-
-    /// `FilePull`: sends the files copied on the host from a thread of its own.
-    fn pull(&mut self) -> Result<()> {
-        if !self.files {
-            return self.out.notice(self.refusal());
-        }
-        if self.pulling.swap(true, Ordering::SeqCst) {
-            return self.out.notice("files are already being sent".into());
-        }
-        let (out, ctl, busy, ids) = (self.out.clone(), self.ctl.clone(), self.pulling.clone(), self.pull_ids.clone());
-        let copied = self.host.opts.copied_files;
-        let spawned = std::thread::Builder::new().name("file-pull".into()).spawn(move || {
-            pull_files(copied, &ids, &out, &ctl);
-            busy.store(false, Ordering::SeqCst);
-        });
-        if let Err(e) = spawned {
-            self.pulling.store(false, Ordering::SeqCst);
-            return self.out.notice(format!("cannot send files: {e}"));
-        }
-        Ok(())
     }
 }
 
@@ -1810,14 +1994,23 @@ fn add_refinement(encoder: &mut Encoder, pixels: &[u8], w: usize, h: usize, rect
     rects.extend(encoder.refine(pixels, w, h, REFINE_BUDGET.saturating_sub(spent)));
 }
 
-fn send_frame(out: &Out, sent: &AtomicU32, frame: &mut u32, w: usize, h: usize, rects: &[EncodedRect]) -> Result<()> {
+fn send_frame(out: &Out, flow: &Mutex<Flow>, frame: &mut u32, w: usize, h: usize, rects: &[EncodedRect]) -> Result<()> {
     *frame = frame.wrapping_add(1);
-    // Before it goes out: its acknowledgement may be back before this returns.
-    sent.store(*frame, Ordering::SeqCst);
-    for msg in codec::pack(*frame, w, h, rects) {
-        out.send_record(&msg)?;
+    let msgs = codec::pack(*frame, w, h, rects);
+    lock(flow).sent(*frame, msgs.iter().map(Vec::len).sum(), Instant::now());
+    for (i, msg) in msgs.iter().enumerate() {
+        if i > 0 {
+            out.give_way(FRAME_YIELD);
+        }
+        out.send_record(msg)?;
     }
     Ok(())
+}
+
+/// Least time from one frame to the next.
+fn frame_gap(max_fps: Option<u32>, lively: bool) -> Duration {
+    let fps = max_fps.unwrap_or(if lively { LIVELY_FPS } else { CALM_FPS });
+    Duration::from_millis(1000 / fps.clamp(1, 120) as u64)
 }
 
 fn capture_loop(
@@ -1828,10 +2021,11 @@ fn capture_loop(
     start: &Start,
     settings: mpsc::Receiver<(u8, u32)>,
 ) -> Result<()> {
-    let fast = Duration::from_millis(1000 / opts.max_fps.clamp(1, 120) as u64);
-    let slow = Duration::from_millis(100);
     let mut follower = DesktopFollower::new();
     let mut encoder = Encoder::new()?;
+    if start.copies {
+        encoder.allow_copies();
+    }
     let mut quality = start.quality;
     encoder.set_quality(quality);
     let mut sel = start.sel;
@@ -1852,8 +2046,8 @@ fn capture_loop(
     let mut capture_failures = 0u32;
     let mut scaled = LockedBuf::new(0);
     let mut last_upgrade_try = Instant::now();
-    // Since when the monitor shared is not there, and whether the viewer was told.
-    let mut monitor_gone: Option<(Instant, bool)> = None;
+    // The monitor shared is not there; it is, but cannot be captured.
+    let (mut gone, mut blocked) = (Trouble::default(), Trouble::default());
 
     while !ctl.stopped() {
         let t0 = Instant::now();
@@ -1896,11 +2090,12 @@ fn capture_loop(
             out.send(&ServerMsg::State { key, value: state })?;
         }
 
-        if frame.wrapping_sub(shared.acked.load(Ordering::SeqCst)) >= MAX_IN_FLIGHT {
-            if last_send.elapsed() > IO_TIMEOUT {
+        if !lock(&shared.flow).clear() {
+            if last_send.elapsed() > AWAY_FOR {
                 bail!("viewer stopped acknowledging frames");
             }
-            std::thread::sleep(Duration::from_millis(2));
+            // Until an acknowledgement comes in.
+            shared.nap(Duration::from_millis(50));
             continue;
         }
 
@@ -1909,7 +2104,7 @@ fn capture_loop(
             last_geometry_check = Instant::now();
             let current = capturer.as_ref().map(|c| c.area());
             let area = capture::resolve(sel);
-            if area.is_some() && monitor_gone.take().is_some() {
+            if area.is_some() && gone.over() {
                 log!("monitor available again");
             }
             match area {
@@ -1925,7 +2120,15 @@ fn capture_loop(
                             encoder.request_full();
                             (cap_ready, force, encoded) = (false, true, false);
                         }
-                        Err(e) => log!("capture setup failed: {e}"),
+                        Err(e) => {
+                            // Logged once, not on every pass: it may stay locked for hours.
+                            if blocked.since.is_none() {
+                                log!("capture setup failed: {e}");
+                            }
+                            if blocked.seen(Instant::now()) {
+                                out.notice(SCREEN_BLOCKED.into())?;
+                            }
+                        }
                     }
                 }
                 Some(_) if last_upgrade_try.elapsed() > Duration::from_secs(10) => {
@@ -1940,24 +2143,20 @@ fn capture_loop(
                 }
                 Some(_) => {}
                 // Logged once, not on every pass: it may stay away for as long as the session
-                // lasts. The viewer is told once that lasts (a mode change takes the monitors
-                // away for a moment).
-                None if capturer.is_none() => match &mut monitor_gone {
-                    None => {
+                // lasts.
+                None if capturer.is_none() => {
+                    if gone.since.is_none() {
                         log!("monitor not available");
-                        monitor_gone = Some((Instant::now(), false));
                     }
-                    Some((since, told)) if !*told && since.elapsed() > Duration::from_secs(3) => {
-                        *told = true;
+                    if gone.seen(Instant::now()) {
                         out.notice("the monitor shown is not available on the host right now".into())?;
                     }
-                    Some(_) => {}
-                },
+                }
                 None => {}
             }
         }
         let Some(cap) = capturer.as_mut() else {
-            std::thread::sleep(Duration::from_millis(500));
+            std::thread::sleep(Duration::from_millis(250));
             continue;
         };
 
@@ -1975,6 +2174,7 @@ fn capture_loop(
                     log!("screen capture resumed");
                 }
                 capture_failures = 0;
+                blocked.over();
                 cap_ready |= changed;
                 if shared.refresh.swap(false, Ordering::SeqCst) {
                     encoder.request_full();
@@ -1986,17 +2186,21 @@ fn capture_loop(
                 let (w, h) = (fw / d, fh / d);
                 let mut rects = Vec::new();
                 if cap_ready && (changed || force) {
-                    force = false;
+                    // Where the picture can differ from the one encoded last, as far as known.
+                    // `scaled` may be older than that one: `force` is set whenever it is.
+                    let changes = cap.changes();
+                    let mut dirty = if std::mem::take(&mut force) { None } else { changes };
                     let pixels = if d > 1 {
                         if scaled.len() != w * h * 4 {
                             scaled = LockedBuf::new(w * h * 4);
+                            dirty = None;
                         }
-                        codec::downscale(cap.pixels(), fw, fh, d, scaled.as_mut_slice());
+                        dirty = Some(codec::downscale(cap.pixels(), fw, fh, d, scaled.as_mut_slice(), dirty.as_deref()));
                         scaled.as_slice()
                     } else {
                         cap.pixels()
                     };
-                    rects = encoder.encode(pixels, w, h);
+                    rects = encoder.encode_dirty(pixels, w, h, dirty.as_deref());
                     encoded = true;
                     if !rects.is_empty() {
                         last_change = Instant::now();
@@ -2009,7 +2213,7 @@ fn capture_loop(
                     add_refinement(&mut encoder, pixels, w, h, &mut rects);
                 }
                 if !rects.is_empty() {
-                    send_frame(out, &shared.sent, &mut frame, w, h, &rects)?;
+                    send_frame(out, &shared.flow, &mut frame, w, h, &rects)?;
                     last_send = Instant::now();
                 }
             }
@@ -2018,6 +2222,9 @@ fn capture_loop(
                 capture_failures += 1;
                 if capture_failures == 3 {
                     log!("screen capture failing ({e}); is the session locked? retrying");
+                }
+                if blocked.seen(Instant::now()) {
+                    out.notice(SCREEN_BLOCKED.into())?;
                 }
                 capturer = None;
                 std::thread::sleep(Duration::from_millis(if capture_failures < 3 { 20 } else { 250 }));
@@ -2030,15 +2237,20 @@ fn capture_loop(
             last_send = Instant::now();
         }
 
-        // Cap the frame rate. GDI is also polled slowly while the screen is idle;
-        // DXGI already slept inside next_frame until something changed.
-        let now_ms = shared.start.elapsed().as_millis() as u64;
-        let since_input = now_ms.saturating_sub(shared.last_input_ms.load(Ordering::SeqCst));
-        let idle = last_change.elapsed() > Duration::from_secs(2) && since_input > 2000;
+        // Cap the frame rate, which input meanwhile may raise.
         let polling = capturer.as_ref().is_some_and(|c| !c.waits_for_changes());
-        let interval = if idle && polling { slow } else { fast };
-        if let Some(rest) = interval.checked_sub(t0.elapsed()) {
-            std::thread::sleep(rest);
+        loop {
+            let lively = shared.lively();
+            // A capturer that is polled looks only now and then while nothing happens; one that
+            // waits has done so in `next_frame`.
+            let idle = polling && !lively && last_change.elapsed() > LIVELY;
+            let gap = if idle { IDLE_POLL } else { frame_gap(opts.max_fps, lively) };
+            match gap.checked_sub(t0.elapsed()) {
+                None => break,
+                Some(rest) if idle => shared.nap(rest),
+                // Slept, which is more exact than a nap on Windows.
+                Some(rest) => std::thread::sleep(if lively { rest } else { rest.min(PACE_SLICE) }),
+            }
         }
     }
     Ok(())
@@ -2050,37 +2262,52 @@ mod tests {
     use std::io::Write;
 
     #[test]
-    fn acknowledgements_do_not_go_backwards() {
-        let (acked, sent) = (AtomicU32::new(0), AtomicU32::new(9));
-        advance_ack(&acked, &sent, 7);
-        assert_eq!(acked.load(Ordering::SeqCst), 7);
-        advance_ack(&acked, &sent, 5);
-        assert_eq!(acked.load(Ordering::SeqCst), 7);
-        advance_ack(&acked, &sent, 7);
-        advance_ack(&acked, &sent, 9);
-        assert_eq!(acked.load(Ordering::SeqCst), 9);
-        // Frame numbers wrap around.
-        acked.store(u32::MAX - 1, Ordering::SeqCst);
-        sent.store(1, Ordering::SeqCst);
-        advance_ack(&acked, &sent, 1);
-        assert_eq!(acked.load(Ordering::SeqCst), 1);
-        advance_ack(&acked, &sent, u32::MAX);
-        assert_eq!(acked.load(Ordering::SeqCst), 1);
+    fn a_nap_ends_with_a_wake_even_one_that_came_first() {
+        let shared = Arc::new(Shared::new(View { area: Area { left: 0, top: 0, width: 1, height: 1 }, downscale: 1 }));
+        let long = Duration::from_secs(20);
+        let t = Instant::now();
+        shared.nap(Duration::from_millis(30));
+        assert!(t.elapsed() >= Duration::from_millis(30));
+        shared.wake();
+        shared.nap(long);
+        let waker = {
+            let shared = shared.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(50));
+                shared.wake();
+            })
+        };
+        shared.nap(long);
+        waker.join().unwrap();
+        assert!(t.elapsed() < long / 2);
+        // Both were used up.
+        let t = Instant::now();
+        shared.nap(Duration::from_millis(30));
+        assert!(t.elapsed() >= Duration::from_millis(30));
+        assert!(!shared.lively());
+        *lock(&shared.last_input) = Some(Instant::now());
+        assert!(shared.lively());
     }
 
     #[test]
-    fn a_frame_not_sent_is_not_acknowledged() {
-        let (acked, sent) = (AtomicU32::new(3), AtomicU32::new(4));
-        for id in [5, 1000, 3 + (1 << 31) - 1, u32::MAX] {
-            advance_ack(&acked, &sent, id);
-            assert_eq!(acked.load(Ordering::SeqCst), 3, "{id}");
-        }
-        advance_ack(&acked, &sent, 4);
-        assert_eq!(acked.load(Ordering::SeqCst), 4);
-        // Nothing sent yet.
-        let (acked, sent) = (AtomicU32::new(0), AtomicU32::new(0));
-        advance_ack(&acked, &sent, 1);
-        assert_eq!(acked.load(Ordering::SeqCst), 0);
+    fn the_frame_rate_follows_the_user_unless_set() {
+        let ms = Duration::from_millis;
+        assert_eq!((frame_gap(None, true), frame_gap(None, false)), (ms(16), ms(33)));
+        assert_eq!((frame_gap(Some(10), true), frame_gap(Some(10), false)), (ms(100), ms(100)));
+        assert_eq!((frame_gap(Some(0), true), frame_gap(Some(1000), false)), (ms(1000), ms(8)));
+    }
+
+    #[test]
+    fn trouble_is_told_once_when_it_lasts() {
+        let t0 = Instant::now();
+        let mut t = Trouble::default();
+        assert!(!t.over());
+        assert!(!t.seen(t0) && !t.seen(t0 + TELL_AFTER / 2));
+        assert!(t.seen(t0 + TELL_AFTER));
+        assert!(!t.seen(t0 + TELL_AFTER * 9));
+        assert!(t.over() && !t.over());
+        // The next one counts from its own start.
+        assert!(!t.seen(t0 + TELL_AFTER * 10) && t.seen(t0 + TELL_AFTER * 11));
     }
 
     fn opts() -> HostOptions {
@@ -2091,13 +2318,29 @@ mod tests {
     fn hello_negotiation() {
         let o = opts();
         let all = |_| true;
-        let s = negotiate(&o, 2, QUALITY_LOW as u8, MONITOR_DEFAULT, HELLO_AUDIO | HELLO_PRIVACY, all);
-        let sel = MonitorSel::Index(1);
-        let want = Start { sel, monitor_missing: false, downscale: 2, quality: QUALITY_LOW, host_quality: false, audio: true, privacy: true };
+        let s = negotiate(&o, 2, QUALITY_LOW as u8, MONITOR_DEFAULT, HELLO_AUDIO | HELLO_PRIVACY | HELLO_COPY, all);
+        let want = Start {
+            sel: MonitorSel::Index(1),
+            monitor_missing: false,
+            downscale: 2,
+            quality: QUALITY_LOW,
+            host_quality: false,
+            audio: true,
+            privacy: true,
+            copies: true,
+        };
         assert_eq!(s, want);
         let s = negotiate(&o, 0, 9, MONITOR_ALL, 0, all);
-        let sel = MonitorSel::All;
-        let want = Start { sel, monitor_missing: false, downscale: 1, quality: QUALITY_BALANCED, host_quality: true, audio: false, privacy: false };
+        let want = Start {
+            sel: MonitorSel::All,
+            monitor_missing: false,
+            downscale: 1,
+            quality: QUALITY_BALANCED,
+            host_quality: true,
+            audio: false,
+            privacy: false,
+            copies: false,
+        };
         assert_eq!(s, want);
         assert_eq!(negotiate(&o, 200, 0, 0, 0, all).downscale, 4);
         assert_eq!(negotiate(&o, 1, 0, 3, 0, all).sel, MonitorSel::Index(3));
@@ -2722,7 +2965,8 @@ mod tests {
         let (to_input, received) = mpsc::sync_channel(RECEIVED_QUEUE);
         let receiver = {
             let (ctl, reader) = (ctl.clone(), RecordReader::new(hs, hk.recv));
-            std::thread::spawn(move || receive(reader, to_input, &ctl))
+            let shared = Shared::new(View { area: Area { left: 0, top: 0, width: 1, height: 1 }, downscale: 1 });
+            std::thread::spawn(move || receive(reader, to_input, &ctl, &shared))
         };
         // The input thread is still switching audio and privacy mode on: nothing takes the
         // viewer's messages yet. An automatic reconnect now must find the session named.
@@ -2794,7 +3038,8 @@ mod tests {
         let (to_input, received) = mpsc::sync_channel(RECEIVED_QUEUE);
         let receiver = {
             let (ctl, reader) = (ctl.clone(), RecordReader::new(hs, hk.recv));
-            std::thread::spawn(move || receive(reader, to_input, &ctl))
+            let shared = Shared::new(View { area: Area { left: 0, top: 0, width: 1, height: 1 }, downscale: 1 });
+            std::thread::spawn(move || receive(reader, to_input, &ctl, &shared))
         };
         // Frames the viewer has not read yet; it pings all the while, as the GUI viewer does.
         let mut frame = vec![7u8; 4096];
@@ -2874,7 +3119,8 @@ mod tests {
         let (to_input, received) = mpsc::sync_channel(RECEIVED_QUEUE);
         let receiver = {
             let (ctl, reader) = (ctl.clone(), RecordReader::new(hs, hk.recv));
-            std::thread::spawn(move || receive(reader, to_input, &ctl))
+            let shared = Shared::new(View { area: Area { left: 0, top: 0, width: 1, height: 1 }, downscale: 1 });
+            std::thread::spawn(move || receive(reader, to_input, &ctl, &shared))
         };
         // The viewer sends once, then goes silent (frozen, or a link that went quiet): the
         // receiving thread waits in its next read.
@@ -3138,6 +3384,7 @@ mod tests {
 mod session_tests {
     use super::*;
     use crate::codec::Decoder;
+    use crate::flow::{MAX_FRAMES, MIN_FRAMES};
     use std::io::Write;
     use crate::viewer::{Connection, ViewerOptions, connect};
     use std::sync::OnceLock;
@@ -3297,18 +3544,26 @@ mod session_tests {
             self.wait("pong", |m| matches!(m, ServerMsg::Pong(x) if *x == t).then_some(()));
         }
 
-        /// Stops acknowledging and takes frames until `MAX_IN_FLIGHT` wait to be acknowledged:
-        /// the host then sends no more of them, so none can hold its writer when this viewer
-        /// stops reading and is replaced (a record stuck for all of `FAREWELL` means no notice).
-        fn hold_frames(&mut self) {
+        /// Stops acknowledging and takes frames until the host sends no more of them, so none can
+        /// hold its writer when this viewer stops reading and is replaced (a record stuck for
+        /// all of `FAREWELL` means no notice). Returns how many wait to be acknowledged.
+        fn hold_frames(&mut self) -> usize {
             let acked = self.frames.last().map_or(0, |f| f.0);
             self.ack = false;
-            while self.frames.iter().filter(|f| f.0 > acked).count() < MAX_IN_FLIGHT as usize {
+            loop {
                 let n = self.frames.len();
+                let waiting = self.frames.iter().filter(|f| f.0 > acked).count();
                 self.send(ClientMsg::Refresh);
-                self.frame(n + 1);
+                if waiting < MIN_FRAMES {
+                    self.frame(n + 1);
+                    continue;
+                }
+                std::thread::sleep(Duration::from_millis(600));
+                self.ping(0x401d);
+                if self.frames.len() == n {
+                    return waiting;
+                }
             }
-            self.ping(0x401d);
         }
 
         fn notice(&mut self) -> String {
@@ -3376,16 +3631,9 @@ mod session_tests {
         assert_eq!(c.state(SET_MONITOR, MONITOR_DEFAULT as u32), 0);
         c.frame_sized(pw, ph);
 
-        // Flow control: without acks at most MAX_IN_FLIGHT frames are outstanding.
-        c.ack = false;
-        let acked = c.frames.last().unwrap().0;
-        for _ in 0..4 {
-            c.send(ClientMsg::Refresh);
-            std::thread::sleep(Duration::from_millis(250));
-        }
-        c.ping(1);
-        let outstanding = c.frames.iter().filter(|f| f.0 > acked).count();
-        assert!((1..=MAX_IN_FLIGHT as usize).contains(&outstanding), "{outstanding} frames outstanding");
+        // Flow control: without acknowledgements the frames stop.
+        let outstanding = c.hold_frames();
+        assert!((MIN_FRAMES..=MAX_FRAMES).contains(&outstanding), "{outstanding} frames outstanding");
         c.ack = true;
         let last = c.frames.last().unwrap().0;
         c.send(ClientMsg::Ack(last));
@@ -3489,8 +3737,11 @@ mod session_tests {
         std::fs::remove_file(dir.join("old1")).unwrap();
         c.send(ClientMsg::FileBegin { id: 4, size: 10, name: "cut off.bin".into() });
         c.send(ClientMsg::FileData { id: 4, data: vec![1; 4] });
-        c.ping(4);
-        assert_eq!(entries(&dir).len(), OWN_DIR_FILES);
+        let t = Instant::now();
+        while entries(&dir).len() < OWN_DIR_FILES {
+            assert!(t.elapsed() < Duration::from_secs(10), "the upload did not begin");
+            std::thread::sleep(Duration::from_millis(20));
+        }
         c.conn.writer.send(&[0x7f]).unwrap();
         let t = Instant::now();
         while entries(&dir).len() == OWN_DIR_FILES {

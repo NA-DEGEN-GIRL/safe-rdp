@@ -3,16 +3,15 @@
 //! what the window shows besides the picture. The windows draw, take input and call `control`.
 
 use super::keymap::{KEY_END, KEY_ENTER, KEY_KPENTER};
-use super::mem::LockedBuf;
 use crate::audio::AudioReceiver;
 use crate::channel::RecordReader;
-use crate::codec::{self, Rect};
+use crate::codec;
 use crate::files;
 use crate::log;
 use crate::platform::clipboard::Clipboard;
 use crate::proto::*;
 use crate::util::{Error, Result, Secret};
-use crate::viewer::{self as core, Connection, EndKind, FrameLock, Next, OutQueue, ResizePacer, TileDecoder, ViewerOptions};
+use crate::viewer::{self as core, Connection, EndKind, FrameLock, Framebuffer, Next, OutQueue, Pulse, TileDecoder, ViewerOptions};
 use std::collections::{HashMap, VecDeque};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
@@ -168,17 +167,6 @@ pub(crate) fn check_size(w: usize, h: usize) -> Result<()> {
 }
 
 
-/// The remote screen as last decoded.
-pub(crate) struct Framebuffer {
-    pub(crate) w: usize,
-    pub(crate) h: usize,
-    pub(crate) px: LockedBuf,
-    pub(crate) dirty: Option<Rect>,
-    /// The remote size changed: everything must be rescaled.
-    pub(crate) resized: bool,
-    pub(crate) resizes: ResizePacer,
-}
-
 /// The connection of the moment.
 pub(crate) struct Link {
     pub(crate) out: Arc<OutQueue>,
@@ -191,6 +179,10 @@ pub(crate) struct Link {
 pub(crate) struct Notes {
     /// The connection was lost: how reconnecting goes. Shown first.
     pub(crate) link: Option<String>,
+    /// The host has not been heard for a while.
+    pub(crate) quiet: Option<String>,
+    /// The host has no picture to show; until there is one again.
+    pub(crate) blocked: bool,
     /// A question waiting for an answer, until the time given.
     pub(crate) ask: Option<(String, Instant)>,
     /// A file being sent or received.
@@ -204,9 +196,9 @@ impl Notes {
         fn live(n: &Option<(String, Instant)>, now: Instant) -> Option<&str> {
             n.as_ref().filter(|(_, until)| now < *until).map(|(t, _)| t.as_str())
         }
-        self.link.as_deref().or(live(&self.ask, now)).or(self.progress.as_deref()).or(live(&self.toast, now))
+        let link = self.link.as_deref().or(self.quiet.as_deref());
+        link.or(live(&self.ask, now)).or(self.progress.as_deref()).or(live(&self.toast, now)).or(self.blocked.then_some(SCREEN_BLOCKED))
     }
-
 }
 
 /// Files dropped on the window, being sent one after the other.
@@ -248,9 +240,8 @@ pub(crate) struct Shared {
 
 impl Shared {
     pub(crate) fn new(w: usize, h: usize, waker: impl Wakeup + 'static) -> Shared {
-        let fb = Framebuffer { w, h, px: LockedBuf::new(w * h * 4), dirty: None, resized: true, resizes: ResizePacer::new(Instant::now()) };
         Shared {
-            fb: FrameLock::new(fb),
+            fb: FrameLock::new(Framebuffer::new(w, h)),
             cursor: AtomicU8::new(Cursor::Arrow as u8),
             cursor_changed: AtomicBool::new(false),
             closed: Mutex::new(None),
@@ -346,24 +337,9 @@ impl Shared {
         self.notes(|n| n.toast = Some((text, Instant::now() + TOAST)));
     }
 
-    /// The framebuffer, locked on the window thread / on the network thread (`FrameLock`).
+    /// The framebuffer, locked on the window thread (`FrameLock`).
     pub(crate) fn ui_fb(&self) -> MutexGuard<'_, Framebuffer> {
         self.fb.ui().unwrap()
-    }
-
-    pub(crate) fn reader_fb(&self) -> MutexGuard<'_, Framebuffer> {
-        self.fb.reader().unwrap()
-    }
-}
-
-pub(crate) fn union(a: Option<Rect>, b: Rect) -> Rect {
-    match a {
-        None => b,
-        Some(d) => {
-            let (x0, y0) = (d.x.min(b.x), d.y.min(b.y));
-            let (x1, y1) = ((d.x + d.w).max(b.x + b.w), (d.y + d.h).max(b.y + b.h));
-            Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
-        }
     }
 }
 
@@ -397,53 +373,13 @@ pub(crate) fn on_server_msg(
     match msg {
         ServerMsg::Tiles(p) => {
             let hdr = codec::parse_header(p)?;
-            let size = (hdr.width, hdr.height);
-            // A new size gets its buffer allocated and locked, and the old one wiped, outside
-            // the lock `present` takes; under it only the buffers are swapped. Declared before
-            // `fb`, so even an early return drops them after the lock is released.
-            let (mut fresh, mut old) = (None, None);
-            let mut fb = loop {
-                let mut fb = shared.reader_fb();
-                if (fb.w, fb.h) == size || fresh.is_some() {
-                    break fb;
-                }
-                check_size(hdr.width, hdr.height)?;
-                let wait = fb.resizes.wait(Instant::now());
-                drop(fb);
-                std::thread::sleep(wait);
-                // This thread's own copy of the screen goes first, so that two screens' worth is
-                // held at most: the old framebuffer and the new one, then the new one and a new copy.
-                dec.forget();
-                fresh = Some(LockedBuf::new(hdr.width * hdr.height * 4));
-            };
-            if (fb.w, fb.h) != size
-                && let Some(px) = fresh.take()
-            {
-                log!("remote screen is now {}x{}", hdr.width, hdr.height);
-                old = Some(std::mem::replace(&mut fb.px, px));
-                (fb.w, fb.h) = size;
-                fb.resized = true;
-            }
-            drop(fb);
-            // A replaced (or unneeded) buffer is wiped with the lock released, and before this
-            // thread makes its own copy of the screen at the new size.
-            drop((old, fresh));
-            // Decoded without the lock (`TileDecoder`): only copying the rects drawn takes it, a
-            // band at a time, so `present` waits for one band at most.
-            if let Some(b) = dec.decode(p, hdr.width, hdr.height)? {
-                let mut at = (0, 0);
-                loop {
-                    let mut fb = shared.reader_fb();
-                    if dec.copy(fb.px.as_mut_slice(), &mut at) {
-                        fb.dirty = Some(union(fb.dirty, b));
-                        break;
-                    }
-                }
-            }
-            if hdr.last {
+            check_size(hdr.width, hdr.height)?;
+            let u = dec.apply(p, &shared.fb, || true, |_| {})?;
+            if u.is_some_and(|u| u.shown) {
+                shared.notes.lock().unwrap().blocked = false;
                 shared.waker.wake();
-                return Ok(Some(ClientMsg::Ack(hdr.frame)));
             }
+            return Ok(u.filter(|u| u.last).map(|u| ClientMsg::Ack(u.frame)));
         }
         ServerMsg::Cursor(c) => {
             shared.cursor.store(c as u8, Ordering::SeqCst);
@@ -550,7 +486,13 @@ pub(crate) fn fatal(e: Error) -> ReadEnd {
 }
 
 /// Reads the host's messages until the connection ends.
-pub(crate) fn net_loop(reader: &mut RecordReader<TcpStream>, shared: &Shared, out: &OutQueue, clip: Option<&Clipboard>) -> std::result::Result<(), ReadEnd> {
+pub(crate) fn net_loop(
+    reader: &mut RecordReader<core::Heard>,
+    shared: &Shared,
+    out: &OutQueue,
+    pulse: &Pulse,
+    clip: Option<&Clipboard>,
+) -> std::result::Result<(), ReadEnd> {
     let mut dec = TileDecoder::new().map_err(fatal)?;
     let mut sound: Option<Sound> = None;
     let mut downloads = Downloads::default();
@@ -560,7 +502,14 @@ pub(crate) fn net_loop(reader: &mut RecordReader<TcpStream>, shared: &Shared, ou
         let reply = match msg {
             ServerMsg::Notice(t) => {
                 *shared.last_notice.lock().unwrap() = Some(Instant::now());
+                if t == SCREEN_BLOCKED {
+                    shared.notes(|n| n.blocked = true);
+                }
                 shared.toast(format!("host: {}", printable(&t)));
+                None
+            }
+            ServerMsg::Pong(t) => {
+                pulse.pong(t);
                 None
             }
             ServerMsg::State { key, value } => {
@@ -714,7 +663,7 @@ pub(crate) fn send_file(shared: &Shared, out: &OutQueue, path: &Path, id: u32) -
 
 /// One connection, until it ends: how and why.
 pub(crate) fn connection(shared: &Shared, conn: Connection, clip: Option<&Clipboard>) -> (EndKind, String) {
-    let Connection { stream, mut reader, mut writer, flags, monitors, .. } = conn;
+    let Connection { stream, pulse, mut reader, mut writer, flags, monitors, .. } = conn;
     let out = Arc::new(OutQueue::default());
     let installed = match stream.try_clone() {
         Ok(s) => shared.install(Link { out: out.clone(), stream: Some(s) }, flags, monitors.len()),
@@ -727,7 +676,8 @@ pub(crate) fn connection(shared: &Shared, conn: Connection, clip: Option<&Clipbo
     // Shared with the Windows viewer: acks keep only the newest, and a host that stops reading
     // ends the connection instead of making the queue grow without end.
     let (queue, ender) = (out.clone(), stream.try_clone());
-    // What made the writer stop, when that came first: the reader then only saw the shutdown.
+    // What made the writer stop, or the host is silent, when that came first: the reader then
+    // only saw the shutdown.
     let failed = Arc::new(Mutex::new(None));
     let failure = failed.clone();
     let writer_thread = std::thread::Builder::new().name("send".into()).spawn(move || {
@@ -735,9 +685,9 @@ pub(crate) fn connection(shared: &Shared, conn: Connection, clip: Option<&Clipbo
         let mut b = Vec::with_capacity(64);
         let r = (|| -> Result<()> {
             loop {
-                let m = match queue.next(Duration::from_secs(5)) {
+                let m = match queue.next(Duration::from_secs(60)) {
                     Next::Msg(m) => m,
-                    Next::Idle => ClientMsg::Ping(0),
+                    Next::Idle => continue,
                     Next::Closed => return Ok(()),
                 };
                 b.clear();
@@ -750,7 +700,7 @@ pub(crate) fn connection(shared: &Shared, conn: Connection, clip: Option<&Clipbo
             }
         })();
         if let Err(e) = r {
-            *failure.lock().unwrap() = Some(e);
+            failure.lock().unwrap().get_or_insert(e);
         }
         // The reader stops with it: nothing more would reach the host (also once the queue
         // gave up on a host that stopped reading).
@@ -758,18 +708,29 @@ pub(crate) fn connection(shared: &Shared, conn: Connection, clip: Option<&Clipbo
             let _ = s.shutdown(Shutdown::Both);
         }
     });
-    let r = match &writer_thread {
-        Ok(_) => net_loop(&mut reader, shared, &out, clip),
-        Err(e) => Err(fatal(Error::msg(e.to_string()))),
-    };
+    let r = std::thread::scope(|s| {
+        let watching = std::thread::Builder::new().name("link".into()).spawn_scoped(s, || {
+            let quiet = |q: Option<u64>| shared.notes(|n| n.quiet = q.map(|q| format!("the host has not answered for {q} s")));
+            if core::watch(&out, &pulse, quiet) {
+                failed.lock().unwrap().get_or_insert(Error::msg(core::SILENT));
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+        });
+        let r = match (&writer_thread, &watching) {
+            (Ok(_), Ok(_)) => net_loop(&mut reader, shared, &out, &pulse, clip),
+            (Err(e), _) | (_, Err(e)) => Err(fatal(Error::msg(e.to_string()))),
+        };
+        // The watch ends with it.
+        out.close();
+        r
+    });
     let written = failed.lock().unwrap().take();
-    out.close();
     let _ = stream.shutdown(Shutdown::Both);
     if let Ok(h) = writer_thread {
         let _ = h.join();
     }
     shared.uninstall();
-    shared.notes(|n| n.progress = None);
+    shared.notes(|n| (n.progress, n.quiet, n.blocked) = (None, None, false));
     // What this connection's host was asked or told ends with it.
     shared.uploads.lock().unwrap().sent.clear();
     *shared.pull.lock().unwrap() = core::Pull::default();

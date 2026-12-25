@@ -27,7 +27,7 @@ use crate::log;
 use crate::platform::unix::session::*;
 use crate::proto::*;
 use crate::util::{Result, Secret};
-use crate::viewer::{self as core, ViewerOptions};
+use crate::viewer::{self as core, Framebuffer, ViewerOptions};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -1318,7 +1318,7 @@ pub fn run(target: &str, mut opts: ViewerOptions, psk: Secret<32>) -> Result<()>
         std::thread::sleep(Duration::from_millis(10));
     }
     // Wipe the remote screen contents before returning.
-    shared.ui_fb().px = LockedBuf::new(0);
+    shared.ui_fb().clear();
     r?;
     match shared.closed.lock().unwrap().take() {
         Some(reason) if reason != "closed" => Err(reason.into()),

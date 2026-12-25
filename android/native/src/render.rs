@@ -13,39 +13,17 @@
 use crate::cursor::{Sprite, sprite_for};
 use crate::gl::*;
 use crate::log;
-use crate::platform::mem::LockedBuf;
 use crate::proto::Cursor;
 use crate::util::Result;
 use crate::view::View;
-use crate::viewer::{FrameLock, ResizePacer};
+use crate::viewer::{FrameLock, Framebuffer};
 use crate::codec::Rect;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::Instant;
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The remote screen as last decoded.
-pub struct Framebuffer {
-    pub w: usize,
-    pub h: usize,
-    pub px: LockedBuf,
-    pub dirty: Option<Rect>,
-    pub resizes: ResizePacer,
-}
-
-pub fn union(a: Option<Rect>, b: Rect) -> Rect {
-    match a {
-        None => b,
-        Some(d) => {
-            let (x0, y0) = (d.x.min(b.x), d.y.min(b.y));
-            let (x1, y1) = ((d.x + d.w).max(b.x + b.w), (d.y + d.h).max(b.y + b.h));
-            Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
-        }
-    }
 }
 
 /// The pointer the app draws.
@@ -70,9 +48,8 @@ pub struct Screen {
 
 impl Screen {
     pub fn new(density: f32) -> Screen {
-        let fb = Framebuffer { w: 0, h: 0, px: LockedBuf::new(0), dirty: None, resizes: ResizePacer::new(Instant::now()) };
         Screen {
-            fb: FrameLock::new(fb),
+            fb: FrameLock::new(Framebuffer::new(0, 0)),
             view: Mutex::new(View::new(1.0, 1.0, 1.0, 1.0)),
             pointer: Mutex::new(Pointer { shape: Cursor::Arrow, at: (0.0, 0.0), drawn: true }),
             max_texture: AtomicI32::new(0),
@@ -82,9 +59,7 @@ impl Screen {
 
     /// Wipes the remote screen's contents.
     pub fn wipe(&self) {
-        let mut fb = self.fb.ui().unwrap_or_else(PoisonError::into_inner);
-        fb.px = LockedBuf::new(0);
-        (fb.w, fb.h, fb.dirty) = (0, 0, None);
+        self.fb.ui().unwrap_or_else(PoisonError::into_inner).clear();
     }
 }
 

@@ -45,6 +45,9 @@ pub fn request_sas() -> bool {
     false
 }
 
+/// Whether the host goes before ordinary programs (nothing to do here).
+pub fn prioritise(_on: bool) {}
+
 /// This machine's name as shown to viewers.
 pub fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname").map(|s| s.trim().to_string()).unwrap_or_default()

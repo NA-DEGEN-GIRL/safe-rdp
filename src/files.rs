@@ -44,7 +44,8 @@ const MAX_RESERVE: u64 = 2 << 30;
 /// ...or 5% of it, within these, for the service's own folder.
 const MIN_SERVICE_RESERVE: u64 = 1 << 30;
 const MAX_SERVICE_RESERVE: u64 = 16 << 30;
-/// How often (in bytes received) a transfer looks at the free space again.
+/// How often (in bytes received) a transfer looks at the free space again, and sees to it that
+/// what arrived is on the disk.
 const SPACE_RECHECK: u64 = 64 << 20;
 
 /// Bytes the transfers of this process have announced but not yet written: each one is
@@ -465,6 +466,8 @@ impl Incoming {
         PROMISED.fetch_sub(data.len() as u64, Ordering::SeqCst);
         if self.received >= self.next_check {
             self.next_check = self.received.saturating_add(SPACE_RECHECK);
+            // Bit by bit: `finish` would otherwise have all of a large file to wait for.
+            self.file.as_ref().unwrap().sync_data()?;
             // Something else may have filled the disk since this transfer was admitted.
             if let Err(keep) = room(space(self.file.as_ref().unwrap()), PROMISED.load(Ordering::SeqCst), self.reserve) {
                 bail!("{}: stopped, the disk is nearly full (at least {} has to stay free)", self.name, amount(keep));
