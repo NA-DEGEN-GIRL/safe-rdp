@@ -479,11 +479,20 @@ unsafe impl Send for Capturer {}
 
 impl Capturer {
     pub fn open(_sel: MonitorSel, area: Area) -> Result<Capturer> {
+        let epoch = super::privacy::EPOCH.load(Ordering::SeqCst);
+        Self::open_at(epoch, area).or_else(|e| {
+            // The covers go up while a session that began with privacy mode opens its capture.
+            let now = super::privacy::EPOCH.load(Ordering::SeqCst);
+            if now == epoch { Err(e) } else { Self::open_at(now, area) }
+        })
+    }
+
+    /// Opens the capture for the covers as they are at `epoch`.
+    fn open_at(epoch: u64, area: Area) -> Result<Capturer> {
         if area.width <= 0 || area.height <= 0 || area.width > 0x7fff || area.height > 0x7fff {
             bail!("invalid capture area {}x{}", area.width, area.height);
         }
         let display = display_for(area).ok_or("the display is gone")?;
-        let epoch = super::privacy::EPOCH.load(Ordering::SeqCst);
         if !screen_recording_allowed(false) {
             bail!("screen recording is not allowed for this program: allow it in System Settings > Privacy & Security > Screen & System Audio Recording, then restart it");
         }
@@ -564,13 +573,13 @@ impl Capturer {
     /// Waits up to `timeout_ms` for a new frame; true if `pixels()` changed.
     pub fn next_frame(&mut self, timeout_ms: u32) -> Result<bool> {
         let deadline = Instant::now() + Duration::from_millis(timeout_ms as u64);
-        // The privacy screen's covers came or went: a new capture leaves them out.
-        if super::privacy::EPOCH.load(Ordering::SeqCst) != self.epoch {
-            bail!("the privacy screen changed");
-        }
         let primed = std::mem::take(&mut self.primed);
         let mut latest = self.shared.latest.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
+            // The privacy screen's covers came or went: a new capture leaves them out.
+            if super::privacy::EPOCH.load(Ordering::SeqCst) != self.epoch {
+                bail!("the privacy screen changed");
+            }
             if self.shared.stopped.load(Ordering::SeqCst) {
                 let e = self.shared.error.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 bail!("the screen capture stopped: {}", e.unwrap_or_default());
