@@ -62,6 +62,7 @@ import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
@@ -658,6 +659,8 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                 long done = b.getLong(), total = b.getLong();
                 String name = Ui.utf8(java.util.Arrays.copyOfRange(e, b.position(), e.length));
                 String text = name.isEmpty() ? null : getString(up ? R.string.sending : R.string.receiving, name, percent(done, total));
+                // It comes with every piece of the file.
+                if (Objects.equals(text, up ? upText : downText)) break;
                 if (up) upText = text;
                 else downText = text;
                 showTransfer();
