@@ -1162,7 +1162,7 @@ fn run_session(host: &Arc<Host>, out: Arc<Out>, reader: RecordReader<TcpStream>,
     let Some(area) = capture::resolve(start.sel) else {
         // A viewer connecting again by itself goes on trying, which a notice would end.
         if hello.flags & HELLO_RECONNECT == 0 {
-            refuse(&out, &ctl.sock, "there is no screen to show: no monitor is connected, or none is on");
+            refuse(&out, &ctl.sock, NO_SCREEN);
         }
         bail!("there is no monitor to share");
     };

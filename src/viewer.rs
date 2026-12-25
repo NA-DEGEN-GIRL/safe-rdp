@@ -962,6 +962,8 @@ pub enum Failure {
     /// Closed without a word, as a host does that takes no connections from this address, or none
     /// for now.
     TurnedAway,
+    /// The host has no monitor that is on.
+    NoScreen,
     Other,
 }
 
@@ -980,6 +982,8 @@ pub fn failure(e: &str) -> Failure {
         Failure::NotSafeRdp
     } else if e == channel::CLOSED {
         Failure::TurnedAway
+    } else if e.strip_prefix(REFUSED) == Some(NO_SCREEN) {
+        Failure::NoScreen
     } else if e.ends_with("connection timed out") {
         Failure::NoAnswer
     } else if e.starts_with("cannot connect to ") {
@@ -1762,13 +1766,17 @@ mod tests {
             ("protocol version mismatch (peer 2, ours 1)", Failure::Version),
             ("peer is not a safe-rdp endpoint", Failure::NotSafeRdp),
             (channel::CLOSED, Failure::TurnedAway),
+            (&format!("{REFUSED}{NO_SCREEN}"), Failure::NoScreen),
+            (&format!("{REFUSED}another reason"), Failure::Other),
             ("cannot connect to 100.64.0.1:47300: Access is denied. (os error 5)", Failure::Other),
             ("key unavailable: the screen is locked (os error 10061)", Failure::Other),
             ("", Failure::Other),
         ] {
             assert_eq!(failure(e), want, "{e}");
             // What trying again cannot mend is not tried again.
-            let hopeless = matches!(want, Failure::WrongKey | Failure::Version | Failure::NotSafeRdp) || e.starts_with(KEY_UNAVAILABLE);
+            let hopeless = matches!(want, Failure::WrongKey | Failure::Version | Failure::NotSafeRdp)
+                || e.starts_with(KEY_UNAVAILABLE)
+                || e.starts_with(REFUSED);
             assert_eq!(retryable(&e.into()), !hopeless, "{e}");
         }
     }

@@ -93,6 +93,8 @@ pub const SCREEN_BLOCKED: &str = "the host cannot show its screen right now: it 
 /// automatic reconnect away while another viewer's session is live. Viewers know these too.
 pub const TAKEN_OVER: &str = "another viewer connected to this host";
 pub const IN_USE: &str = "another viewer is using this host";
+/// What a host without a monitor says as it turns a viewer away.
+pub const NO_SCREEN: &str = "there is no screen to show: no monitor is connected, or none is on";
 
 /// Settings the viewer can change during a session (`ClientMsg::Set`); the host confirms
 /// the value actually in effect with `ServerMsg::State` using the same key.

@@ -235,6 +235,9 @@ texts! {
         again in a minute. Its activity log tells why.",
         "{}에서 연결을 바로 닫았습니다.\n다른 주소의 접속만 받거나, 실패한 시도가 많아 잠시 막고 있을 수 있습니다. 잠시 후 다시 시도하세요. \
         자세한 이유는 그 PC의 활동 기록에 남습니다.";
+    FailNoScreen => "{} has no screen to show.\nNo monitor is connected to it, or none is switched on. Connect one or switch it on, and \
+        try again.",
+        "{}에 보여 줄 화면이 없습니다.\n모니터가 연결되어 있지 않거나 모두 꺼져 있습니다. 모니터를 연결하거나 켠 뒤 다시 시도하세요.";
 }
 
 /// Korean when the user's UI language is (primary language 0x12); `SAFE_RDP_LANG` overrides.
@@ -290,6 +293,7 @@ fn advice_text(f: Failure, offline: bool) -> Option<Txt> {
         Failure::Version => Txt::FailVersion,
         Failure::NotSafeRdp => Txt::FailNotSafeRdp,
         Failure::TurnedAway => Txt::FailTurnedAway,
+        Failure::NoScreen => Txt::FailNoScreen,
         Failure::Other => return None,
     })
 }
@@ -2211,7 +2215,7 @@ mod tests {
     #[test]
     fn every_failure_has_advice() {
         use Failure::*;
-        for f in [NoAnswer, NotSharing, NotFound, WrongKey, Version, NotSafeRdp, TurnedAway] {
+        for f in [NoAnswer, NotSharing, NotFound, WrongKey, Version, NotSafeRdp, TurnedAway, NoScreen] {
             for offline in [false, true] {
                 let (en, ko) = advice_text(f, offline).unwrap().pair();
                 for text in [en, ko] {

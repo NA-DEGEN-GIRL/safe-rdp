@@ -637,7 +637,8 @@ impl Stopped {
         let refused = error.strip_prefix(core::REFUSED);
         let (title, text, offer) = match (refused, toolbar::advice(core::failure(&error), host, false)) {
             (Some(IN_USE), _) => (trf(Txt::InUse, &[&host]), tr(Txt::TakeBackText).to_string(), Some(Txt::TakeBack)),
-            (Some(why), _) => (failed, host_text(why, false), Some(again)),
+            (Some(_), Some((what, how))) => (what, how.to_string(), Some(again)),
+            (Some(why), None) => (failed, host_text(why, false), Some(again)),
             (None, advice) => {
                 let offer = core::retryable(e).then_some(again);
                 match advice {
@@ -2041,7 +2042,7 @@ fn attempt_error(host: &str, e: &str) -> String {
 fn reason_text(kind: EndKind, raw: &str) -> String {
     match kind {
         EndKind::Closed => tr(Txt::HostClosed).to_string(),
-        EndKind::Network if [core::SILENT, "connection timed out"].contains(&raw) => tr(Txt::NoAnswer).to_string(),
+        EndKind::Network if [core::SILENT, core::STALLED, "connection timed out"].contains(&raw) => tr(Txt::NoAnswer).to_string(),
         // A reset, a network that is gone: the system's words for it are in the log.
         EndKind::Network if raw.contains("(os error ") => tr(Txt::LinkBroke).to_string(),
         _ => raw.to_string(),
@@ -3882,7 +3883,7 @@ mod tests {
         assert_eq!(reason_text(EndKind::Network, "connection timed out"), tr(Txt::NoAnswer));
         assert_eq!(reason_text(EndKind::Network, core::SILENT), tr(Txt::NoAnswer));
         assert_eq!(reason_text(EndKind::Network, "reset (os error 10054)"), tr(Txt::LinkBroke));
-        assert_eq!(reason_text(EndKind::Network, core::STALLED), core::STALLED);
+        assert_eq!(reason_text(EndKind::Network, core::STALLED), tr(Txt::NoAnswer));
         // An attempt that failed for a known reason is told without the system's words.
         let refused = attempt_error("desk", "cannot connect to 127.0.0.1:47300: refused (os error 10061)");
         assert!(refused.contains("desk") && !refused.contains("10061") && !refused.contains('\n'), "{refused}");
@@ -3899,6 +3900,13 @@ mod tests {
         assert_eq!(s.error, TAKEN_OVER);
         let s = Stopped::attempt("desk", &Error::msg(format!("{}{IN_USE}", core::REFUSED)), true);
         assert_eq!((s.title, s.offer), (trf(Txt::InUse, &[&"desk"]), Some(Txt::TakeBack)));
+        // Turned away for a reason that has advice, and for one that has none.
+        let s = Stopped::attempt("desk", &Error::msg(format!("{}{NO_SCREEN}", core::REFUSED)), false);
+        let (what, how) = toolbar::advice(core::Failure::NoScreen, "desk", false).unwrap();
+        assert_eq!((s.title, s.text.as_str(), s.offer), (what, how, Some(Txt::TryAgain)));
+        let s = Stopped::attempt("desk", &Error::msg(format!("{}another reason", core::REFUSED)), false);
+        assert_eq!((s.title, s.text.as_str()), (trf(Txt::CouldNotConnect, &[&"desk"]), "another reason"));
+        assert_eq!(s.offer, Some(Txt::TryAgain));
         // The host announced the end, in its own words.
         let s = Stopped::session("desk", EndKind::Closed, tr(Txt::HostClosed), Some("sharing was\nstopped"));
         assert_eq!((s.text.as_str(), s.error.as_str()), ("sharing was\nstopped", "sharing was stopped"));
@@ -4753,8 +4761,8 @@ mod tests {
 
     /// What a fake host is told while it runs: `notice <text>` (or `notice blocked`, `notice
     /// taken` for the two hosts have), `state <key> <value>`, `still` and `move` for the picture,
-    /// `close` for the session, `drop <s>` to be unreachable that long as well, and `refuse` to
-    /// turn the next viewer away as one in use.
+    /// `close` for the session, `drop <s>` to be unreachable that long as well, and `refuse
+    /// <text>` to turn the next viewer away.
     struct Control {
         file: Option<PathBuf>,
         done: usize,
@@ -4787,8 +4795,8 @@ mod tests {
         let Ok(hello) = reader.recv().and_then(ClientMsg::decode) else { return 0 };
         eprintln!("fake host: {hello:?}");
         std::thread::sleep(late);
-        if control.next().iter().any(|c| c == "refuse") {
-            send(&ServerMsg::Notice(IN_USE.into()));
+        if let Some(why) = control.next().iter().find_map(|c| c.strip_prefix("refuse ")) {
+            send(&ServerMsg::Notice(why.into()));
             return 0;
         }
         let (w, h) = (800usize, 450usize);
