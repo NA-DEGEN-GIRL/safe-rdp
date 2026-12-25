@@ -1,8 +1,12 @@
 //! Where the remote screen is drawn on the phone's: fitted to the surface, then zoomed in around
 //! a point and moved about. Coordinates are surface pixels and remote pixels; the remote screen
-//! is drawn at `scale()` surface pixels per remote pixel. The app's keyboard may cover the bottom
-//! of the surface (`inset`): the picture keeps its size, and is placed and moved within the part
-//! left visible.
+//! is drawn at `scale()` surface pixels per remote pixel. A keyboard may cover the bottom of the
+//! surface (`inset`): the picture keeps its size, and is placed and moved within the part left
+//! visible.
+//!
+//! What was zoomed to is kept as it was asked for, and fitted to the surface when it is drawn: a
+//! phone folded, unfolded or turned shows text at the size it had, and turned back the same as
+//! before.
 
 /// How far in one can zoom: this many surface pixels per remote pixel at most (but always at
 /// least twice the fitted size).
@@ -16,39 +20,38 @@ pub struct View {
     /// Remote screen size.
     pub rw: f32,
     pub rh: f32,
-    /// Surface pixels covered at the bottom (the app's keyboard).
+    /// Surface pixels covered at the bottom (a keyboard).
     inset: f32,
-    /// 1 = the whole remote screen fits.
-    zoom: f32,
-    /// The remote point shown at the centre of the visible part of the surface.
+    /// Surface pixels per remote pixel as zoomed to; 0: the whole remote screen, however large
+    /// the surface. `scale` is what this surface allows of it.
+    zoomed: f32,
+    /// The remote point wanted at the centre of the visible part of the surface. `centre` is what
+    /// the edges of the screen allow of it.
     cx: f32,
     cy: f32,
 }
 
 impl View {
     pub fn new(sw: f32, sh: f32, rw: f32, rh: f32) -> View {
-        let mut v = View { sw: sw.max(1.0), sh: sh.max(1.0), rw: rw.max(1.0), rh: rh.max(1.0), inset: 0.0, zoom: 1.0, cx: 0.0, cy: 0.0 };
+        let mut v = View { sw: sw.max(1.0), sh: sh.max(1.0), rw: rw.max(1.0), rh: rh.max(1.0), inset: 0.0, zoomed: 0.0, cx: 0.0, cy: 0.0 };
         v.reset();
         v
     }
 
     /// Back to the whole screen, fitted.
     pub fn reset(&mut self) {
-        self.zoom = 1.0;
+        self.zoomed = 0.0;
         (self.cx, self.cy) = (self.rw / 2.0, self.rh / 2.0);
     }
 
+    /// 1 = the whole remote screen fits.
     #[cfg(test)]
     pub fn zoom(&self) -> f32 {
-        self.zoom
+        self.scale() / self.fit()
     }
 
     fn fit(&self) -> f32 {
         (self.sw / self.rw).min(self.sh / self.rh)
-    }
-
-    fn max_zoom(&self) -> f32 {
-        (MAX_PIXEL_SCALE / self.fit()).max(2.0)
     }
 
     /// Height of the surface not covered.
@@ -56,16 +59,31 @@ impl View {
         (self.sh - self.inset).max(1.0)
     }
 
-    /// Surface pixels per remote pixel.
-    pub fn scale(&self) -> f32 {
-        self.fit() * self.zoom
+    /// `scale` within what this surface allows: from the whole screen to large pixels.
+    fn allowed(&self, scale: f32) -> f32 {
+        let fit = self.fit();
+        scale.clamp(fit, MAX_PIXEL_SCALE.max(2.0 * fit))
     }
 
-    /// A new surface size; the same remote point stays in the middle.
+    /// Surface pixels per remote pixel.
+    pub fn scale(&self) -> f32 {
+        self.allowed(self.zoomed)
+    }
+
+    /// The remote point at the centre of the visible part of the surface: as wanted, but the
+    /// screen stays on it, centred along an axis where it fits, else edge to edge.
+    fn centre(&self) -> (f32, f32) {
+        let s = self.scale();
+        let axis = |c: f32, half_visible: f32, len: f32| {
+            if len <= 2.0 * half_visible { len / 2.0 } else { c.clamp(half_visible, len - half_visible) }
+        };
+        (axis(self.cx, self.sw / 2.0 / s, self.rw), axis(self.cy, self.vh() / 2.0 / s, self.rh))
+    }
+
+    /// A new surface size: the zoom and the remote point in the middle stay as they are wanted.
     pub fn set_surface(&mut self, sw: f32, sh: f32) {
         (self.sw, self.sh) = (sw.max(1.0), sh.max(1.0));
         self.inset = self.inset.min(self.sh - 1.0);
-        self.clamp();
     }
 
     /// `px` surface pixels at the bottom are covered from now on (0: none). Fitting stays by the
@@ -76,16 +94,22 @@ impl View {
         if px != self.inset {
             // The picture stays where it is on the surface as far as it may.
             let before = self.vh();
+            let (cx, cy) = self.centre();
             self.inset = px;
-            self.cy += (self.vh() - before) / 2.0 / self.scale();
-            self.clamp();
+            (self.cx, self.cy) = (cx, cy + (self.vh() - before) / 2.0 / self.scale());
         }
     }
 
-    /// A new remote size (another monitor, another scale): shows all of it again.
+    /// A new remote size: the same screen at another scale looks as it did, and of another one
+    /// (another monitor) all shows.
     pub fn set_remote(&mut self, rw: f32, rh: f32) {
-        if (rw, rh) != (self.rw, self.rh) {
-            (self.rw, self.rh) = (rw.max(1.0), rh.max(1.0));
+        let (rw, rh) = (rw.max(1.0), rh.max(1.0));
+        let by = rw / self.rw;
+        if (self.rh * by - rh).abs() <= 1.0 {
+            (self.cx, self.cy, self.zoomed) = (self.cx * by, self.cy * by, self.zoomed / by);
+            (self.rw, self.rh) = (rw, rh);
+        } else {
+            (self.rw, self.rh) = (rw, rh);
             self.reset();
         }
     }
@@ -93,7 +117,8 @@ impl View {
     /// The remote screen's rectangle on the surface: left, top, width, height.
     pub fn rect(&self) -> (f32, f32, f32, f32) {
         let s = self.scale();
-        (self.sw / 2.0 - self.cx * s, self.vh() / 2.0 - self.cy * s, self.rw * s, self.rh * s)
+        let (cx, cy) = self.centre();
+        (self.sw / 2.0 - cx * s, self.vh() / 2.0 - cy * s, self.rw * s, self.rh * s)
     }
 
     /// The remote point under surface point (`x`, `y`), not limited to the screen.
@@ -115,15 +140,10 @@ impl View {
         (l + rx * s, t + ry * s)
     }
 
-    /// Keeps the screen on the visible surface: centred along an axis where it fits, else edge to edge.
-    fn clamp(&mut self) {
-        self.zoom = self.zoom.clamp(1.0, self.max_zoom());
-        let s = self.scale();
-        let axis = |c: f32, half_visible: f32, len: f32| {
-            if len <= 2.0 * half_visible { len / 2.0 } else { c.clamp(half_visible, len - half_visible) }
-        };
-        self.cx = axis(self.cx, self.sw / 2.0 / s, self.rw);
-        self.cy = axis(self.cy, self.vh() / 2.0 / s, self.rh);
+    /// Whether remote point (`rx`, `ry`) is on the visible part of the surface.
+    pub fn shows(&self, rx: f32, ry: f32) -> bool {
+        let (x, y) = self.to_surface(rx, ry);
+        (0.0..=self.sw).contains(&x) && (0.0..=self.vh()).contains(&y)
     }
 
     /// Zooms by `factor` around surface point (`fx`, `fy`), which keeps showing the same remote point.
@@ -132,19 +152,19 @@ impl View {
             return;
         }
         let (rx, ry) = self.remote_unclamped(fx, fy);
-        self.zoom = (self.zoom * factor).clamp(1.0, self.max_zoom());
-        let s = self.scale();
-        self.cx = rx - (fx - self.sw / 2.0) / s;
-        self.cy = ry - (fy - self.vh() / 2.0) / s;
-        self.clamp();
+        let s = self.allowed(self.scale() * factor);
+        // Out as far as it goes is the whole screen, on any other surface too.
+        self.zoomed = if s > self.fit() { s } else { 0.0 };
+        (self.cx, self.cy) = (rx - (fx - self.sw / 2.0) / s, ry - (fy - self.vh() / 2.0) / s);
+        (self.cx, self.cy) = self.centre();
     }
 
     /// Moves the picture by (`dx`, `dy`) surface pixels, as a finger drags it.
     pub fn pan(&mut self, dx: f32, dy: f32) {
         let s = self.scale();
-        self.cx -= dx / s;
-        self.cy -= dy / s;
-        self.clamp();
+        let (cx, cy) = self.centre();
+        (self.cx, self.cy) = (cx - dx / s, cy - dy / s);
+        (self.cx, self.cy) = self.centre();
     }
 
     /// Scrolls the picture as little as needed to show remote point (`rx`, `ry`) at least
@@ -262,14 +282,50 @@ mod tests {
     }
 
     #[test]
-    fn surface_and_remote_changes() {
-        let mut v = View::new(1080.0, 2400.0, 1920.0, 1080.0);
-        v.zoom_at(540.0, 1200.0, 3.0);
-        v.set_surface(2400.0, 1080.0); // rotated
+    fn folding_and_turning_keep_the_size_of_things_and_come_back() {
+        // Unfolded, zoomed in on a corner.
+        let mut v = View::new(1812.0, 2176.0, 3840.0, 2160.0);
+        v.zoom_at(0.0, 0.0, 2.0);
+        v.pan(10_000.0, 10_000.0);
+        let (scale, rect) = (v.scale(), v.rect());
+        assert!(v.shows(0.0, 0.0) && !v.shows(3839.0, 0.0));
+        v.set_surface(904.0, 2316.0); // folded
+        assert_eq!(v.scale(), scale, "text is as large as before");
+        v.set_surface(2316.0, 904.0); // turned
         let (l, t, w, h) = v.rect();
-        assert!(l <= 0.0 && t <= 0.0 && l + w >= 2400.0 && t + h >= 1080.0, "still covers the surface where it can");
-        v.set_remote(1280.0, 720.0);
+        assert!(l <= 0.0 && t <= 0.0 && l + w >= 2316.0 && t + h >= 904.0, "still covers the surface where it can");
+        v.set_surface(1812.0, 2176.0);
+        assert_eq!(v.rect(), rect, "as it was");
+
+        // Zoomed in a little when folded, less than the unfolded screen fits: all of it shows
+        // there, and folded again it is as before.
+        let mut v = View::new(904.0, 2316.0, 3840.0, 2160.0);
+        v.zoom_at(452.0, 1158.0, 1.5);
+        let rect = v.rect();
+        v.set_surface(1812.0, 2176.0);
         assert_eq!(v.zoom(), 1.0);
-        assert!(close(v.to_surface(640.0, 360.0), (1200.0, 540.0)));
+        v.set_surface(904.0, 2316.0);
+        assert_eq!(v.rect(), rect);
+
+        // Zoomed out it is the whole screen, whatever the surface.
+        v.zoom_at(452.0, 1158.0, 0.1);
+        v.set_surface(1812.0, 2176.0);
+        v.set_surface(904.0, 2316.0);
+        assert_eq!(v.zoom(), 1.0);
+    }
+
+    #[test]
+    fn another_scale_looks_the_same_and_another_screen_shows_whole() {
+        let mut v = View::new(1080.0, 2400.0, 3840.0, 2160.0);
+        v.zoom_at(300.0, 1100.0, 3.0);
+        let rect = v.rect();
+        v.set_remote(1920.0, 1080.0);
+        let r = v.rect();
+        assert!(close((r.0, r.1), (rect.0, rect.1)) && close((r.2, r.3), (rect.2, rect.3)), "{r:?} {rect:?}");
+        v.set_remote(1920.0, 1080.0);
+        assert_eq!(v.rect(), r);
+        v.set_remote(1920.0, 1200.0);
+        assert_eq!(v.zoom(), 1.0);
+        assert!(close(v.to_surface(960.0, 600.0), (540.0, 1200.0)));
     }
 }

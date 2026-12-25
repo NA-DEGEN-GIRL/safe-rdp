@@ -47,10 +47,13 @@ final class Native {
     /** Sends the file open as {@code fd} under {@code name}; the session owns (and closes) the descriptor from now on. */
     static native void sendFile(long s, int fd, byte[] name);
 
-    /** kind: 0 down, 1 move, 2 up, 3 cancel. */
-    static native void touch(long s, int kind, int id, float x, float y, long timeMs);
+    /**
+     * kind: 0 down, 1 move, 2 up, 3 cancel. Returns in how many ms {@link #tick} is to be called
+     * unless another touch comes first (0: not at all); so does tick itself.
+     */
+    static native int touch(long s, int kind, int id, float x, float y, long timeMs);
 
-    static native void tick(long s, long timeMs);
+    static native int tick(long s, long timeMs);
 
     /** kind: 0 moved, 1 buttons changed, 2 scrolled (notches). */
     static native void mouse(long s, int kind, float x, float y, int buttons, float vscroll, float hscroll);

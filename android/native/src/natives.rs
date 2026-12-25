@@ -225,18 +225,12 @@ extern "C" fn send_file(env: *mut c_void, _: JObject, h: i64, fd: i32, name: JOb
     })
 }
 
-extern "C" fn touch(env: *mut c_void, _: JObject, h: i64, kind: i32, id: i32, x: f32, y: f32, t: i64) {
-    on_session(env, h, |s| {
-        s.touch(kind, id, x, y, t.max(0) as u64);
-        Ok(())
-    })
+extern "C" fn touch(env: *mut c_void, _: JObject, h: i64, kind: i32, id: i32, x: f32, y: f32, t: i64) -> i32 {
+    guard(Env::from_raw(env), 0, || Ok(session(h).map_or(0, |s| s.touch(kind, id, x, y, t.max(0) as u64))))
 }
 
-extern "C" fn tick(env: *mut c_void, _: JObject, h: i64, t: i64) {
-    on_session(env, h, |s| {
-        s.tick(t.max(0) as u64);
-        Ok(())
-    })
+extern "C" fn tick(env: *mut c_void, _: JObject, h: i64, t: i64) -> i32 {
+    guard(Env::from_raw(env), 0, || Ok(session(h).map_or(0, |s| s.tick(t.max(0) as u64))))
 }
 
 extern "C" fn mouse(env: *mut c_void, _: JObject, h: i64, kind: i32, x: f32, y: f32, buttons: i32, v: f32, hs: f32) {
@@ -335,8 +329,8 @@ pub extern "C" fn JNI_OnLoad(vm: *mut c_void, _reserved: *mut c_void) -> i32 {
         native!("surfaceSize", "(JII)V", surface_size as extern "C" fn(_, _, _, _, _)),
         native!("inset", "(JI)V", inset as extern "C" fn(_, _, _, _)),
         native!("sendFile", "(JI[B)V", send_file as extern "C" fn(_, _, _, _, _)),
-        native!("touch", "(JIIFFJ)V", touch as extern "C" fn(_, _, _, _, _, _, _, _)),
-        native!("tick", "(JJ)V", tick as extern "C" fn(_, _, _, _)),
+        native!("touch", "(JIIFFJ)I", touch as extern "C" fn(_, _, _, _, _, _, _, _) -> _),
+        native!("tick", "(JJ)I", tick as extern "C" fn(_, _, _, _) -> _),
         native!("mouse", "(JIFFIFF)V", mouse as extern "C" fn(_, _, _, _, _, _, _, _, _)),
         native!("key", "(JIZ)V", key as extern "C" fn(_, _, _, _, _)),
         native!("text", "(J[B)V", text as extern "C" fn(_, _, _, _)),

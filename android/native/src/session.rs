@@ -16,9 +16,10 @@ use crate::files;
 use crate::keymap;
 use crate::log;
 use crate::proto::*;
-use crate::render::{Renderer, Screen};
-use crate::touch::{Action, Mode, Touch};
+use crate::render::{Pointer, Renderer, Screen};
+use crate::touch::{Action, FOLLOW_MARGIN_DP, Mode, Touch};
 use crate::util::{Error, Result, native_lines};
+use crate::view::View;
 use crate::viewer::{self, Connection, EndKind, Next, OutQueue, Pull, Pulse, RateMeter, TileDecoder, ViewerOptions};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -180,6 +181,15 @@ impl Input {
         self.touch.cancel();
         self.buttons = 0;
         self.wheel = (0.0, 0.0);
+    }
+
+    /// The remote screen measures `w` by `h` now: the pointer keeps its place on it (the middle,
+    /// to begin with).
+    fn remote_size(&mut self, view: &mut View, w: f32, h: f32) {
+        let (px, py) = self.touch.pointer();
+        let at = if (px, py) == (0.0, 0.0) { (0.5, 0.5) } else { (px / view.rw, py / view.rh) };
+        view.set_remote(w, h);
+        self.touch.set_pointer(view, at.0 * w, at.1 * h);
     }
 }
 
@@ -574,16 +584,10 @@ impl Session {
             *lock(&self.out) = None;
             return (EndKind::Closed, String::new());
         }
-        {
-            let mut input = lock(&self.input);
+        self.point(|input, view, _| {
             input.reset();
-            let mut v = lock(&self.screen.view);
-            v.set_remote(width as f32, height as f32);
-            let (px, py) = input.touch.pointer();
-            let at = if (px, py) == (0.0, 0.0) { (width as f32 / 2.0, height as f32 / 2.0) } else { (px, py) };
-            input.touch.set_pointer(&v, at.0, at.1);
-            lock(&self.screen.pointer).at = input.touch.pointer();
-        }
+            input.remote_size(view, width as f32, height as f32);
+        });
         self.emit(Event::Hello { flags, width: width as u16, height: height as u16, monitor, monitors: monitors.len() as u8, name: host_name });
         let mut max_tex = self.fit_screen(width, height);
 
@@ -702,16 +706,7 @@ impl Session {
                         if (hdr.width, hdr.height) != size || known != *max_tex {
                             if (hdr.width, hdr.height) != size {
                                 size = (hdr.width, hdr.height);
-                                let mut input = lock(&self.input);
-                                let v = {
-                                    let mut v = lock(&self.screen.view);
-                                    v.set_remote(hdr.width as f32, hdr.height as f32);
-                                    v.clone()
-                                };
-                                let (px, py) = input.touch.pointer();
-                                input.touch.set_pointer(&v, px, py);
-                                // The pointer drawn too, or it stays off the smaller screen until a touch.
-                                lock(&self.screen.pointer).at = input.touch.pointer();
+                                self.point(|input, view, _| input.remote_size(view, hdr.width as f32, hdr.height as f32));
                             }
                             *max_tex = self.fit_screen(hdr.width, hdr.height);
                         }
@@ -741,8 +736,7 @@ impl Session {
                         }
                     }
                     ServerMsg::Cursor(c) => {
-                        lock(&self.screen.pointer).shape = c;
-                        self.renderer.redraw();
+                        self.point(|_, _, pointer| pointer.shape = c);
                         self.emit(Event::Cursor(c));
                     }
                     ServerMsg::Clipboard(t) => {
@@ -997,47 +991,65 @@ impl Session {
         }
     }
 
-    fn act(&self, actions: Vec<Action>) {
-        let view_only = self.is_view_only();
-        for a in actions {
-            match a {
-                Action::Move(x, y) => {
-                    lock(&self.screen.pointer).at = (x as f32, y as f32);
-                    if !view_only {
-                        self.send(ClientMsg::MouseMove { x, y });
-                    }
-                }
-                Action::Button(button, down) if !view_only => self.send(ClientMsg::MouseButton { button, down }),
-                Action::Wheel { delta, horizontal } if !view_only => self.send(ClientMsg::Wheel { delta, horizontal }),
-                Action::Haptic => self.emit(Event::Haptic),
-                _ => {}
-            }
+    /// Lets `f` at the input, the view and the pointer, and has the screen drawn again if what
+    /// shows of them changed.
+    fn point<T>(&self, f: impl FnOnce(&mut Input, &mut View, &mut Pointer) -> T) -> T {
+        let mut input = lock(&self.input);
+        let mut view = lock(&self.screen.view);
+        let mut pointer = lock(&self.screen.pointer);
+        let drawn = |p: &Pointer| p.drawn.then_some((p.shape, p.at));
+        let before = (view.clone(), drawn(&pointer));
+        let r = f(&mut input, &mut view, &mut pointer);
+        // On a whole pixel, as the host has it.
+        let (x, y) = input.touch.pointer();
+        pointer.at = (x.round(), y.round());
+        if before != (view.clone(), drawn(&pointer)) {
+            self.renderer.redraw();
         }
-        self.renderer.redraw();
+        r
     }
 
-    /// A touch: `kind` 0 down, 1 move, 2 up, 3 cancel.
-    pub fn touch(&self, kind: i32, id: i32, x: f32, y: f32, t: u64) {
-        if !(x.is_finite() && y.is_finite()) {
+    fn act(&self, actions: Vec<Action>) {
+        if self.is_view_only() {
             return;
         }
-        let actions = {
-            let mut input = lock(&self.input);
-            let mut view = lock(&self.screen.view);
-            lock(&self.screen.pointer).drawn = true;
-            match kind {
-                0 => input.touch.down(&mut view, id, x, y, t),
-                1 => input.touch.moved(&mut view, id, x, y, t),
-                2 => input.touch.up(&mut view, id, t),
-                _ => input.touch.cancel(),
+        for a in actions {
+            match a {
+                Action::Haptic => self.emit(Event::Haptic),
+                Action::Move(x, y) => self.send(ClientMsg::MouseMove { x, y }),
+                Action::Button(button, down) => self.send(ClientMsg::MouseButton { button, down }),
+                Action::Wheel { delta, horizontal } => self.send(ClientMsg::Wheel { delta, horizontal }),
             }
-        };
-        self.act(actions);
+        }
     }
 
-    pub fn tick(&self, t: u64) {
-        let actions = lock(&self.input).touch.tick(t);
+    /// A touch: `kind` 0 down, 1 move, 2 up, 3 cancel. Returns in how many ms `tick` is to be
+    /// called, unless another touch comes first (0: not at all).
+    pub fn touch(&self, kind: i32, id: i32, x: f32, y: f32, t: u64) -> i32 {
+        if !(x.is_finite() && y.is_finite()) {
+            return 0;
+        }
+        self.gesture(t, |touch, view, pointer| {
+            pointer.drawn = true;
+            touch.link = pointer.shape == Cursor::Hand;
+            match kind {
+                0 => touch.down(view, id, x, y, t),
+                1 => touch.moved(view, id, x, y, t),
+                2 => touch.up(view, id, t),
+                _ => touch.cancel(),
+            }
+        })
+    }
+
+    /// Time passing for the gestures; returns what `touch` does.
+    pub fn tick(&self, t: u64) -> i32 {
+        self.gesture(t, |touch, view, _| touch.tick(view, t))
+    }
+
+    fn gesture(&self, t: u64, f: impl FnOnce(&mut Touch, &mut View, &mut Pointer) -> Vec<Action>) -> i32 {
+        let (actions, due) = self.point(|input, view, pointer| (f(&mut input.touch, view, pointer), input.touch.due(t)));
         self.act(actions);
+        due.map_or(0, |ms| ms as i32)
     }
 
     /// A mouse (or touchpad): `kind` 0 moved, 1 buttons changed, 2 scrolled. `buttons` are
@@ -1046,17 +1058,13 @@ impl Session {
         if !(x.is_finite() && y.is_finite()) {
             return;
         }
-        let mut actions;
-        {
-            let mut input = lock(&self.input);
+        let actions = self.point(|input, view, pointer| {
             // A trackpad tap's held button, or a touch gesture under way, ends with the mouse (or
             // stylus) taking over: it would drag to where that points.
-            actions = input.touch.cancel();
-            let view = lock(&self.screen.view);
+            let mut actions = input.touch.cancel();
             let (rx, ry) = view.to_remote(x, y);
-            input.touch.set_pointer(&view, rx, ry);
-            drop(view);
-            lock(&self.screen.pointer).drawn = false;
+            input.touch.set_pointer(view, rx, ry);
+            pointer.drawn = false;
             actions.push(Action::Move(rx.round() as u16, ry.round() as u16));
             if kind == 1 {
                 // BUTTON_PRIMARY, SECONDARY, TERTIARY, BACK, FORWARD.
@@ -1080,7 +1088,8 @@ impl Session {
                     }
                 }
             }
-        }
+            actions
+        });
         self.act(actions);
     }
 
@@ -1228,19 +1237,25 @@ impl Session {
         if w <= 0 || h <= 0 {
             return;
         }
-        lock(&self.screen.view).set_surface(w as f32, h as f32);
+        self.point(|input, view, _| {
+            let (x, y) = input.touch.pointer();
+            // Not where the user has moved the picture away from it, to read something else.
+            let seen = view.shows(x, y);
+            view.set_surface(w as f32, h as f32);
+            if seen {
+                view.follow(x, y, FOLLOW_MARGIN_DP * self.screen.density);
+            }
+        });
         self.renderer.redraw();
     }
 
-    /// The app's keyboard covers `px` pixels at the bottom of the surface (0: it went away). The
-    /// pointer is brought into sight above it.
+    /// A keyboard covers `px` pixels at the bottom of the surface (0: it went away). The pointer
+    /// is brought into sight above it.
     pub fn inset(&self, px: i32) {
-        let input = lock(&self.input);
-        let mut view = lock(&self.screen.view);
-        view.set_inset(px.max(0) as f32);
-        let (x, y) = input.touch.pointer();
-        view.follow(x, y, 48.0 * self.screen.density);
-        drop((view, input));
-        self.renderer.redraw();
+        self.point(|input, view, _| {
+            let (x, y) = input.touch.pointer();
+            view.set_inset(px.max(0) as f32);
+            view.follow(x, y, FOLLOW_MARGIN_DP * self.screen.density);
+        });
     }
 }

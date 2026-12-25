@@ -80,9 +80,6 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     /** ...and while the user picks files to send, which may take some browsing (the session
      *  service may run about 3 minutes at a time). */
     private static final long PICK_GRACE_MS = 120_000;
-    private static final long LONG_PRESS_MS = 500;
-    /** touch.rs DOUBLE_TAP_MS: a tap's button is let go this long after it, unless a finger came down again. */
-    private static final long DOUBLE_TAP_MS = 250;
     private static final int PICK_FILES = 1;
 
     // session.rs states and Event kinds.
@@ -173,9 +170,10 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     private boolean fingersOff;
 
     private final Runnable graceOver = this::lockSession;
-    private final Runnable longPress = () -> {
+    /** What time brings to a gesture: a long press, the end of a tap's click, a scroll rolling on. */
+    private final Runnable gestureTick = () -> {
         synchronized (lock) {
-            if (session != 0) Native.tick(session, SystemClock.uptimeMillis());
+            if (session != 0) scheduleTick(Native.tick(session, SystemClock.uptimeMillis()));
         }
     };
 
@@ -1044,40 +1042,38 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         int pen = stylusIndex(e);
         if (pen >= 0 || stylusId != -1) return onStylusTouch(e, pen);
         if (fingersOff) return true;
-        long s;
         synchronized (lock) {
-            s = session;
+            long s = session;
             if (s == 0) return true;
             long t = e.getEventTime();
-            int i = e.getActionIndex();
+            int i = e.getActionIndex(), due = 0;
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                 case MotionEvent.ACTION_POINTER_DOWN:
-                    Native.touch(s, 0, e.getPointerId(i), e.getX(i), e.getY(i), t);
-                    ui.removeCallbacks(longPress);
-                    ui.postDelayed(longPress, LONG_PRESS_MS);
+                    due = Native.touch(s, 0, e.getPointerId(i), e.getX(i), e.getY(i), t);
                     break;
                 case MotionEvent.ACTION_MOVE:
-                    for (int p = 0; p < e.getPointerCount(); p++) Native.touch(s, 1, e.getPointerId(p), e.getX(p), e.getY(p), t);
+                    for (int p = 0; p < e.getPointerCount(); p++) due = Native.touch(s, 1, e.getPointerId(p), e.getX(p), e.getY(p), t);
                     break;
                 case MotionEvent.ACTION_UP:
                 case MotionEvent.ACTION_POINTER_UP:
-                    Native.touch(s, 2, e.getPointerId(i), e.getX(i), e.getY(i), t);
-                    if (e.getActionMasked() == MotionEvent.ACTION_UP) {
-                        // The button a trackpad tap holds goes up then, unless a finger comes down again.
-                        ui.removeCallbacks(longPress);
-                        ui.postDelayed(longPress, DOUBLE_TAP_MS);
-                    }
+                    due = Native.touch(s, 2, e.getPointerId(i), e.getX(i), e.getY(i), t);
                     break;
                 case MotionEvent.ACTION_CANCEL:
-                    Native.touch(s, 3, 0, 0, 0, t);
-                    ui.removeCallbacks(longPress);
+                    due = Native.touch(s, 3, 0, 0, 0, t);
                     break;
                 default:
-                    break;
+                    return true;
             }
+            scheduleTick(due);
         }
         return true;
+    }
+
+    /** {@link Native#touch} and {@link Native#tick} say when the next tick is due (0: none). */
+    private void scheduleTick(int ms) {
+        ui.removeCallbacks(gestureTick);
+        if (ms > 0) ui.postDelayed(gestureTick, ms);
     }
 
     private static boolean isMouse(MotionEvent e) {
@@ -1124,8 +1120,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             if (session == 0) return true;
             if (!fingersOff) {
                 fingersOff = true;
-                Native.touch(session, 3, 0, 0, 0, e.getEventTime());
-                ui.removeCallbacks(longPress);
+                scheduleTick(Native.touch(session, 3, 0, 0, 0, e.getEventTime()));
             }
             int a = e.getActionMasked(), i = e.getActionIndex();
             boolean down = (a == MotionEvent.ACTION_DOWN || a == MotionEvent.ACTION_POINTER_DOWN) && i == pen;
