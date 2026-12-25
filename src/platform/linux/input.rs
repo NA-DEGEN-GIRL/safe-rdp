@@ -422,7 +422,7 @@ mod tests {
     #[test]
     #[ignore = "needs Xvfb; run on the Linux test host with --ignored"]
     fn types_text_with_borrowed_keycodes() {
-        let vd = VirtualDisplay::spawn(Some(73), 400, 300, None).unwrap();
+        let vd = VirtualDisplay::spawn(Some(89), 400, 300, None).unwrap();
         let mut c = Conn::connect(&vd.target()).unwrap();
         let _win = test_window(&mut c, 400, 300);
         let mut inj = Injector::on(vd.target());

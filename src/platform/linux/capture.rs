@@ -626,7 +626,7 @@ mod tests {
     #[test]
     #[ignore = "needs Xvfb; run on the Linux test host with --ignored"]
     fn reads_what_the_server_reports() {
-        let vd = VirtualDisplay::spawn(Some(80), 800, 600, None).unwrap();
+        let vd = VirtualDisplay::spawn(Some(88), 800, 600, None).unwrap();
         let t = vd.target();
         let area = Area { left: 40, top: 30, width: 700, height: 500 };
         let mut x = Conn::connect(&t).unwrap();
