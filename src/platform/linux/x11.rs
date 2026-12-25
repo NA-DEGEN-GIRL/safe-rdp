@@ -1,12 +1,13 @@
 //! Minimal X11 client that speaks the wire protocol directly over the display socket.
 //!
 //! No libX11/xcb: connection setup with MIT-MAGIC-COOKIE-1 from the Xauthority file, the core
-//! requests safe-rdp needs, and the BIG-REQUESTS, MIT-SHM, XTEST, RANDR, XINERAMA, XFIXES and
-//! XKB extensions. Requests are written straight to the socket; a request with a reply waits
-//! for it and queues the events that arrive first. Everything the server sends is
+//! requests safe-rdp needs, and the BIG-REQUESTS, MIT-SHM, XTEST, RANDR, XINERAMA, XFIXES,
+//! DAMAGE and XKB extensions. Requests are written straight to the socket; a request with a
+//! reply waits for it and queues the events that arrive first. Everything the server sends is
 //! length-checked before use.
 
 use crate::proto::Rd;
+use crate::screen::Area;
 use crate::util::{Error, Result, SecureVec, wipe};
 use crate::{bail, log};
 use std::collections::{HashMap, VecDeque};
@@ -1706,11 +1707,19 @@ impl Conn {
         })
     }
 
-    /// XFIXES 2 or later (cursor names, selection notifications).
+    /// XFIXES 2 or later (cursor names, selection notifications, regions).
     pub fn xfixes(&mut self) -> Result<Option<Ext>> {
         self.ext("XFIXES", |c, e| {
             let seq = c.send(Req::new(e.opcode, 0).u32(5).u32(0))?;
             Ok(le32(&c.reply(seq)?, 8) >= 2)
+        })
+    }
+
+    /// DAMAGE 1 (what was drawn where).
+    pub fn damage(&mut self) -> Result<Option<Ext>> {
+        self.ext("DAMAGE", |c, e| {
+            let seq = c.send(Req::new(e.opcode, 0).u32(1).u32(1))?;
+            Ok(le32(&c.reply(seq)?, 8) >= 1)
         })
     }
 
@@ -1721,11 +1730,16 @@ impl Conn {
         })
     }
 
-    /// MIT-SHM GetImage into an attached segment; true if the reply's depth matched.
+    /// Asks for an image by MIT-SHM, written into an attached segment from byte `offset` on.
+    /// It is there once `shm_image` has seen the reply to the request returned here.
     #[allow(clippy::too_many_arguments)]
-    pub fn shm_get_image(&mut self, shm: Ext, drawable: u32, x: i16, y: i16, w: u16, h: u16, seg: u32) -> Result<()> {
-        let req = Req::new(shm.opcode, 4).u32(drawable).i16(x).i16(y).u16(w).u16(h).u32(u32::MAX).u8(Z_PIXMAP).pad(3).u32(seg).u32(0);
-        let seq = self.send(req)?;
+    pub fn shm_get_image(&mut self, shm: Ext, drawable: u32, x: i16, y: i16, w: u16, h: u16, seg: u32, offset: usize) -> Result<u64> {
+        let req = Req::new(shm.opcode, 4).u32(drawable).i16(x).i16(y).u16(w).u16(h).u32(u32::MAX).u8(Z_PIXMAP).pad(3);
+        self.send(req.u32(seg).u32(offset as u32))
+    }
+
+    /// Waits for the image request `seq` asked for.
+    pub fn shm_image(&mut self, seq: u64) -> Result<()> {
         let r = self.reply(seq)?;
         if r[1] != self.setup.format.depth {
             bail!("unexpected ShmGetImage depth {}", r[1]);
@@ -1808,6 +1822,42 @@ impl Conn {
         let seq = self.send(Req::new(xfixes.opcode, 25))?;
         let r = self.reply(seq)?;
         Ok(le32(&r, 24))
+    }
+
+    /// Has the server note where `window` and the windows on it are drawn on, all of it to
+    /// begin with. It sends a DamageNotify (the first event of DAMAGE) when there is something
+    /// to note, and the next only after `take_damage`.
+    pub fn create_damage(&mut self, damage: Ext, window: u32) -> Result<u32> {
+        let id = self.new_id()?;
+        self.send(Req::new(damage.opcode, 1).u32(id).u32(window).u8(3).pad(3))?; // level NonEmpty
+        Ok(id)
+    }
+
+    pub fn destroy_damage(&mut self, damage: Ext, id: u32) -> Result<()> {
+        self.send(Req::new(damage.opcode, 2).u32(id)).map(|_| ())
+    }
+
+    /// An empty XFIXES region.
+    pub fn create_region(&mut self, xfixes: Ext) -> Result<u32> {
+        let id = self.new_id()?;
+        self.send(Req::new(xfixes.opcode, 5).u32(id))?;
+        Ok(id)
+    }
+
+    /// What damage object `id` has noted since the last time, moved into `region` and fetched
+    /// from there.
+    pub fn take_damage(&mut self, damage: Ext, id: u32, xfixes: Ext, region: u32) -> Result<Vec<Area>> {
+        self.send(Req::new(damage.opcode, 3).u32(id).u32(NONE).u32(region))?;
+        let seq = self.send(Req::new(xfixes.opcode, 19).u32(region))?;
+        let r = self.reply(seq)?;
+        let rects = r.get(32..).unwrap_or_default().as_chunks::<8>().0;
+        Ok(rects
+            .iter()
+            .map(|b| {
+                let (x, y) = (le16(b, 0) as i16, le16(b, 2) as i16);
+                Area { left: x.into(), top: y.into(), width: le16(b, 4).into(), height: le16(b, 6).into() }
+            })
+            .collect())
     }
 
     /// Asks for XFIXES notifications when `selection` changes owner, including when its owner
