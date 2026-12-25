@@ -1,6 +1,7 @@
 package io.github.na_degen_girl.saferdp;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.os.Bundle;
@@ -40,6 +41,10 @@ public final class MainActivity extends Activity {
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
+        if (coversOwnTask()) {
+            finish();
+            return;
+        }
         Native.load();
         if (state != null && state.getString("draft") != null) {
             draft = Host.fromIntent(new Intent().putExtra("host", state.getString("draft")));
@@ -98,6 +103,18 @@ public final class MainActivity extends Activity {
             // Unknown: reported as off.
         }
         return null;
+    }
+
+    /**
+     * The launcher put this screen over what was already open, a session for one: it brings the
+     * app back as it was only if the app was first opened from there, not from the installer.
+     */
+    private boolean coversOwnTask() {
+        if (isTaskRoot() || !getIntent().hasCategory(Intent.CATEGORY_LAUNCHER)) return false;
+        for (ActivityManager.AppTask t : getSystemService(ActivityManager.class).getAppTasks()) {
+            if (t.getTaskInfo().taskId == getTaskId()) return true;
+        }
+        return false;
     }
 
     private void refresh() {
