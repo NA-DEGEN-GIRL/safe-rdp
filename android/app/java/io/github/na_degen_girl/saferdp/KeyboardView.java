@@ -45,6 +45,7 @@ final class KeyboardView extends View {
         final String label;
         final int code;
         final float width;
+        /** Where it is pressed: up to its neighbours, without a gap that would take no touch. */
         final RectF box = new RectF();
 
         Key(String label, int code, float width) {
@@ -200,7 +201,6 @@ final class KeyboardView extends View {
     private void layout() {
         if (rowsWide != wide()) choose();
         float rowH = rowHeight();
-        float gap = 2 * density;
         float left = getPaddingLeft(), top = getPaddingTop();
         float width = Math.max(0, getWidth() - getPaddingLeft() - getPaddingRight());
         for (int r = 0; r < rows.length; r++) {
@@ -209,31 +209,32 @@ final class KeyboardView extends View {
                 // The left half from the left edge, the right half up to the right edge.
                 float unit = width * HALF / HALF_UNITS;
                 float x = left;
-                for (int i = 0; i < SPLIT_AT[r]; i++) x = place(row[i], x, unit, top + r * rowH, rowH, gap);
+                for (int i = 0; i < SPLIT_AT[r]; i++) x = place(row[i], x, unit, top + r * rowH, rowH);
                 float rest = 0;
                 for (int i = SPLIT_AT[r]; i < row.length; i++) rest += row[i].width;
                 x = left + width - rest * unit;
-                for (int i = SPLIT_AT[r]; i < row.length; i++) x = place(row[i], x, unit, top + r * rowH, rowH, gap);
+                for (int i = SPLIT_AT[r]; i < row.length; i++) x = place(row[i], x, unit, top + r * rowH, rowH);
                 continue;
             }
             float units = 0;
             for (Key key : row) units += key.width;
             float unit = width / (strip ? units : Math.max(units, 15f));
             float x = left + (width - unit * units) / 2;
-            for (Key key : row) x = place(key, x, unit, top + r * rowH, rowH, gap);
+            for (Key key : row) x = place(key, x, unit, top + r * rowH, rowH);
         }
     }
 
     /** Puts `key` at `x`; returns where the next one goes. */
-    private static float place(Key key, float x, float unit, float top, float rowH, float gap) {
-        key.box.set(x + gap, top + gap, x + key.width * unit - gap, top + rowH - gap);
-        return x + key.width * unit;
+    private static float place(Key key, float x, float unit, float top, float rowH) {
+        key.box.set(x, top, x + key.width * unit, top + rowH);
+        return key.box.right;
     }
 
     @Override
     protected void onDraw(Canvas canvas) {
         layout();
         float rowH = rowHeight();
+        float gap = 2 * density;
         float size = Math.min(rowH * 0.38f, 18 * density);
         subPaint.setTextSize(Math.min(rowH * 0.26f, 12 * density));
         for (Key[] row : rows) {
@@ -242,15 +243,15 @@ final class KeyboardView extends View {
                 boolean pressed = down.containsValue(key) || (key.code == FN && fnLayer) || (key.code == SPLIT && split);
                 int color = pressed ? 0xff5a6570 : s == Sticky.LOCKED ? 0xff2f7d5b : s == Sticky.ONCE ? 0xff3c5a78 : 0xff3a4046;
                 keyPaint.setColor(color);
-                canvas.drawRoundRect(key.box, 5 * density, 5 * density, keyPaint);
+                canvas.drawRoundRect(key.box.left + gap, key.box.top + gap, key.box.right - gap, key.box.bottom - gap, 5 * density, 5 * density, keyPaint);
                 textPaint.setTextSize(size);
-                float wide = textPaint.measureText(key.label), room = key.box.width() - 2 * density;
+                float wide = textPaint.measureText(key.label), room = key.box.width() - 2 * gap - 2 * density;
                 if (wide > room) textPaint.setTextSize(size * room / wide);
                 float cy = key.box.centerY() - (textPaint.descent() + textPaint.ascent()) / 2;
                 canvas.drawText(key.label, key.box.centerX(), cy, textPaint);
                 String jamo = korean ? JAMO_LABELS.get(key.code) : null;
                 if (jamo != null && !fnLayer) {
-                    canvas.drawText(jamo, key.box.right - 4 * density, key.box.top - subPaint.ascent() + 2 * density, subPaint);
+                    canvas.drawText(jamo, key.box.right - gap - 4 * density, key.box.top + gap - subPaint.ascent() + 2 * density, subPaint);
                 }
             }
         }

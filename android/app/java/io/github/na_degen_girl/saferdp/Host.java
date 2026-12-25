@@ -24,6 +24,8 @@ final class Host {
     int quality = 255;
     /** 1 = full resolution, 2..4 = 1/n. */
     int downscale = 1;
+    /** proto.rs: the number of a monitor, 255 for all of them, 254 for the host's choice. */
+    int monitor = 254;
     boolean trackpad = true;
 
     String title() {
@@ -34,7 +36,7 @@ final class Host {
         return new JSONObject()
                 .put("name", name).put("address", address).put("key", key)
                 .put("viewOnly", viewOnly).put("clipboard", clipboard).put("audio", audio).put("privacy", privacy)
-                .put("quality", quality).put("downscale", downscale).put("trackpad", trackpad);
+                .put("quality", quality).put("downscale", downscale).put("monitor", monitor).put("trackpad", trackpad);
     }
 
     static Host fromJson(JSONObject o) {
@@ -48,6 +50,7 @@ final class Host {
         h.privacy = o.optBoolean("privacy");
         h.quality = o.optInt("quality", 255);
         h.downscale = o.optInt("downscale", 1);
+        h.monitor = o.optInt("monitor", 254);
         h.trackpad = o.optBoolean("trackpad", true);
         return h;
     }
@@ -91,6 +94,21 @@ final class Host {
             throw new IllegalStateException(e);
         }
         prefs(c).edit().putString("list", a.toString()).apply();
+    }
+
+    /** Keeps what was chosen during a session with this host, for the next one. */
+    void remember(Context c) {
+        List<Host> hosts = load(c);
+        for (Host h : hosts) {
+            if (h.name.equals(name) && h.address.equals(address) && h.key.equals(key) && h.viewOnly == viewOnly) {
+                h.audio = audio;
+                h.quality = quality;
+                h.downscale = downscale;
+                h.monitor = monitor;
+                h.trackpad = trackpad;
+            }
+        }
+        save(c, hosts);
     }
 
     /**
@@ -147,6 +165,15 @@ final class Host {
 
     static void setSplitKeyboard(Context c, boolean on) {
         prefs(c).edit().putBoolean("splitKeyboard", on).apply();
+    }
+
+    /** The keyboard used last was the phone's own, not the app's. */
+    static boolean phoneKeyboardLast(Context c) {
+        return prefs(c).getBoolean("phoneKeyboardLast", false);
+    }
+
+    static void setPhoneKeyboardLast(Context c, boolean on) {
+        prefs(c).edit().putBoolean("phoneKeyboardLast", on).apply();
     }
 
     /** The user has read what using the phone's own keyboard means. */

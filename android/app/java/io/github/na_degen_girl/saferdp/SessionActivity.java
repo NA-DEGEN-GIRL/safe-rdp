@@ -48,7 +48,7 @@ import android.view.WindowInsetsController;
 import android.view.WindowManager;
 import android.widget.Button;
 import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
+import android.widget.ImageButton;
 import android.widget.LinearLayout;
 import android.widget.PopupMenu;
 import android.widget.TextView;
@@ -105,13 +105,15 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     private SurfaceView surface;
     /** What stands between the user and the remote screen, if anything ({@link #showStatus}). */
     private TextView status;
+    /** The link and the picture in numbers, at the end of the bar. */
     private TextView stats;
     /** File transfers: what goes on, then how it went. */
     private TextView transfer;
     private String upText, downText, doneText;
-    private Button handle;
-    private HorizontalScrollView bar;
-    private LinearLayout barRow;
+    private Flow bar;
+    /** Opens the bar, and beside it brings up the keyboard used last; both are moved as one. */
+    private LinearLayout handle;
+    private ImageButton keyboardButton;
     private KeyboardView keyboard;
     /** The phone's own keyboard app types into this; what it is composing shows in `composing`. */
     private PhoneKeyboard phoneKeyboard;
@@ -253,11 +255,9 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         middle.setMargins(Ui.dp(this, 24), 0, Ui.dp(this, 24), 0);
         root.addView(status, middle);
 
-        stats = Ui.text(this, "", 11);
+        stats = Ui.text(this, "", 12);
         stats.setTextColor(0xccffffff);
-        stats.setBackgroundColor(0x80000000);
-        stats.setVisibility(View.GONE);
-        root.addView(stats, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP | Gravity.START));
+        Ui.pad(stats, 16);
 
         transfer = Ui.text(this, "", 13);
         transfer.setTextColor(Color.WHITE);
@@ -268,23 +268,32 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
 
         LinearLayout top = Ui.column(this);
         top.setGravity(Gravity.CENTER_HORIZONTAL);
-        bar = new HorizontalScrollView(this);
+        bar = new Flow(this);
         bar.setBackgroundColor(0xe0202428);
-        barRow = Ui.row(this);
-        bar.addView(barRow);
         bar.setVisibility(View.GONE);
         top.addView(bar, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        handle = Ui.button(this, "⋯", v -> toggleBar());
+        handle = Ui.row(this);
         handle.setBackgroundColor(0x80202428);
-        handle.setTextColor(Color.WHITE);
-        handle.setMinHeight(0);
-        handle.setMinimumHeight(0);
-        handle.setPadding(Ui.dp(this, 18), 0, Ui.dp(this, 18), 0);
         handle.setAlpha(HANDLE_IDLE);
-        handle.setOnTouchListener(new HandleDrag());
+        Button more = Ui.button(this, "⋯", v -> toggleBar());
+        more.setTextColor(Color.WHITE);
+        more.setMinHeight(0);
+        more.setMinimumHeight(0);
+        more.setPadding(0, 0, 0, 0);
+        keyboardButton = new ImageButton(this);
+        keyboardButton.setImageResource(R.drawable.keyboard);
+        keyboardButton.setContentDescription(getString(R.string.keyboard));
+        keyboardButton.setPadding(0, 0, 0, 0);
+        keyboardButton.setOnClickListener(v -> toggleLastKeyboard());
+        HandleDrag drag = new HandleDrag();
+        for (View v : new View[] {more, keyboardButton}) {
+            v.setBackgroundColor(Color.TRANSPARENT);
+            v.setOnTouchListener(drag);
+            handle.addView(v, new LinearLayout.LayoutParams(Ui.dp(this, 60), Ui.dp(this, 32)));
+        }
         // Back where it was left, along whatever width the top now has (rotated, unfolded).
         handle.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> placeHandle(Host.handlePosition(this)));
-        top.addView(handle, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 28)));
+        top.addView(handle, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         root.addView(top, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
 
         keyboard = new KeyboardView(this, false, this::key);
@@ -346,9 +355,6 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             keyRow.setPadding(cut.left, 0, cut.right, Math.max(imeBottom, cut.bottom));
             if (!imeUp) keyRow.releaseAll();
             keyRow.setVisibility(imeUp && !viewOnly() ? View.VISIBLE : View.GONE);
-            FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) stats.getLayoutParams();
-            lp.setMargins(cut.left, cut.top, 0, 0);
-            stats.setLayoutParams(lp);
             barsBottom = cut.bottom;
             updateInset();
             return insets;
@@ -358,6 +364,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         immersive();
 
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::back);
+        buildBar();
         showStatus();
         withKey(this::connect, why -> {
             if (why == null) finish();
@@ -430,7 +437,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         // Received files a session ended before moving (the app was killed meanwhile).
         if (receive) io.execute(this::deliverLeftovers);
         try {
-            s = Native.open(Ui.utf8(host.address), Ui.utf8(host.key), null, options, host.downscale, host.quality, 0xfe, trackpad, density,
+            s = Native.open(Ui.utf8(host.address), Ui.utf8(host.key), null, options, host.downscale, host.quality, host.monitor, trackpad, density,
                     receive ? Ui.utf8(incoming.getPath()) : null);
         } catch (IllegalStateException e) {
             showEnded(Ui.why(e));
@@ -629,6 +636,11 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                     if (key == Native.SET_AUDIO) alert(getString(R.string.sound), getString(R.string.sound_unavailable));
                     if (key == Native.SET_PRIVACY) alert(getString(R.string.privacy), getString(R.string.privacy_unavailable));
                 }
+                // Sound turned on or off here, not a host that has none.
+                if (changed && key == Native.SET_AUDIO && value != -1) {
+                    host.audio = on;
+                    host.remember(this);
+                }
                 // Only for what shows differently: a new bar takes the button from under an open
                 // menu, and a host sends these as often as it likes.
                 if (changed) buildBar();
@@ -729,7 +741,6 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
 
     private void toggleBar() {
         bar.setVisibility(bar.getVisibility() == View.VISIBLE ? View.GONE : View.VISIBLE);
-        stats.setVisibility(bar.getVisibility());
         handle.setAlpha(bar.getVisibility() == View.VISIBLE ? 1f : HANDLE_IDLE);
     }
 
@@ -745,7 +756,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         handle.setTranslationX(span[0] + (span[1] - span[0]) * Math.max(0f, Math.min(1f, position)) - handle.getLeft());
     }
 
-    /** A tap opens the bar; dragging sideways moves the handle (out of the way of a tab or a title bar) and keeps it there. */
+    /** A tap is for the button; dragging sideways moves the handle (out of the way of a tab or a title bar) and keeps it there. */
     private final class HandleDrag implements View.OnTouchListener {
         private float downX, startLeft;
         private boolean dragging;
@@ -755,7 +766,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             switch (e.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
                     downX = e.getRawX();
-                    startLeft = v.getLeft() + v.getTranslationX();
+                    startLeft = handle.getLeft() + handle.getTranslationX();
                     dragging = false;
                     v.setPressed(true);
                     return true;
@@ -765,7 +776,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                     if (dragging) {
                         float[] span = handleSpan();
                         float left = Math.max(span[0], Math.min(span[1], startLeft + dx));
-                        v.setTranslationX(left - v.getLeft());
+                        handle.setTranslationX(left - handle.getLeft());
                     }
                     return true;
                 }
@@ -773,7 +784,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                     v.setPressed(false);
                     if (dragging) {
                         float[] span = handleSpan();
-                        float left = v.getLeft() + v.getTranslationX();
+                        float left = handle.getLeft() + handle.getTranslationX();
                         Host.setHandlePosition(SessionActivity.this, span[1] > span[0] ? (left - span[0]) / (span[1] - span[0]) : 0.5f);
                     } else {
                         v.performClick();
@@ -793,12 +804,14 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     }
 
     private void buildBar() {
-        barRow.removeAllViews();
+        bar.removeAllViews();
+        keyboardButton.setVisibility(viewOnly() ? View.GONE : View.VISIBLE);
         if (!viewOnly()) {
             barButton(getString(R.string.keyboard), v -> toggleKeyboard());
             barButton(getString(R.string.phone_keyboard), v -> togglePhoneKeyboard());
             barButton(getString(trackpad ? R.string.mode_trackpad : R.string.mode_direct), v -> {
-                trackpad = !trackpad;
+                host.trackpad = trackpad = !trackpad;
+                host.remember(this);
                 command(trackpad ? Native.CMD_TRACKPAD : Native.CMD_DIRECT);
                 buildBar();
             });
@@ -809,7 +822,11 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                 PopupMenu m = new PopupMenu(this, v);
                 for (int i = 0; i < monitors; i++) m.getMenu().add(0, i, i, getString(R.string.monitor_n, i + 1)).setCheckable(true).setChecked(i == monitor);
                 m.getMenu().add(0, 0xff, monitors, R.string.monitor_all).setCheckable(true).setChecked(monitor == 0xff);
-                m.setOnMenuItemClickListener(mi -> set(Native.SET_MONITOR, mi.getItemId()));
+                m.setOnMenuItemClickListener(mi -> {
+                    host.monitor = mi.getItemId();
+                    host.remember(this);
+                    return set(Native.SET_MONITOR, mi.getItemId());
+                });
                 m.show();
             });
         }
@@ -818,7 +835,8 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             int[] labels = {R.string.quality_lossless, R.string.quality_balanced, R.string.quality_low};
             for (int i = 0; i < labels.length; i++) m.getMenu().add(0, i, i, labels[i]).setCheckable(true).setChecked(i == activeQuality);
             m.setOnMenuItemClickListener(mi -> {
-                activeQuality = mi.getItemId();
+                host.quality = activeQuality = mi.getItemId();
+                host.remember(this);
                 return set(Native.SET_QUALITY, mi.getItemId());
             });
             m.show();
@@ -828,7 +846,8 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             String[] labels = {"100%", "1/2", "1/3", "1/4"};
             for (int i = 0; i < 4; i++) m.getMenu().add(0, i + 1, i, labels[i]).setCheckable(true).setChecked(i + 1 == activeScale);
             m.setOnMenuItemClickListener(mi -> {
-                activeScale = mi.getItemId();
+                host.downscale = activeScale = mi.getItemId();
+                host.remember(this);
                 return set(Native.SET_DOWNSCALE, mi.getItemId());
             });
             m.show();
@@ -853,13 +872,14 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             barButton(getString(privacyOn ? R.string.privacy_on : R.string.privacy_off), v -> set(Native.SET_PRIVACY, privacyOn ? 0 : 1));
         }
         barButton(getString(R.string.disconnect), v -> end(null));
+        bar.addView(stats);
     }
 
     private void barButton(String label, View.OnClickListener l) {
         Button b = Ui.button(this, label, l);
         b.setTextColor(Color.WHITE);
         b.setBackgroundColor(Color.TRANSPARENT);
-        barRow.addView(b);
+        bar.addView(b);
     }
 
     private boolean set(int key, int value) {
@@ -884,8 +904,15 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         } else {
             if (imeUp) phoneKeyboard.hide();
             keyboard.setVisibility(View.VISIBLE);
+            Host.setPhoneKeyboardLast(this, false);
             hideBar();
         }
+    }
+
+    /** The keyboard that is up goes, or the one used last comes. */
+    private void toggleLastKeyboard() {
+        if (keyboard.getVisibility() != View.VISIBLE && (imeUp || Host.phoneKeyboardLast(this))) togglePhoneKeyboard();
+        else toggleKeyboard();
     }
 
     /** The phone's own keyboard app, instead of the app's PC keyboard. */
@@ -902,6 +929,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                     .setPositiveButton(android.R.string.ok, (d, w) -> {
                         Host.setPhoneKeyboardNoticed(this);
                         if (keyboard.getVisibility() == View.VISIBLE) toggleKeyboard();
+                        Host.setPhoneKeyboardLast(this, true);
                         hideBar();
                         // Shown once the dialog has handed the focus back: before, it would not come up.
                         phoneKeyboardWanted = true;
@@ -909,13 +937,13 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             return;
         }
         if (keyboard.getVisibility() == View.VISIBLE) toggleKeyboard();
+        Host.setPhoneKeyboardLast(this, true);
         hideBar();
         phoneKeyboard.show();
     }
 
     private void hideBar() {
         bar.setVisibility(View.GONE);
-        stats.setVisibility(View.GONE);
         handle.setAlpha(HANDLE_IDLE);
     }
 
