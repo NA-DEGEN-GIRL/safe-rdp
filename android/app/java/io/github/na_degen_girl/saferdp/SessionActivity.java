@@ -119,7 +119,10 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     /** The phone's own keyboard app types into this; what it is composing shows in `composing`. */
     private PhoneKeyboard phoneKeyboard;
     private TextView composing;
-    /** The phone's keyboard is up and covers this much of the bottom (0: down). */
+    /** The keys the phone's keyboard lacks, above it while it is up. */
+    private KeyboardView keyRow;
+    /** The phone's keyboard is up, and covers this much of the bottom (nothing if it floats). */
+    private boolean imeUp;
     private int imeBottom;
     /** The phone's keyboard is to come up once this window has the focus back (a dialog was in front). */
     private boolean phoneKeyboardWanted;
@@ -286,14 +289,17 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         top.addView(handle, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, Ui.dp(this, 28)));
         root.addView(top, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.TOP));
 
-        keyboard = new KeyboardView(this, (code, down) -> {
-            synchronized (lock) {
-                if (session != 0) Native.key(session, code, down);
-            }
+        keyboard = new KeyboardView(this, false, this::key);
+        keyRow = new KeyboardView(this, true, (code, down) -> {
+            // What is being composed comes before the key, and the caret moves with it.
+            if (down) phoneKeyboard.caretMoved();
+            key(code, down);
         });
-        keyboard.setVisibility(View.GONE);
-        keyboard.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> updateInset());
-        root.addView(keyboard, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+        for (KeyboardView k : new KeyboardView[] {keyboard, keyRow}) {
+            k.setVisibility(View.GONE);
+            k.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> updateInset());
+            root.addView(k, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
+        }
 
         phoneKeyboard = new PhoneKeyboard(this, new PhoneKeyboard.Sink() {
             @Override
@@ -302,8 +308,14 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             }
 
             @Override
+            public boolean shortcut(String t) {
+                return typeShortcut(t);
+            }
+
+            @Override
             public void key(int evdev) {
                 tap(evdev, false);
+                keyRow.keyDone();
             }
 
             @Override
@@ -328,13 +340,18 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         // they are swiped in; the remote screen itself uses the whole display.
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             android.graphics.Insets cut = insets.getInsets(WindowInsets.Type.displayCutout() | WindowInsets.Type.systemBars());
+            imeUp = insets.isVisible(WindowInsets.Type.ime());
+            imeBottom = imeUp ? insets.getInsets(WindowInsets.Type.ime()).bottom : 0;
             top.setPadding(cut.left, cut.top, cut.right, 0);
             keyboard.setPadding(cut.left, 0, cut.right, cut.bottom);
+            // On the phone's keyboard, or at the bottom if that floats.
+            keyRow.setPadding(cut.left, 0, cut.right, Math.max(imeBottom, cut.bottom));
+            if (!imeUp) keyRow.releaseAll();
+            keyRow.setVisibility(imeUp && !viewOnly() ? View.VISIBLE : View.GONE);
             FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) stats.getLayoutParams();
             lp.setMargins(cut.left, cut.top, 0, 0);
             stats.setLayoutParams(lp);
             barsBottom = cut.bottom;
-            imeBottom = insets.isVisible(WindowInsets.Type.ime()) ? insets.getInsets(WindowInsets.Type.ime()).bottom : 0;
             updateInset();
             return insets;
         });
@@ -867,7 +884,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             // A view that is gone is laid out no more: its listener would not say so.
             updateInset();
         } else {
-            if (imeBottom > 0) phoneKeyboard.hide();
+            if (imeUp) phoneKeyboard.hide();
             keyboard.setVisibility(View.VISIBLE);
             hideBar();
         }
@@ -875,7 +892,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
 
     /** The phone's own keyboard app, instead of the app's PC keyboard. */
     private void togglePhoneKeyboard() {
-        if (imeBottom > 0) {
+        if (imeUp) {
             phoneKeyboard.hide();
             return;
         }
@@ -906,7 +923,8 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
 
     /** Tells the session how much of the surface a keyboard covers, and keeps the transfer and composing lines above it. */
     private void updateInset() {
-        int covered = Math.max(keyboard.getVisibility() == View.VISIBLE ? keyboard.getHeight() : 0, imeBottom);
+        int covered = imeBottom;
+        for (KeyboardView k : new KeyboardView[] {keyboard, keyRow}) if (k.getVisibility() == View.VISIBLE) covered = Math.max(covered, k.getHeight());
         synchronized (lock) {
             if (session != 0) Native.inset(session, covered);
         }
@@ -920,11 +938,11 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         }
     }
 
-    /** US-layout keys (evdev) for printable ASCII, and whether Shift goes with them; for hosts that do not type text. */
-    private static final String UNSHIFTED = "`1234567890-=qwertyuiop[]\\asdfghjkl;'zxcvbnm,./ ";
-    private static final String SHIFTED = "~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:\"ZXCVBNM<>?";
-    private static final int[] ASCII_KEYS = {41, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 43,
-        30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 57};
+    private void key(int evdev, boolean down) {
+        synchronized (lock) {
+            if (session != 0) Native.key(session, evdev, down);
+        }
+    }
 
     /** A key pressed and let go, with Shift around it if asked. */
     private void tap(int evdev, boolean shift) {
@@ -935,6 +953,21 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             Native.key(session, evdev, false);
             if (shift) Native.key(session, 42, false);
         }
+    }
+
+    /**
+     * A letter typed on the phone's keyboard while the key row holds Ctrl, Alt or Win goes as its
+     * key, whatever language it was typed in. Other text finds nothing held.
+     */
+    private boolean typeShortcut(String t) {
+        int key = keyRow.shortcut() && t.codePointCount(0, t.length()) == 1 ? KeyboardView.keyFor(t.codePointAt(0)) : 0;
+        if (key == 0) {
+            if (!t.isEmpty()) keyRow.releaseAll();
+            return false;
+        }
+        tap(key & ~KeyboardView.SHIFTED_KEY, (key & KeyboardView.SHIFTED_KEY) != 0 && !keyRow.shift());
+        keyRow.keyDone();
+        return true;
     }
 
     /**
@@ -954,10 +987,9 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                 if (special != 0) tap(special, false);
             } else if (hostTypes) {
                 run.appendCodePoint(c);
-            } else if (c < 0x80 && (UNSHIFTED.indexOf(c) >= 0 || SHIFTED.indexOf(c) >= 0)) {
-                int at = UNSHIFTED.indexOf(c);
-                if (at >= 0) tap(ASCII_KEYS[at], false);
-                else tap(ASCII_KEYS[SHIFTED.indexOf(c)], true);
+            } else if (c < 0x80) {
+                int key = KeyboardView.keyFor(c);
+                tap(key & ~KeyboardView.SHIFTED_KEY, (key & KeyboardView.SHIFTED_KEY) != 0);
             } else {
                 dropped = true;
             }
@@ -1196,6 +1228,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             if (evdev != 0 && session != 0) {
                 // Held keys come again with a repeat count: the host sees them repeat, as it would.
                 Native.key(session, evdev, e.getAction() == KeyEvent.ACTION_DOWN);
+                if (e.getAction() == KeyEvent.ACTION_UP && !KeyEvent.isModifierKey(code)) keyRow.keyDone();
                 // A key not from the phone's keyboard app moves the caret its own way.
                 if ((e.getFlags() & KeyEvent.FLAG_SOFT_KEYBOARD) == 0 && e.getAction() == KeyEvent.ACTION_DOWN) phoneKeyboard.caretMoved();
                 return true;
@@ -1410,6 +1443,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             }
         } else {
             keyboard.releaseAll();
+            keyRow.releaseAll();
             forgetStylus();
             command(Native.CMD_RELEASE_ALL);
         }
@@ -1453,6 +1487,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         super.onStop();
         stopped = true;
         keyboard.releaseAll();
+        keyRow.releaseAll();
         forgetStylus();
         // Not while the unlock screen is up before a session exists: that is this screen's own
         // doing (`connect` sees to a session that begins out of sight). Nor for a session that

@@ -30,6 +30,9 @@ final class PhoneKeyboard extends View {
         /** Committed text, for the host to type. */
         void text(String s);
 
+        /** What was just typed, before it counts as text: true if it went as a key instead, for a shortcut. */
+        boolean shortcut(String s);
+
         /** A key (evdev code) pressed and let go. */
         void key(int evdev);
 
@@ -101,6 +104,11 @@ final class PhoneKeyboard extends View {
         finishComposing();
         if (copy.length() == 0) return;
         forget();
+        restart();
+    }
+
+    /** Tells the keyboard app that nothing it knew of the text is there any more. */
+    private void restart() {
         if (hasFocus()) getContext().getSystemService(InputMethodManager.class).restartInput(this);
     }
 
@@ -159,13 +167,21 @@ final class PhoneKeyboard extends View {
 
         @Override
         public boolean commitText(CharSequence text, int newCursorPosition) {
-            commit(text.toString());
+            if (!shortcut(text.toString())) commit(text.toString());
             return true;
         }
 
         @Override
         public boolean setComposingText(CharSequence text, int newCursorPosition) {
-            setComposing(text.toString());
+            if (!shortcut(text.toString())) setComposing(text.toString());
+            return true;
+        }
+
+        /** The letter of a shortcut is no text: the keyboard app is to forget it. */
+        private boolean shortcut(String text) {
+            if (!sink.shortcut(text)) return false;
+            forget();
+            restart();
             return true;
         }
 

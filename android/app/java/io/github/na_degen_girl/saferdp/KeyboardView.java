@@ -26,6 +26,8 @@ import java.util.Map;
  *
  * On a wide screen (an unfolded phone, a tablet) the letters can be split in two halves at the
  * sides, for two thumbs ({@code Split} on the Fn layer; remembered).
+ *
+ * As a strip it is one row of the keys that the phone's own keyboard lacks, shown above that.
  */
 final class KeyboardView extends View {
     interface Sink {
@@ -70,6 +72,13 @@ final class KeyboardView extends View {
         };
     }
 
+    private static Key[][] strip() {
+        return new Key[][] {{
+            k("Esc", 1), k("Tab", 15), k("Shift", SHIFT, 1.2f), k("Ctrl", CTRL, 1.1f), k("Alt", ALT), k("Win", META, 1.1f),
+            k("←", 105, 0.9f), k("↓", 108, 0.9f), k("↑", 103, 0.9f), k("→", 106, 0.9f), k("Del", 111),
+        }};
+    }
+
     /** The letters in two halves: the space bar is in both, each row splits after `SPLIT_AT[row]` keys. */
     private static Key[][] splitLetters() {
         Key[][] rows = letters();
@@ -93,21 +102,42 @@ final class KeyboardView extends View {
         };
     }
 
-    /** Dubeolsik jamo on the letter keys, for a Korean host input method. */
-    private static final Map<Integer, String> JAMO = new HashMap<>();
+    /** US-layout keys (evdev) for printable ASCII, without and with Shift. */
+    private static final String UNSHIFTED = "`1234567890-=qwertyuiop[]\\asdfghjkl;'zxcvbnm,./ ";
+    private static final String SHIFTED = "~!@#$%^&*()_+QWERTYUIOP{}|ASDFGHJKL:\"ZXCVBNM<>?";
+    private static final int[] ASCII_KEYS = {41, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 43,
+        30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 57};
+    /** Dubeolsik jamo, and the letters on their keys. */
+    private static final String JAMO = "ㅂㅈㄷㄱㅅㅛㅕㅑㅐㅔㅁㄴㅇㄹㅎㅗㅓㅏㅣㅋㅌㅊㅍㅠㅜㅡㅃㅉㄸㄲㅆㅒㅖ";
+    private static final String JAMO_KEYS = "qwertyuiopasdfghjklzxcvbnmQWERTOP";
+    /** Added to a key that takes Shift ({@link #keyFor}). */
+    static final int SHIFTED_KEY = 0x100;
+
+    /** The key (evdev) that types {@code c} on a US layout, or on a Korean one if it is a jamo; 0 if there is none. */
+    static int keyFor(int c) {
+        if (c == '\n') return 28;
+        if (c == '\t') return 15;
+        int jamo = JAMO.indexOf(c);
+        if (jamo >= 0) c = JAMO_KEYS.charAt(jamo);
+        int at = UNSHIFTED.indexOf(c);
+        if (at >= 0) return ASCII_KEYS[at];
+        at = SHIFTED.indexOf(c);
+        return at >= 0 ? ASCII_KEYS[at] | SHIFTED_KEY : 0;
+    }
+
+    /** The jamo on the letter keys, for a Korean host input method. */
+    private static final Map<Integer, String> JAMO_LABELS = new HashMap<>();
 
     static {
-        String keys = "qwertyuiopasdfghjklzxcvbnm";
-        String jamo = "ㅂㅈㄷㄱㅅㅛㅕㅑㅐㅔㅁㄴㅇㄹㅎㅗㅓㅏㅣㅋㅌㅊㅍㅠㅜㅡ";
-        int[] codes = {16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 30, 31, 32, 33, 34, 35, 36, 37, 38, 44, 45, 46, 47, 48, 49, 50};
-        for (int i = 0; i < keys.length(); i++) JAMO.put(codes[i], String.valueOf(jamo.charAt(i)));
+        for (int i = 0; i < 26; i++) JAMO_LABELS.put(keyFor(JAMO.charAt(i)), JAMO.substring(i, i + 1));
     }
 
     private enum Sticky { OFF, ONCE, LOCKED }
 
     private final Sink sink;
+    private final boolean strip;
     private final boolean korean = Locale.getDefault().getLanguage().equals("ko");
-    private Key[][] rows = letters();
+    private Key[][] rows;
     private boolean fnLayer;
     /** Split wanted (it only shows on a wide view). */
     private boolean split;
@@ -123,9 +153,11 @@ final class KeyboardView extends View {
     private final Paint subPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final float density;
 
-    KeyboardView(Context c, Sink sink) {
+    KeyboardView(Context c, boolean strip, Sink sink) {
         super(c);
+        this.strip = strip;
         this.sink = sink;
+        rows = strip ? strip() : letters();
         density = c.getResources().getDisplayMetrics().density;
         textPaint.setColor(0xffffffff);
         textPaint.setTextAlign(Paint.Align.CENTER);
@@ -143,6 +175,7 @@ final class KeyboardView extends View {
     /** The keys for the layer shown, at the view's present width. */
     private void choose() {
         rowsWide = wide();
+        if (strip) return;
         rowsSplit = split && rowsWide && !fnLayer;
         rows = fnLayer ? functions(rowsWide) : rowsSplit ? splitLetters() : letters();
     }
@@ -153,7 +186,7 @@ final class KeyboardView extends View {
         // Five rows: about 44 dp each, less in landscape so the remote screen keeps most of the
         // height; the padding (a cutout, the navigation bar) comes on top.
         int screenH = getResources().getDisplayMetrics().heightPixels;
-        int keys = Math.min(Math.round(5 * 44 * density), screenH * 2 / 5);
+        int keys = Math.min(Math.round(rows.length * 44 * density), screenH * rows.length / 12);
         int height = keys + getPaddingTop() + getPaddingBottom();
         if (MeasureSpec.getMode(h) != MeasureSpec.UNSPECIFIED) height = Math.min(height, MeasureSpec.getSize(h));
         setMeasuredDimension(width, height);
@@ -185,7 +218,7 @@ final class KeyboardView extends View {
             }
             float units = 0;
             for (Key key : row) units += key.width;
-            float unit = width / Math.max(units, 15f);
+            float unit = width / (strip ? units : Math.max(units, 15f));
             float x = left + (width - unit * units) / 2;
             for (Key key : row) x = place(key, x, unit, top + r * rowH, rowH, gap);
         }
@@ -201,7 +234,7 @@ final class KeyboardView extends View {
     protected void onDraw(Canvas canvas) {
         layout();
         float rowH = rowHeight();
-        textPaint.setTextSize(Math.min(rowH * 0.38f, 18 * density));
+        float size = Math.min(rowH * 0.38f, 18 * density);
         subPaint.setTextSize(Math.min(rowH * 0.26f, 12 * density));
         for (Key[] row : rows) {
             for (Key key : row) {
@@ -210,9 +243,12 @@ final class KeyboardView extends View {
                 int color = pressed ? 0xff5a6570 : s == Sticky.LOCKED ? 0xff2f7d5b : s == Sticky.ONCE ? 0xff3c5a78 : 0xff3a4046;
                 keyPaint.setColor(color);
                 canvas.drawRoundRect(key.box, 5 * density, 5 * density, keyPaint);
+                textPaint.setTextSize(size);
+                float wide = textPaint.measureText(key.label), room = key.box.width() - 2 * density;
+                if (wide > room) textPaint.setTextSize(size * room / wide);
                 float cy = key.box.centerY() - (textPaint.descent() + textPaint.ascent()) / 2;
                 canvas.drawText(key.label, key.box.centerX(), cy, textPaint);
-                String jamo = korean ? JAMO.get(key.code) : null;
+                String jamo = korean ? JAMO_LABELS.get(key.code) : null;
                 if (jamo != null && !fnLayer) {
                     canvas.drawText(jamo, key.box.right - 4 * density, key.box.top - subPaint.ascent() + 2 * density, subPaint);
                 }
@@ -307,13 +343,27 @@ final class KeyboardView extends View {
         Key key = down.remove(id);
         if (key == null) return;
         sink.key(key.code, false);
-        // One-shot modifiers end with the key they modified.
+        keyDone();
+    }
+
+    /** Ctrl, Alt or Win is held: a letter typed now is a shortcut. */
+    boolean shortcut() {
+        return mods.containsKey(CTRL) || mods.containsKey(ALT) || mods.containsKey(META);
+    }
+
+    boolean shift() {
+        return mods.containsKey(SHIFT);
+    }
+
+    /** One-shot modifiers end with the key they modified, here or on the phone's keyboard. */
+    void keyDone() {
         List<Integer> once = new ArrayList<>();
         for (Map.Entry<Integer, Sticky> m : mods.entrySet()) if (m.getValue() == Sticky.ONCE) once.add(m.getKey());
         for (int code : once) {
             sink.key(code, false);
             mods.remove(code);
         }
+        if (!once.isEmpty()) invalidate();
     }
 
     /** Lets go of everything (the keyboard is hidden or the app left). */
