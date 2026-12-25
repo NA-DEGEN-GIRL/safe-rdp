@@ -498,6 +498,8 @@ impl Capturer {
             // This program's own windows (the privacy screen's covers) are never in the picture.
             let ours = match this_app(&content) {
                 Some(app) => msg!(objc::class(c"NSArray"), c"arrayWithObject:", app; Id => Id),
+                // They are up, and nothing else would be seen.
+                None if !epoch.is_multiple_of(2) => bail!("the privacy screen cannot be left out of the picture yet"),
                 None => empty,
             };
             let filter = Obj::own(msg!(filter, c"initWithDisplay:excludingApplications:exceptingWindows:", sc_display; Id, ours; Id, empty; Id => Id))
