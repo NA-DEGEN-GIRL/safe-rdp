@@ -1,9 +1,13 @@
 //! Sound on macOS: the system's output captured through ScreenCaptureKit (macOS 13 on; this
 //! program's own sound left out), and playback through an Audio Queue.
+//!
+//! macOS may end a sound stream, for example because the display it was opened for is gone. One
+//! that works delivers all the time, silence too: when nothing comes any more, a new one is
+//! opened.
 
 #![cfg_attr(test, allow(dead_code))] // tests play through a fake player (`crate::audio`)
 
-use super::capture::{ask, displays, sc_display, screen_recording_allowed, shareable_content};
+use super::capture::{CMTime, ask, displays, sc_display, screen_recording_allowed, shareable_content};
 use super::objc::{self, Id, NIL, Obj, Sel};
 use crate::log;
 use crate::msg;
@@ -11,7 +15,9 @@ use crate::platform::jitter::JitterBuffer;
 use crate::util::{Error, Result};
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, Once, PoisonError};
+use std::sync::{Arc, Mutex, Once, PoisonError, mpsc};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 type OnPcm = Box<dyn FnMut(&[i16], u32, u8) + Send>;
 
@@ -20,6 +26,10 @@ const CHANNELS: u8 = 2;
 /// Audio handed on per call, as on the other platforms.
 const CHUNK_FRAMES: usize = RATE as usize / 50;
 const SC_STREAM_OUTPUT_TYPE_AUDIO: isize = 1;
+/// How often to look whether sound still comes. Between tries to open a new stream it is longer
+/// each time, up to `RETRY_MAX`.
+const CHECK: Duration = Duration::from_secs(1);
+const RETRY_MAX: Duration = Duration::from_secs(8);
 
 const K_AUDIO_FORMAT_LINEAR_PCM: u32 = 0x6c70_636d; // 'lpcm'
 const FLAG_IS_FLOAT: u32 = 1;
@@ -80,7 +90,8 @@ struct CaptureShared {
     on_pcm: Mutex<OnPcm>,
     /// Interleaved samples waiting to make a whole chunk.
     pending: Mutex<Vec<i16>>,
-    stopped: AtomicBool,
+    /// Something came since this was last cleared.
+    heard: AtomicBool,
 }
 
 fn sink_class() -> objc::Class {
@@ -154,6 +165,7 @@ extern "C" fn on_audio(this: Id, _cmd: Sel, _stream: Id, sb: *const c_void, kind
         if CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(sb, std::ptr::null_mut(), &mut list, size_of::<BufferList>(), std::ptr::null(), std::ptr::null(), 1, &mut block) != 0 {
             return;
         }
+        shared.heard.store(true, Ordering::SeqCst);
         let bytes = (a.bits_per_channel / 8).max(1) as usize;
         let mut pending = shared.pending.lock().unwrap_or_else(PoisonError::into_inner);
         for f in 0..frames {
@@ -185,11 +197,9 @@ extern "C" fn on_audio(this: Id, _cmd: Sel, _stream: Id, sb: *const c_void, kind
     }
 }
 
-extern "C" fn on_stop(this: Id, _cmd: Sel, _stream: Id, error: Id) {
-    if let Some(shared) = shared_of(this) {
-        shared.stopped.store(true, Ordering::SeqCst);
-        log!("sound capture stopped: {}", unsafe { objc::ns_error(error) });
-    }
+/// Only says why: that nothing comes any more is noticed anyway (`watch`).
+extern "C" fn on_stop(_this: Id, _cmd: Sel, _stream: Id, error: Id) {
+    log!("sound capture stopped: {}", unsafe { objc::ns_error(error) });
 }
 
 extern "C" fn sink_dealloc(this: Id, _cmd: Sel) {
@@ -209,28 +219,21 @@ extern "C" fn sink_dealloc(this: Id, _cmd: Sel) {
     }
 }
 
-pub struct AudioCapture {
+/// One of ScreenCaptureKit's streams, running.
+struct Stream {
     stream: Obj,
     _sink: Obj,
     queue: *mut c_void,
 }
 
-unsafe impl Send for AudioCapture {}
+unsafe impl Send for Stream {}
 
-impl AudioCapture {
-    /// ScreenCaptureKit's sound comes with the screen recording permission.
-    pub fn available() -> bool {
-        screen_recording_allowed(false)
-    }
-
-    /// `on_pcm(samples, rate, channels)` receives interleaved 16-bit PCM (48 kHz stereo) in 20 ms
-    /// chunks, from ScreenCaptureKit's queue.
-    pub fn start(on_pcm: OnPcm) -> Result<AudioCapture> {
+impl Stream {
+    fn open(shared: &Arc<CaptureShared>) -> Result<Stream> {
         let _pool = objc::Pool::new();
         let display = displays().into_iter().next().ok_or("no display")?;
         let content = shareable_content()?;
         let sc = sc_display(&content, display.id)?;
-        let shared = Arc::new(CaptureShared { on_pcm: Mutex::new(on_pcm), pending: Mutex::new(Vec::new()), stopped: AtomicBool::new(false) });
         unsafe {
             let empty = msg!(objc::class(c"NSArray"), c"array" => Id);
             let filter = msg!(objc::class(c"SCContentFilter"), c"alloc" => Id);
@@ -247,9 +250,10 @@ impl AudioCapture {
             // The pictures this stream makes are not used: as few and small as can be.
             msg!(c, c"setWidth:", 2usize; usize => ());
             msg!(c, c"setHeight:", 2usize; usize => ());
+            msg!(c, c"setMinimumFrameInterval:", CMTime::new(10, 1); CMTime => ());
 
             let sink = Obj::own(msg!(sink_class(), c"new" => Id)).ok_or("audio sink")?;
-            *slot(sink.get()) = Arc::into_raw(shared);
+            *slot(sink.get()) = Arc::into_raw(shared.clone());
             let stream = msg!(objc::class(c"SCStream"), c"alloc" => Id);
             let stream = Obj::own(msg!(stream, c"initWithFilter:configuration:delegate:", filter.get(); Id, c; Id, sink.get(); Id => Id)).ok_or("SCStream")?;
             let queue = objc::stream_queue(c"safe-rdp.audio");
@@ -260,19 +264,75 @@ impl AudioCapture {
                 objc::dispatch_release(queue);
                 return Err(Error::msg(format!("adding the sound output: {}", objc::ns_error(err))));
             }
-            let cap = AudioCapture { stream, _sink: sink, queue };
-            ask("starting the sound capture", false, |h| msg!(cap.stream.get(), c"startCaptureWithCompletionHandler:", h; *const c_void => ()))?;
-            Ok(cap)
+            let s = Stream { stream, _sink: sink, queue };
+            ask("starting the sound capture", false, |h| msg!(s.stream.get(), c"startCaptureWithCompletionHandler:", h; *const c_void => ()))?;
+            Ok(s)
         }
     }
 }
 
-impl Drop for AudioCapture {
+impl Drop for Stream {
     fn drop(&mut self) {
         let _pool = objc::Pool::new();
         let stream = self.stream.get();
         let _ = ask("stopping the sound capture", false, |h| unsafe { msg!(stream, c"stopCaptureWithCompletionHandler:", h; *const c_void => ()) });
         unsafe { objc::dispatch_release(self.queue) };
+    }
+}
+
+/// The system's sound, captured until this is dropped.
+pub struct AudioCapture {
+    /// Dropped to end the thread.
+    end: Option<mpsc::Sender<()>>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl AudioCapture {
+    /// ScreenCaptureKit's sound comes with the screen recording permission.
+    pub fn available() -> bool {
+        screen_recording_allowed(false)
+    }
+
+    /// `on_pcm(samples, rate, channels)` receives interleaved 16-bit PCM (48 kHz stereo) in 20 ms
+    /// chunks, from ScreenCaptureKit's queue. Fails when there is no sound to be had now; what
+    /// goes wrong later is mended.
+    pub fn start(on_pcm: OnPcm) -> Result<AudioCapture> {
+        let shared = Arc::new(CaptureShared { on_pcm: Mutex::new(on_pcm), pending: Mutex::new(Vec::new()), heard: AtomicBool::new(false) });
+        let stream = Stream::open(&shared)?;
+        let (end, ended) = mpsc::channel();
+        let thread = std::thread::Builder::new().name("audio-capture".into()).spawn(move || watch(stream, &shared, &ended))?;
+        Ok(AudioCapture { end: Some(end), thread: Some(thread) })
+    }
+}
+
+impl Drop for AudioCapture {
+    fn drop(&mut self) {
+        self.end = None;
+        if let Some(t) = self.thread.take() {
+            let _ = t.join();
+        }
+    }
+}
+
+/// Keeps a stream open until the other end of `ended` is dropped.
+fn watch(stream: Stream, shared: &Arc<CaptureShared>, ended: &mpsc::Receiver<()>) {
+    let mut stream = Some(stream);
+    let mut wait = CHECK;
+    while ended.recv_timeout(wait) == Err(mpsc::RecvTimeoutError::Timeout) {
+        if shared.heard.swap(false, Ordering::SeqCst) {
+            if wait != CHECK {
+                log!("sound capture resumed");
+            }
+            wait = CHECK;
+            continue;
+        }
+        if wait == CHECK {
+            log!("no sound comes from macOS any more; starting its capture again");
+        }
+        // The old stream is gone before the new one begins: their samples do not mix.
+        drop(stream.take());
+        stream = Stream::open(shared).ok();
+        wait = (wait * 2).min(RETRY_MAX);
     }
 }
 

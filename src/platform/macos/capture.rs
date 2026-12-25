@@ -82,11 +82,19 @@ const ANSWER: Duration = Duration::from_secs(5);
 /// `CMTime`, passed by value.
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct CMTime {
+pub(super) struct CMTime {
     value: i64,
     timescale: i32,
     flags: u32,
     epoch: i64,
+}
+
+impl CMTime {
+    /// `value / timescale` seconds.
+    pub(super) fn new(value: i64, timescale: i32) -> CMTime {
+        // kCMTimeFlags_Valid
+        CMTime { value, timescale, flags: 1, epoch: 0 }
+    }
 }
 
 /// One display: its id, bounds in points and pixel area.
@@ -511,7 +519,7 @@ impl Capturer {
             msg!(c, c"setPixelFormat:", K_CV_PIXEL_FORMAT_32BGRA; u32 => ());
             msg!(c, c"setShowsCursor:", 0i8; i8 => ());
             msg!(c, c"setQueueDepth:", 4isize; isize => ());
-            msg!(c, c"setMinimumFrameInterval:", CMTime { value: 1, timescale: MAX_FPS, flags: 1, epoch: 0 }; CMTime => ());
+            msg!(c, c"setMinimumFrameInterval:", CMTime::new(1, MAX_FPS); CMTime => ());
             msg!(c, c"setColorSpaceName:", kCGColorSpaceSRGB; CFTypeRef => ());
 
             let sink = Obj::own(msg!(sink_class(), c"new" => Id)).ok_or("frame sink")?;
