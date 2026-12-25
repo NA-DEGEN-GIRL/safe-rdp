@@ -1217,6 +1217,15 @@ impl Bar {
         });
     }
 
+    /// Whether the floating bar stays on screen.
+    pub fn pinned(&self) -> bool {
+        self.with(|s| s.pinned).unwrap_or(false)
+    }
+
+    pub fn set_pinned(&self, pinned: bool) {
+        self.with(|s| s.pinned = pinned);
+    }
+
     /// Re-measures and re-positions after the parent was resized or its DPI changed.
     pub fn relayout(&self) {
         let hwnd = self.hwnd;

@@ -10,6 +10,7 @@ pub mod keystore;
 pub mod launcher;
 pub mod mem;
 pub mod privacy;
+pub mod remember;
 pub mod service;
 pub mod toolbar;
 pub mod viewer;

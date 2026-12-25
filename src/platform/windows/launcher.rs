@@ -18,10 +18,11 @@
 //! Testing knobs: `SAFE_RDP_LANG=en|ko` picks the language; `SAFE_RDP_LAUNCHER_BIND=<ip>` and
 //! `SAFE_RDP_LAUNCHER_PORT=<n>` make "Start sharing" listen there (e.g. on 127.0.0.1).
 
+use super::remember::{self, Place, Remembered};
 use super::{clipboard, keystore, service, toolbar, viewer};
 use crate::keys;
 use crate::qr;
-use crate::proto::DEFAULT_PORT;
+use crate::proto::{self, DEFAULT_PORT};
 use crate::tailscale::{self, Device, Problem};
 use crate::util::{Error, wide, wipe};
 use crate::viewer::{Failure, failure, retryable};
@@ -316,7 +317,7 @@ static EN: Text = Text {
     opt_fullscreen: "Full screen",
     opt_clipboard: "Share clipboard",
     opt_sound: "Play sound",
-    opt_privacy: "Privacy screen on remote PC",
+    opt_privacy: "Remote privacy screen",
     opt_view_only: "View only",
     quality: "Quality",
     qualities: ["Default", "Best (lossless)", "Low bandwidth", "Balanced"],
@@ -713,6 +714,8 @@ struct Settings {
     sas: bool,
     /// The options each host was last connected with, most recent first (`remember_host`).
     hosts: Vec<(String, ConnectOptions)>,
+    /// Where the launcher's window was.
+    window: Option<Place>,
 }
 
 /// Hosts whose options are kept at most.
@@ -762,6 +765,22 @@ impl ConnectOptions {
         ]
     }
 
+    /// These options with what `r`, the bar of the host's viewer, was left at.
+    fn with_bar(self, r: &Remembered) -> ConnectOptions {
+        let quality = match r.quality as u32 {
+            proto::QUALITY_LOSSLESS => 1,
+            proto::QUALITY_LOW => 2,
+            proto::QUALITY_BALANCED => 3,
+            _ => 0,
+        };
+        let monitor = match r.monitor {
+            proto::MONITOR_ALL => MONITOR_ARGS.len() - 1,
+            m if (m as usize) < MONITOR_ARGS.len() - 2 => m as usize + 1,
+            _ => 0,
+        };
+        ConnectOptions { fullscreen: r.fullscreen, quality, scale: r.downscale.clamp(1, 4) as usize - 1, monitor, ..self }
+    }
+
     /// `name=value` pairs joined by `sep`, as `parse_pairs` reads them back.
     fn format_pairs(&self, sep: &str) -> String {
         let mut copy = self.clone();
@@ -798,9 +817,9 @@ fn remember_host(hosts: &mut Vec<(String, ConnectOptions)>, host: &str, o: &Conn
     hosts.truncate(MAX_HOST_OPTIONS);
 }
 
-/// The options kept for the host the field names (`text`): for that very text, else for another
+/// What is kept for the host the field names (`text`): for that very text, else for another
 /// name or address of `device`, the device it picks.
-fn host_options<'a>(hosts: &'a [(String, ConnectOptions)], text: &str, device: Option<&Device>) -> Option<&'a ConnectOptions> {
+fn host_options<'a, T>(hosts: &'a [(String, T)], text: &str, device: Option<&Device>) -> Option<&'a T> {
     let text = text.trim();
     hosts
         .iter()
@@ -827,7 +846,7 @@ impl Settings {
     /// Reads `key=value` lines; unknown keys and invalid values keep their defaults.
     fn parse(text: &str) -> Settings {
         let mut s = Settings::default();
-        let mut hosts = Vec::new();
+        let (mut hosts, mut window) = (Vec::new(), None);
         let mut fields = s.fields();
         let mut version = 0;
         for line in text.lines() {
@@ -835,6 +854,10 @@ impl Settings {
             let (k, v) = (k.trim(), v.trim());
             if k == "version" {
                 version = v.parse().unwrap_or(0);
+                continue;
+            }
+            if k == "window" {
+                window = Place::parse(v);
                 continue;
             }
             if k == "host" {
@@ -851,7 +874,7 @@ impl Settings {
             }
         }
         drop(fields);
-        s.hosts = hosts;
+        (s.hosts, s.window) = (hosts, window);
         if version < SETTINGS_VERSION {
             // Saved by a launcher that ticked them by default: back to off until the user opts in.
             let d = ConnectOptions::default();
@@ -866,6 +889,9 @@ impl Settings {
         for (name, f) in copy.fields() {
             out.push_str(&format!("{name}={}\n", f.value()));
         }
+        if let Some(p) = self.window {
+            out.push_str(&format!("window={p}\n"));
+        }
         for (h, o) in &self.hosts {
             out.push_str(&format!("host={h};{}\n", o.format_pairs(";")));
         }
@@ -874,7 +900,7 @@ impl Settings {
 }
 
 /// A host name, MagicDNS name, IP literal or `host:port` (never something that looks like an option).
-fn valid_host(s: &str) -> bool {
+pub fn valid_host(s: &str) -> bool {
     !s.is_empty() && s.len() <= 253 && !s.starts_with('-') && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._:[]%".contains(&b))
 }
 
@@ -1142,7 +1168,7 @@ fn data_dir() -> Option<PathBuf> {
     keystore::user_key_path().ok()?.parent().map(PathBuf::from)
 }
 
-fn read_data_file(name: &str) -> String {
+pub fn read_data_file(name: &str) -> String {
     let Some(path) = data_dir().map(|d| d.join(name)) else { return String::new() };
     // These files are tiny; refuse anything unreasonable.
     match std::fs::metadata(&path) {
@@ -1151,9 +1177,14 @@ fn read_data_file(name: &str) -> String {
     }
 }
 
-fn write_data_file(name: &str, text: &str) {
-    if let Some(dir) = data_dir() {
-        let _ = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(dir.join(name), text));
+/// Replaces a file in one step: the launcher and its viewers read them at any time.
+pub fn write_data_file(name: &str, text: &str) {
+    let Some(dir) = data_dir() else { return };
+    let new = dir.join(format!("{name}.{}", std::process::id()));
+    let written =
+        std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&new, text)).and_then(|_| std::fs::rename(&new, dir.join(name)));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&new);
     }
 }
 
@@ -2100,6 +2131,9 @@ struct App {
     /// The host the options shown were last set for by picking it: picked again (the second
     /// click of a double click), it keeps what the user ticked since. Typing in the host field forgets it.
     options_for: RefCell<String>,
+    /// Those options as they were applied or connected with, to tell whether the user has
+    /// changed them since (`apply_host_options`).
+    applied: RefCell<ConnectOptions>,
     last_focus: Cell<HWND>,
     st: RefCell<State>,
     notifier: Notifier,
@@ -2524,8 +2558,12 @@ fn run_window() -> crate::util::Result<()> {
     let korean = toolbar::korean();
     let t: &'static Text = if korean { &KO } else { &EN };
     let hwnd = create_main_window()?;
+    let settings = Settings::parse(&read_data_file("launcher.txt"));
+    match settings.window {
+        Some(p) => p.apply(hwnd),
+        None => place_window(hwnd),
+    }
     let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-    place_window(hwnd, dpi);
 
     let (c, tones) = create_controls(hwnd, t);
     let (tx, rx) = mpsc::channel();
@@ -2546,6 +2584,7 @@ fn run_window() -> crate::util::Result<()> {
         sharing: Cell::new(false),
         filling: Cell::new(false),
         options_for: RefCell::new(String::new()),
+        applied: RefCell::default(),
         last_focus: Cell::new(null_mut()),
         st: RefCell::new(State {
             banner: None,
@@ -2580,9 +2619,9 @@ fn run_window() -> crate::util::Result<()> {
         job: kill_on_close_job(),
     });
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
-    app.init();
+    app.init(&settings);
     unsafe {
-        ShowWindow(hwnd, SW_SHOW);
+        ShowWindow(hwnd, if settings.window.is_some_and(|p| p.maximized) { SW_SHOWMAXIMIZED } else { SW_SHOW });
         UpdateWindow(hwnd);
         let mut msg: MSG = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
@@ -2644,8 +2683,9 @@ fn create_main_window() -> crate::util::Result<HWND> {
 }
 
 /// Sizes the window for its monitor's DPI and centres it in the work area.
-fn place_window(hwnd: HWND, dpi: u32) {
+fn place_window(hwnd: HWND) {
     unsafe {
+        let dpi = GetDpiForWindow(hwnd).max(96);
         let mut mi: MONITORINFO = std::mem::zeroed();
         mi.cbSize = size_of::<MONITORINFO>() as u32;
         GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
@@ -2916,9 +2956,8 @@ impl App {
         }
     }
 
-    fn init(&self) {
-        let settings = Settings::parse(&read_data_file("launcher.txt"));
-        self.apply_settings(&settings);
+    fn init(&self, settings: &Settings) {
+        self.apply_settings(settings);
         let recent = parse_recent(&read_data_file("recent.txt"));
         if let Some(first) = recent.first() {
             set_text(self.c.c_host, first);
@@ -3564,15 +3603,34 @@ impl App {
     }
 
     /// A host was picked (`text`, or `device` of the list): the options it was last connected
-    /// with, if any; else those ticked stay.
+    /// with, if any, as its viewer's bar was left; else those ticked stay. Picked again, it also
+    /// keeps those the user has changed since.
     fn apply_host_options(&self, text: &str, device: Option<&Device>) {
-        if std::mem::replace(&mut *self.options_for.borrow_mut(), text.to_string()) == text {
+        let ticked = self.connect_options();
+        if self.options_for.replace(text.to_string()) == text && *self.applied.borrow() != ticked {
             return;
         }
-        let o = host_options(&self.st.borrow().host_opts, text, device).cloned();
-        if let Some(o) = o {
-            self.apply_connect_options(&o);
+        let kept = host_options(&self.st.borrow().host_opts, text, device).cloned().unwrap_or(ticked);
+        let o = match host_options(&remember::all(), text, device) {
+            Some(r) => kept.with_bar(r),
+            None => kept,
+        };
+        self.apply_connect_options(&o);
+        self.applied.replace(o);
+    }
+
+    /// Looks up the options of the host in the field again: its viewer has closed, or its device
+    /// is known only now (the viewer remembers it by its address).
+    fn refresh_host_options(&self) {
+        let text = get_text(self.c.c_host);
+        if *self.options_for.borrow() == text {
+            self.apply_host_options(&text, self.known_device(&text).as_ref());
         }
+    }
+
+    fn known_device(&self, text: &str) -> Option<Device> {
+        let st = self.st.borrow();
+        st.devices.iter().chain(st.me.iter()).find(|d| d.matches(text)).cloned()
     }
 
     fn apply_settings(&self, s: &Settings) {
@@ -3587,7 +3645,8 @@ impl App {
 
     fn save_settings(&self) {
         let hosts = self.st.borrow().host_opts.clone();
-        let s = Settings { connect: self.connect_options(), share: self.share_options(), sas: is_checked(self.c.s_sas), hosts };
+        let (connect, share, sas) = (self.connect_options(), self.share_options(), is_checked(self.c.s_sas));
+        let s = Settings { connect, share, sas, hosts, window: Some(Place::of(self.hwnd)) };
         write_data_file("launcher.txt", &s.format());
     }
 
@@ -3626,10 +3685,12 @@ impl App {
 
     fn on_devices(&self, r: Result<tailscale::Status, Problem>) {
         let t = self.t;
+        let first;
         let (msg, tone) = {
             let mut st = self.st.borrow_mut();
             st.ts_busy = false;
             st.ts_updated = Some(Instant::now());
+            first = st.devices.is_empty();
             match r {
                 Ok(status) => {
                     st.me = status.self_device().cloned();
@@ -3656,6 +3717,9 @@ impl App {
         };
         enable(self.c.c_refresh, true);
         self.fill_devices();
+        if first {
+            self.refresh_host_options();
+        }
         self.say(self.c.c_ts, &msg, tone);
         self.update_share_ui();
     }
@@ -3726,18 +3790,15 @@ impl App {
 
     /// Recent host `i` was picked from the host field's list.
     fn recent_selected(&self, i: usize) {
-        let picked = {
-            let st = self.st.borrow();
-            st.recent.get(i).map(|h| (h.clone(), st.devices.iter().chain(st.me.iter()).find(|d| d.matches(h)).cloned()))
-        };
-        if let Some((text, device)) = picked {
-            self.apply_host_options(&text, device.as_ref());
+        let picked = self.st.borrow().recent.get(i).cloned();
+        if let Some(text) = picked {
+            self.apply_host_options(&text, self.known_device(&text).as_ref());
         }
     }
 
-    /// Takes recent host `i` off the list, and the options kept for it.
+    /// Takes recent host `i` off the list, and what is kept for it.
     fn forget_recent(&self, i: usize) {
-        {
+        let host = {
             let mut st = self.st.borrow_mut();
             if i >= st.recent.len() {
                 return;
@@ -3745,7 +3806,10 @@ impl App {
             let host = st.recent.remove(i);
             st.host_opts.retain(|(h, _)| !h.eq_ignore_ascii_case(&host));
             write_data_file("recent.txt", &(st.recent.join("\n") + if st.recent.is_empty() { "" } else { "\n" }));
-        }
+            host
+        };
+        let device = self.known_device(&host);
+        remember::forget(|h| h.eq_ignore_ascii_case(&host) || device.as_ref().is_some_and(|d| d.matches(h)));
         unsafe { SendMessageW(self.c.c_host, CB_DELETESTRING, i, 0) };
         self.save_settings();
     }
@@ -3782,8 +3846,11 @@ impl App {
         // Remembered (recent hosts, its options) under what was typed, or under the address of
         // a device whose name cannot be kept as a host ("Beta box"): its options are found again
         // through that device.
-        let entry = if valid_host(&typed) { typed } else { target.clone() };
-        self.launch(Viewer { pid: 0, target, label, entry, opts: self.connect_options(), connected: false });
+        let entry = if valid_host(&typed) { typed.clone() } else { target.clone() };
+        let opts = self.connect_options();
+        self.options_for.replace(typed);
+        self.applied.replace(opts.clone());
+        self.launch(Viewer { pid: 0, target, label, entry, opts, connected: false });
     }
 
     /// The window of a viewer of `target` (as `resolve_target` gives it), connected or not.
@@ -3844,6 +3911,9 @@ impl App {
                     let Some(i) = st.viewers.iter().position(|v| v.pid == pid) else { return };
                     st.viewers.remove(i)
                 };
+                if v.connected {
+                    self.refresh_host_options();
+                }
                 match error {
                     None if v.connected => self.say(self.c.c_msg, &(t.ended)(&v.label), Tone::Muted),
                     // Given up by the user.
@@ -4896,6 +4966,33 @@ mod tests {
         assert_eq!(Settings::parse(&s.format()).hosts.len(), MAX_HOST_OPTIONS);
         remember_host(&mut s.hosts, "-bad", &work);
         assert_eq!(s.hosts[0].0, "pc39");
+    }
+
+    #[test]
+    fn the_bar_of_a_hosts_viewer_leaves_its_choices() {
+        let o = ConnectOptions { clipboard: true, fullscreen: true, quality: 1, scale: 2, monitor: 3, ..Default::default() };
+        let r = Remembered { quality: proto::QUALITY_LOW as u8, downscale: 2, monitor: 0, ..Default::default() };
+        let left = o.clone().with_bar(&r);
+        assert_eq!(left, ConnectOptions { clipboard: true, quality: 2, scale: 1, monitor: 1, ..Default::default() });
+        // Passed on, they are what the viewer had.
+        assert_eq!(viewer_args("pc", &left)[2..], ["--clipboard", "--quality", "low", "--downscale", "2", "--monitor", "1"]);
+        // Nothing chosen, and what the lists do not have.
+        assert_eq!(o.clone().with_bar(&Remembered::default()), ConnectOptions { clipboard: true, ..Default::default() });
+        let odd = Remembered { quality: 9, downscale: 0, monitor: 4, ..Default::default() };
+        assert_eq!(o.clone().with_bar(&odd), ConnectOptions { clipboard: true, ..Default::default() });
+        for (quality, monitor) in [(proto::QUALITY_LOSSLESS, 3), (proto::QUALITY_BALANCED, proto::MONITOR_ALL)] {
+            let o = o.clone().with_bar(&Remembered { quality: quality as u8, monitor, ..Default::default() });
+            let word = if monitor == 3 { ("lossless", "4") } else { ("balanced", "all") };
+            assert_eq!((QUALITY_ARGS[o.quality], MONITOR_ARGS[o.monitor]), word);
+        }
+    }
+
+    #[test]
+    fn the_launcher_comes_up_where_it_was() {
+        let s = Settings { window: Place::parse("-40,60,900,700,1"), ..Default::default() };
+        assert!(s.window.is_some() && s.format().contains("window=-40,60,900,700,1\n"));
+        assert_eq!(Settings::parse(&s.format()), s);
+        assert_eq!(Settings::parse("window=a,b\nfullscreen=1\n").window, None);
     }
 
     #[test]

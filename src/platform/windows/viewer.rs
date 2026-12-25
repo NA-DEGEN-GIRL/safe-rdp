@@ -20,6 +20,7 @@
 
 use super::capture::CURSOR_IDS;
 use super::clipboard::Clipboard;
+use super::remember::{self, Place, Remembered};
 use super::toolbar::{self, Bar, BarModel, Feature, Overlay, PanelAction, Status, Toasts, Tone, Txt, tr, trf};
 use crate::channel::{RecordReader, RecordWriter};
 use crate::codec::Rect;
@@ -161,6 +162,9 @@ struct App {
     /// How far the 1:1 picture is scrolled (`pan_for`).
     pan_x: AtomicI32,
     pan_y: AtomicI32,
+    /// The window was left maximised and is to be so again, once it is shown without filling the
+    /// screen (`show_window`, `toggle_fullscreen`).
+    maximize: AtomicBool,
     /// The live session; `None` while there is none (`Phase`).
     session: Mutex<Option<Arc<Session>>>,
     events: Mutex<VecDeque<Event>>,
@@ -682,6 +686,8 @@ struct Ui {
     alone: bool,
     /// The window has come up (`show_window`).
     shown: bool,
+    /// The window is where this host's was before (`remember`), whatever its screen is like now.
+    placed: bool,
     /// The latest `tick`, by a clock that also runs while the computer sleeps.
     ticked: SystemTime,
     last_notice: Option<String>,
@@ -739,6 +745,7 @@ fn run_window(target: &str, mut opts: ViewerOptions, psk: Secret<32>, alone: boo
     // the five-byte one every host takes; `connect` names the session only to a host that
     // announced `F_INSTANCE`.
     opts.instance = core::new_instance()?;
+    let before = remember::recall(target).unwrap_or_default();
     let app = App {
         hwnd: AtomicUsize::new(0),
         fb: core::FrameLock::new(Framebuffer::new(0, 0)),
@@ -761,9 +768,10 @@ fn run_window(target: &str, mut opts: ViewerOptions, psk: Secret<32>, alone: boo
         buttons: AtomicU8::new(0),
         last_move: AtomicU32::new(u32::MAX),
         monitors: AtomicUsize::new(0),
-        actual: AtomicBool::new(false),
+        actual: AtomicBool::new(before.actual),
         pan_x: AtomicI32::new(0),
         pan_y: AtomicI32::new(0),
+        maximize: AtomicBool::new(before.place.is_some_and(|p| p.maximized)),
         session: Mutex::new(None),
         events: Mutex::new(VecDeque::new()),
     };
@@ -775,8 +783,12 @@ fn run_window(target: &str, mut opts: ViewerOptions, psk: Secret<32>, alone: boo
     let hwnd = create_window(target, &opts)?;
     app.hwnd.store(hwnd as usize, Ordering::SeqCst);
     let bar = Bar::create(hwnd)?;
+    bar.set_pinned(before.pinned);
+    match before.place {
+        Some(p) => p.apply(hwnd),
+        None => fit_window(hwnd, FIRST_SIZE.0, FIRST_SIZE.1, bar.docked_height()),
+    }
     app.top.store(bar.docked_height(), Ordering::SeqCst);
-    fit_window(hwnd, FIRST_SIZE.0, FIRST_SIZE.1, bar.docked_height());
 
     let prefs = Prefs {
         quality: opts.quality,
@@ -811,6 +823,7 @@ fn run_window(target: &str, mut opts: ViewerOptions, psk: Secret<32>, alone: boo
         attempts: 0,
         alone,
         shown: false,
+        placed: before.place.is_some(),
         ticked: SystemTime::now(),
         last_notice: None,
         notice_waiting: false,
@@ -1796,12 +1809,14 @@ impl Ui {
             }
             c if (toolbar::CMD_SCALE + 1..=toolbar::CMD_SCALE + 4).contains(&c) => {
                 self.prefs.downscale = (c - toolbar::CMD_SCALE) as u8;
+                self.opts.downscale = self.prefs.downscale;
                 self.request(SET_DOWNSCALE, self.prefs.downscale as u32);
             }
             c if (toolbar::CMD_MONITOR..=toolbar::CMD_MONITOR + MONITOR_ALL as u16).contains(&c) => {
                 let m = (c - toolbar::CMD_MONITOR) as u8;
                 if m == MONITOR_ALL || (m as usize) < self.monitors.len() {
                     self.prefs.monitor = m;
+                    self.opts.monitor = m;
                     self.request(SET_MONITOR, m as u32);
                 }
             }
@@ -1809,6 +1824,26 @@ impl Ui {
         }
         self.refresh_bar();
         After::Nothing
+    }
+
+    /// Keeps where the window is and what was chosen on its bar for the next time.
+    fn remember(&self) {
+        // (Nothing was chosen for a host that never answered.)
+        if self.generation == 0 || !self.shown {
+            return;
+        }
+        let app = APP.get().unwrap();
+        let place = lock(&app.fullscreen).as_ref().map(|s| Place::from(&s.placement));
+        let now = Remembered {
+            place: Some(place.unwrap_or_else(|| Place::of(self.hwnd))),
+            fullscreen: app.is_fullscreen(),
+            pinned: self.bar.pinned(),
+            actual: app.actual.load(Ordering::SeqCst),
+            quality: self.opts.quality,
+            downscale: self.opts.downscale,
+            monitor: self.opts.monitor,
+        };
+        remember::remember(&self.target, &now);
     }
 
     /// Queues files picked in the dialog or dropped on the window.
@@ -2101,22 +2136,27 @@ fn send_chosen(paths: Result<Vec<PathBuf>>) {
 fn show_window(hwnd: HWND) {
     // (Busy: the timer comes again.)
     let Some(shown) = with_ui(|ui| std::mem::replace(&mut ui.shown, true)) else { return };
+    let app = APP.get().unwrap();
     unsafe {
         KillTimer(hwnd, T_SHOW);
         if !shown {
-            ShowWindow(hwnd, SW_SHOW);
+            let maximize = !app.is_fullscreen() && app.maximize.swap(false, Ordering::SeqCst);
+            ShowWindow(hwnd, if maximize { SW_SHOWMAXIMIZED } else { SW_SHOW });
         }
     }
 }
 
-/// The first connection is made, to a `w`x`h` screen: the window takes its shape, and the keys
-/// are the host's from now on.
+/// The first connection is made, to a `w`x`h` screen: the window takes its shape, unless it has a
+/// place already, and the keys are the host's from now on.
 fn first_connected(hwnd: HWND, w: usize, h: usize) {
     let app = APP.get().unwrap();
-    let Some((top, fullscreen)) = with_ui(|ui| (ui.bar.docked_height(), ui.opts.fullscreen)) else { return };
+    let state = with_ui(|ui| (ui.bar.docked_height(), ui.opts.fullscreen, ui.placed));
+    let Some((top, fullscreen, placed)) = state else { return };
     // Unless the user has done something with it meanwhile.
-    if !app.is_fullscreen() && unsafe { IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0 } {
-        fit_window(hwnd, w, h, top);
+    if !app.is_fullscreen() && unsafe { (placed || IsZoomed(hwnd) == 0) && IsIconic(hwnd) == 0 } {
+        if !placed {
+            fit_window(hwnd, w, h, top);
+        }
         if fullscreen {
             toggle_fullscreen(hwnd);
         }
@@ -2149,6 +2189,9 @@ fn quit(hwnd: HWND) {
         }
         ui.closing = true;
         ui.drop_session();
+        // The disk may take its time: no key pressed on this PC is to wait for that.
+        unhook_keyboard(APP.get().unwrap());
+        ui.remember();
         unsafe {
             KillTimer(hwnd, T_TICK);
             KillTimer(hwnd, T_RECONNECT);
@@ -2299,7 +2342,8 @@ fn dpi_of(hwnd: HWND) -> u32 {
 }
 
 /// Fits a `w`x`h` remote screen plus a `top` bar into the work area of the window's
-/// monitor, keeping the aspect ratio, and centres the window.
+/// monitor, keeping the aspect ratio, and centres the window. A small one is enlarged as far as
+/// this monitor enlarges everything else.
 fn fit_window(hwnd: HWND, w: usize, h: usize, top: i32) {
     unsafe {
         let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
@@ -2313,7 +2357,7 @@ fn fit_window(hwnd: HWND, w: usize, h: usize, top: i32) {
         let (fw, fh) = (frame.right - frame.left, frame.bottom - frame.top + top);
         let max_w = ((work.right - work.left) - fw).max(320) as f64;
         let max_h = ((work.bottom - work.top) - fh).max(240) as f64;
-        let scale = (max_w / w.max(1) as f64).min(max_h / h.max(1) as f64).min(1.0);
+        let scale = (max_w / w.max(1) as f64).min(max_h / h.max(1) as f64).min(dpi_of(hwnd) as f64 / 96.0);
         let (cw, ch) = ((w as f64 * scale) as i32 + fw, (h as f64 * scale) as i32 + fh);
         SetWindowPos(
             hwnd,
@@ -2781,6 +2825,9 @@ fn toggle_fullscreen(hwnd: HWND) {
                 let mut placement: WINDOWPLACEMENT = std::mem::zeroed();
                 placement.length = size_of::<WINDOWPLACEMENT>() as u32;
                 GetWindowPlacement(hwnd, &mut placement);
+                if app.maximize.swap(false, Ordering::SeqCst) {
+                    placement.showCmd = SW_SHOWMAXIMIZED as u32;
+                }
                 let mut mi: MONITORINFO = std::mem::zeroed();
                 mi.cbSize = size_of::<MONITORINFO>() as u32;
                 GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut mi);
@@ -3469,6 +3516,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 close(hwnd);
                 0
             }
+            // Windows shuts down or the user signs out: the process ends without another word.
+            WM_ENDSESSION if wp != 0 => {
+                with_ui(|ui| ui.remember());
+                0
+            }
             WM_ACTIVATE => {
                 if (wp & 0xffff) as u32 == WA_INACTIVE {
                     release_all(app);
@@ -4057,8 +4109,9 @@ mod tests {
         };
         // The UI thread handles each event far more slowly than the reader sends them.
         let (mut wakeups, mut handled, mut most_waiting) = (0, 0u64, 0);
-        let until = Instant::now() + Duration::from_millis(400);
-        while Instant::now() < until {
+        // (Longer on a computer so busy that this thread hardly runs.)
+        let (start, long) = (Instant::now(), Duration::from_millis(400));
+        while start.elapsed() < long || (wakeups <= 10 && start.elapsed() < long * 50) {
             let waiting = take_all(hwnd, WM_APP_EVENT);
             most_waiting = most_waiting.max(waiting);
             if waiting > 0 {
@@ -4678,7 +4731,8 @@ mod tests {
     /// `SRDP_FAKE_KEY_FILE=key.txt cargo test --release fake_host -- --ignored --nocapture`
     /// then `safe-rdp connect 127.0.0.1:47422 --key-file key.txt --view-only`.
     /// `SRDP_FAKE_FLAGS=<n>` announces these features instead, `SRDP_FAKE_LATE=<ms>` holds back
-    /// the hello, and as long again the first picture. Lines appended to the file
+    /// the hello, and as long again the first picture, `SRDP_FAKE_PULL=<n>` has as many files
+    /// copied, and a file named "unwanted" is refused. Lines appended to the file
     /// `SRDP_FAKE_CONTROL` are carried out as they come (`Control`).
     #[test]
     #[ignore = "manual: serves a scripted fake host until killed"]
