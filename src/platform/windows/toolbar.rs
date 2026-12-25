@@ -174,6 +174,16 @@ texts! {
     NotConnected => "Not connected. Try again once the connection is back.", "연결되어 있지 않습니다. 다시 연결된 뒤에 시도하세요.";
     NotResponding => "No response for {} s", "{}초 동안 응답 없음";
     SettingRefused => "{}: not available on this host", "{}: 이 호스트에서는 사용할 수 없습니다";
+    NotBlanked => "The screen of {} is not blanked", "{}의 화면이 가려지지 않았습니다";
+    NotBlankedText => "Whoever is at that computer can see what you do there.", "그 PC 앞에 있는 사람이 작업 내용을 볼 수 있습니다.";
+    WishesRefused => "Not available on {}: {}", "{}에서 사용할 수 없는 기능: {}";
+    AllowedThere => "That is set on the other computer: Share this PC → While sharing, allow.",
+        "허용할 기능은 그 PC의 '이 PC 공유 → 공유 중 허용할 기능'에서 정합니다.";
+    ViewOnly => "View only", "보기 전용";
+    ViewOnlyChosen => "You chose to connect view only: your keyboard and mouse do nothing on {}.",
+        "보기 전용으로 연결했습니다. {}의 화면을 볼 수만 있고, 키보드와 마우스로 조작할 수는 없습니다.";
+    ViewOnlyThere => "You can watch {} but not control it: keyboard and mouse control is not allowed there.",
+        "{}에서 키보드·마우스 조작을 허용하지 않아 화면을 볼 수만 있습니다.";
     ChooseFiles => "Send files to {}", "{}(으)로 보낼 파일";
     AllFiles => "All files", "모든 파일";
     TooManyFiles => "Too many files were selected at once.", "한 번에 너무 많은 파일을 선택했습니다.";

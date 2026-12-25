@@ -427,6 +427,27 @@ struct Prefs {
     clipboard: bool,
 }
 
+/// The features (`F_*`) the user wants that a host with these `flags` does not offer. `before`:
+/// the flags of the session that an automatic reconnect takes up again; what that one lacked as
+/// well is no news.
+fn refused_wishes(p: &Prefs, flags: u32, before: Option<u32>) -> u32 {
+    let wishes = [(p.privacy, F_PRIVACY), (p.audio, F_AUDIO), (p.clipboard, F_CLIPBOARD)];
+    wishes.into_iter().filter(|w| w.0).fold(0, |all, w| all | w.1) & !flags & before.unwrap_or(!0)
+}
+
+/// What to say about the `refused` ones of them: title and text, the privacy screen first.
+fn refusal_texts(refused: u32, host: &str) -> Option<(String, String)> {
+    let others = [(F_AUDIO, Txt::Sound), (F_CLIPBOARD, Txt::Clipboard)];
+    let others: Vec<&str> = others.into_iter().filter(|o| refused & o.0 != 0).map(|o| tr(o.1)).collect();
+    let others = (!others.is_empty()).then(|| trf(Txt::WishesRefused, &[&host, &others.join(", ")]));
+    let hint = tr(Txt::AllowedThere);
+    if refused & F_PRIVACY == 0 {
+        return others.map(|o| (o, hint.to_string()));
+    }
+    let text = [Some(tr(Txt::NotBlankedText).to_string()), others, Some(hint.to_string())];
+    Some((trf(Txt::NotBlanked, &[&host]), text.into_iter().flatten().collect::<Vec<_>>().join("\n")))
+}
+
 struct Reconnect {
     since: Instant,
     attempt: u32,
@@ -1133,6 +1154,7 @@ impl Ui {
         app.fb_h.store(height as u32, Ordering::SeqCst);
         self.monitors = monitors;
         self.prefs.monitor = monitor;
+        let refused = refused_wishes(&self.prefs, flags, reconnected.then_some(self.flags));
         // The hello left the quality to a host that will not say which it uses (an earlier
         // version): such a host uses Balanced, unless it was started with `--quality`.
         if flags & F_QUALITY_STATE == 0 && self.opts.quality as u32 > QUALITY_LOW {
@@ -1175,11 +1197,24 @@ impl Ui {
         self.reader = r.ok();
         *lock(&app.session) = Some(session);
         let title = wide(&if self.host == self.target {
-            format!("{} - safe-rdp", self.host)
+            format!("{} - safe-rdp", self.shown_name())
         } else {
-            format!("{} ({}) - safe-rdp", self.host, self.target)
+            format!("{} ({}) - safe-rdp", self.shown_name(), self.target)
         });
         unsafe { SetWindowTextW(self.hwnd, title.as_ptr()) };
+        if view_only && !reconnected {
+            let why = if self.opts.view_only { Txt::ViewOnlyChosen } else { Txt::ViewOnlyThere };
+            let hint = if self.opts.view_only { "" } else { tr(Txt::AllowedThere) };
+            self.toasts.show(Tone::Info, tr(Txt::ViewOnly), &format!("{}\n{hint}", trf(why, &[&self.host])), None);
+        }
+        if let Some((title, text)) = refusal_texts(refused, &self.host) {
+            self.toasts.show(Tone::Warning, &title, &text, None);
+        }
+    }
+
+    /// The host as the title and the bar name it.
+    fn shown_name(&self) -> String {
+        if self.view_only { format!("{} – {}", self.host, tr(Txt::ViewOnly)) } else { self.host.clone() }
     }
 
     /// Stops the live session, if any.
@@ -1519,6 +1554,12 @@ impl Ui {
         if reply == Reply::Stale {
             return;
         }
+        // Asked for in vain of a host that offers it (`install` told of one that does not). If it
+        // tried, its own notice says what went wrong.
+        let unblanked = key == SET_PRIVACY && reply == Reply::Latest(1) && value != 1 && self.flags & F_PRIVACY != 0;
+        if unblanked {
+            self.toasts.show(Tone::Warning, &trf(Txt::NotBlanked, &[&self.host]), tr(Txt::NotBlankedText), None);
+        }
         if value == STATE_UNAVAILABLE {
             self.unavailable[k] = true;
             let label = match key {
@@ -1534,7 +1575,7 @@ impl Ui {
                 SET_PRIVACY => self.prefs.privacy = false,
                 _ => {}
             }
-            if requested {
+            if requested && !unblanked {
                 self.toasts.show(Tone::Warning, &trf(Txt::SettingRefused, &[&label]), "", None);
             }
         } else {
@@ -1714,11 +1755,14 @@ impl Ui {
         self.refresh_bar();
     }
 
+    /// How the feature `flag`, with the setting `key` if it has one, appears in the bar. One the
+    /// host does not offer is left out, unless the user wants it: then its button says why not.
     fn feature(&self, flag: u32, key: Option<u8>, on: bool) -> Feature {
-        if self.flags & flag == 0 {
-            Feature::Hidden
-        } else if key.is_some_and(|k| self.unavailable[k as usize]) {
+        let refused = key.map_or(on && self.flags & flag == 0, |k| self.unavailable[k as usize]);
+        if refused {
             Feature::Unavailable
+        } else if self.flags & flag == 0 {
+            Feature::Hidden
         } else if on {
             Feature::On
         } else {
@@ -1733,7 +1777,7 @@ impl Ui {
     fn refresh_bar(&mut self) {
         let session = APP.get().unwrap().session();
         let mut m = BarModel {
-            host: self.host.clone(),
+            host: self.shown_name(),
             connected: session.is_some(),
             monitors: self.monitors.clone(),
             monitor: self.prefs.monitor,
@@ -3517,6 +3561,29 @@ mod tests {
         let e = Error::msg("cannot connect to 100.64.0.2:47300: odd (os error 5)");
         let s = Stopped::attempt("desk", &e, false);
         assert_eq!((s.title, s.text.as_str()), (trf(Txt::CouldNotConnect, &[&"desk"]), "odd (os error 5)"));
+    }
+
+    #[test]
+    fn refused_wishes_are_told_once_and_the_privacy_screen_first() {
+        let p = |privacy, audio, clipboard| Prefs { quality: 1, downscale: 1, monitor: 0, audio, privacy, clipboard };
+        let all = F_PRIVACY | F_AUDIO | F_CLIPBOARD;
+        assert_eq!(refused_wishes(&p(true, true, true), all, None), 0);
+        assert_eq!(refused_wishes(&p(true, true, true), F_AUDIO, None), F_PRIVACY | F_CLIPBOARD);
+        assert_eq!(refused_wishes(&p(false, false, false), 0, None), 0, "not wanted");
+        // Reconnected: only what the session before still had.
+        assert_eq!(refused_wishes(&p(true, true, true), 0, Some(all)), all);
+        assert_eq!(refused_wishes(&p(true, true, true), 0, Some(F_PRIVACY)), F_PRIVACY);
+        assert_eq!(refused_wishes(&p(false, false, true), 0, Some(0)), 0);
+
+        assert_eq!(refusal_texts(0, "desk"), None);
+        let (title, text) = refusal_texts(F_AUDIO | F_CLIPBOARD, "desk").unwrap();
+        assert_eq!(title, trf(Txt::WishesRefused, &[&"desk", &format!("{}, {}", tr(Txt::Sound), tr(Txt::Clipboard))]));
+        assert_eq!(text, tr(Txt::AllowedThere));
+        let (title, text) = refusal_texts(F_PRIVACY | F_AUDIO, "desk").unwrap();
+        assert_eq!(title, trf(Txt::NotBlanked, &[&"desk"]));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines, [tr(Txt::NotBlankedText), &trf(Txt::WishesRefused, &[&"desk", &tr(Txt::Sound)]), tr(Txt::AllowedThere)]);
+        assert_eq!(refusal_texts(F_PRIVACY, "desk").unwrap().1.lines().count(), 2);
     }
 
     #[test]

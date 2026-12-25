@@ -315,7 +315,7 @@ static EN: Text = Text {
     opt_fullscreen: "Full screen",
     opt_clipboard: "Share clipboard",
     opt_sound: "Play sound",
-    opt_privacy: "Blank the remote screen",
+    opt_privacy: "Privacy screen on remote PC",
     opt_view_only: "View only",
     quality: "Quality",
     qualities: ["Default", "Best (lossless)", "Low bandwidth", "Balanced"],
@@ -362,7 +362,7 @@ static EN: Text = Text {
     allow_clipboard: "Clipboard",
     allow_files: "File transfer",
     allow_sound: "Sound",
-    allow_privacy: "Blanking this screen on request",
+    allow_privacy: "Privacy screen on this PC",
     activity: "Activity",
     svc_title: "Background service",
     svc_text: "Install the service to reach this PC at any time: it starts with Windows, works before anyone signs in, on the \
