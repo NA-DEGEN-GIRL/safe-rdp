@@ -3936,8 +3936,10 @@ impl App {
                     // Given up by the user.
                     None => self.say(self.c.c_msg, "", Tone::Muted),
                     Some(e) if v.connected => {
-                        let reason = if e.is_empty() { t.viewer_crashed } else { &e };
-                        self.say(self.c.c_msg, &(t.lost)(&v.label, reason), Tone::Warn);
+                        // What to do about it, its window has said.
+                        let known = toolbar::advice(failure(&e), &v.label, false).map(|(what, _)| what);
+                        let reason = known.unwrap_or(if e.is_empty() { t.viewer_crashed.into() } else { e });
+                        self.say(self.c.c_msg, &(t.lost)(&v.label, &reason), Tone::Warn);
                     }
                     Some(e) => self.connect_failed(v, &e),
                 }

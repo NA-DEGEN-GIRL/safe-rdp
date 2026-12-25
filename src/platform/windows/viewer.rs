@@ -620,13 +620,19 @@ impl Stopped {
     /// The session ended for good. `reason`: in words for the user; `notice`: what the host said
     /// just before it closed the connection.
     fn session(host: &str, kind: EndKind, reason: &str, notice: Option<&str>) -> Stopped {
-        let (title, text, offer, error) = match (kind, notice) {
-            (EndKind::Closed, Some(TAKEN_OVER)) => (Txt::TakenOver, tr(Txt::TakeBackText), Txt::TakeBack, TAKEN_OVER),
-            (EndKind::Closed, Some(n)) => (Txt::EndedByHost, n, Txt::Reconnect, n),
-            (EndKind::Closed, None) => (Txt::ClosedAgain, tr(Txt::ClosedAgainText), Txt::Reconnect, reason),
-            _ => (Txt::SessionFailed, reason, Txt::Reconnect, reason),
+        let (title, text, error) = match (kind, notice) {
+            (EndKind::Closed, Some(TAKEN_OVER)) => return Stopped::by_another(Txt::TakenOver, host),
+            (EndKind::Closed, Some(n)) => (Txt::EndedByHost, n, n),
+            (EndKind::Closed, None) => (Txt::ClosedAgain, tr(Txt::ClosedAgainText), reason),
+            _ => (Txt::SessionFailed, reason, reason),
         };
-        Stopped { title: trf(title, &[&host]), text: text.to_string(), offer: Some(offer), error: host_line(error) }
+        Stopped { title: trf(title, &[&host]), text: text.to_string(), offer: Some(Txt::Reconnect), error: host_line(error) }
+    }
+
+    /// Another viewer has the host now, as `title` says.
+    fn by_another(title: Txt, host: &str) -> Stopped {
+        let title = trf(title, &[&host]);
+        Stopped { error: title.clone(), title, text: tr(Txt::TakeBackText).to_string(), offer: Some(Txt::TakeBack) }
     }
 
     /// Connecting failed with `e`: by hand, or for the last time since the link was lost (`lost`).
@@ -636,7 +642,7 @@ impl Stopped {
         let again = if lost { Txt::Reconnect } else { Txt::TryAgain };
         let refused = error.strip_prefix(core::REFUSED);
         let (title, text, offer) = match (refused, toolbar::advice(core::failure(&error), host, false)) {
-            (Some(IN_USE), _) => (trf(Txt::InUse, &[&host]), tr(Txt::TakeBackText).to_string(), Some(Txt::TakeBack)),
+            (Some(IN_USE), _) => return Stopped::by_another(Txt::InUse, host),
             (Some(_), Some((what, how))) => (what, how.to_string(), Some(again)),
             (Some(why), None) => (failed, host_text(why, false), Some(again)),
             (None, advice) => {
@@ -3896,8 +3902,8 @@ mod tests {
     fn a_session_that_is_over_says_why_and_what_connecting_again_does() {
         // Replaced by another viewer: only the user takes it back.
         let s = Stopped::session("desk", EndKind::Closed, tr(Txt::HostClosed), Some(TAKEN_OVER));
-        assert_eq!((s.title, s.offer), (trf(Txt::TakenOver, &[&"desk"]), Some(Txt::TakeBack)));
-        assert_eq!(s.error, TAKEN_OVER);
+        assert_eq!((&s.title, s.offer), (&trf(Txt::TakenOver, &[&"desk"]), Some(Txt::TakeBack)));
+        assert_eq!(s.error, s.title);
         let s = Stopped::attempt("desk", &Error::msg(format!("{}{IN_USE}", core::REFUSED)), true);
         assert_eq!((s.title, s.offer), (trf(Txt::InUse, &[&"desk"]), Some(Txt::TakeBack)));
         // Turned away for a reason that has advice, and for one that has none.
