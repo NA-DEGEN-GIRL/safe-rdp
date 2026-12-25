@@ -448,7 +448,7 @@ impl Session {
         }
         self.flags.store(flags, Ordering::SeqCst);
         self.unacked.store(u64::MAX, Ordering::SeqCst);
-        let out = Arc::new(OutQueue::default());
+        let out = Arc::new(OutQueue::new(flags));
         let ender = stream.try_clone();
         *lock(&self.stream) = Some(stream);
         *lock(&self.out) = Some(out.clone());
@@ -692,7 +692,9 @@ impl Session {
                             }
                             self.download_progress(&downloads);
                         }
+                        out.data_done();
                     }
+                    ServerMsg::FileTaken(count) => out.taken(count),
                     ServerMsg::FileEnd { id, sha256 } => {
                         if let Some(inc) = downloads.remove(&id) {
                             lock(&self.pull).progress(self.ms());
@@ -837,10 +839,8 @@ impl Session {
         let mut buf = Vec::new();
         let r = (|| -> Result<bool> {
             while f.next_chunk(&mut buf)? {
-                for part in buf.chunks(viewer::FILE_MSG_CHUNK) {
-                    if !out.send_bulk(ClientMsg::FileData { id, data: part.to_vec() }) {
-                        return Ok(false);
-                    }
+                if !out.send_data(id, &buf) {
+                    return Ok(false);
                 }
                 self.emit(Event::Transfer { up: true, done: f.sent(), total: size, name: name.clone() });
             }

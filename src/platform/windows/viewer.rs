@@ -791,7 +791,11 @@ fn read_session(
             }
             ServerMsg::Audio { rate, channels, codec, data, .. } => audio.play(s, rate, channels, codec, data),
             ServerMsg::FileBegin { id, size, name } => downloads.begin(s, id, size, &name),
-            ServerMsg::FileData { id, data } => downloads.data(s, id, data),
+            ServerMsg::FileData { id, data } => {
+                downloads.data(s, id, data);
+                s.out.data_done();
+            }
+            ServerMsg::FileTaken(count) => s.out.taken(count),
             ServerMsg::FileEnd { id, sha256 } => downloads.end(s, id, &sha256),
             ServerMsg::FileResult { id, ok, message } => file_result(s, id, ok, message),
             ServerMsg::State { key, value } => app.post(Event::State { generation: s.generation, key, value, states: 1 }),
@@ -999,10 +1003,8 @@ fn send_file(s: &Session, path: &Path, id: u32) -> Result<bool> {
     let mut buf = Vec::new();
     let r = (|| -> Result<bool> {
         while f.next_chunk(&mut buf)? {
-            for part in buf.chunks(core::FILE_MSG_CHUNK) {
-                if !s.out.send_bulk(ClientMsg::FileData { id, data: part.to_vec() }) {
-                    return Ok(false);
-                }
+            if !s.out.send_data(id, &buf) {
+                return Ok(false);
             }
             if let Some(p) = lock(&s.xfer).up.as_mut() {
                 p.done = f.sent();
@@ -1034,7 +1036,7 @@ impl Ui {
         let view_only = self.opts.view_only || flags & F_VIEW_ONLY != 0;
         let session = Arc::new(Session {
             generation: self.generation,
-            out: OutQueue::default(),
+            out: OutQueue::new(flags),
             sock: stream,
             flags,
             view_only,

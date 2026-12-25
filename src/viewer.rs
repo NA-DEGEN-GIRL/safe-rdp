@@ -8,6 +8,7 @@
 
 use crate::channel::{self, Deadline, Psk, RecordReader, RecordWriter};
 use crate::codec::{self, Decoder, Rect};
+use crate::flow::{Bulk, PLAIN_CHUNK};
 use crate::platform::mem::LockedBuf;
 use crate::proto::*;
 use crate::util::{Error, Result};
@@ -168,8 +169,8 @@ fn greet<P: Psk + ?Sized>(stream: TcpStream, addr: SocketAddr, opts: &ViewerOpti
     let mut reader = RecordReader::new(Deadline { s: &stream, until }, keys.recv);
     let mut writer = RecordWriter::new(Deadline { s: &stream, until }, keys.send);
     let mut hello = Vec::new();
-    // Every viewer decodes with `TileDecoder`.
-    let mut flags = HELLO_COPY;
+    // Every viewer decodes with `TileDecoder` and sends with `OutQueue`.
+    let mut flags = HELLO_COPY | HELLO_FILE_FLOW;
     if opts.audio {
         flags |= HELLO_AUDIO;
     }
@@ -233,13 +234,11 @@ pub const CONTROL_DEPTH: usize = 4096;
 pub const CONTROL_BYTES: usize = 8 << 20;
 /// Why a session ends when its `OutQueue` gave up.
 pub const STALLED: &str = "the host stopped reading what this viewer sends";
-/// Size of one file-data message on the wire: small enough that input queued behind it
-/// waits at most a few milliseconds on a typical link.
-pub const FILE_MSG_CHUNK: usize = 64 * 1024;
 
 /// Outgoing messages of one session, in two priorities. Control traffic (input, acks,
 /// pings, settings) always leaves before bulk traffic (file data), and bulk producers block
-/// while `BULK_DEPTH` messages are waiting, so a file transfer never starves input.
+/// while `BULK_DEPTH` messages are waiting, so a file transfer never starves input. Nor does it
+/// fill the link with file data that input would have to wait behind (`flow::Bulk`).
 pub struct OutQueue {
     state: Mutex<OutState>,
     ready: Condvar,
@@ -253,6 +252,12 @@ struct OutState {
     /// The newest frame acknowledgement not sent yet: the host keeps only the latest, and one
     /// per frame would let a host that floods frames and reads slowly fill the queue.
     ack: Option<u32>,
+    /// The file data on its way to a host that says how far it got with it.
+    flow: Option<Bulk>,
+    /// Messages of file data from that host dealt with (wraps around), and whether it is still
+    /// to be told.
+    taken: u32,
+    tell_taken: bool,
     /// `held_bytes` of the messages in `control`.
     control_bytes: usize,
     closed: bool,
@@ -300,6 +305,15 @@ impl Default for OutQueue {
 }
 
 impl OutQueue {
+    /// The queue of a session with a host that announced `flags` (`proto::F_*`).
+    pub fn new(flags: u32) -> OutQueue {
+        let out = OutQueue::default();
+        if flags & F_FILE_FLOW != 0 {
+            lock(&out.state).flow = Some(Bulk::new(Instant::now()));
+        }
+        out
+    }
+
     /// Queues a control message; false once the queue is closed. A mouse move replaces a
     /// mouse move still waiting at the end of the queue, so a slow link does not replay a
     /// backlog of stale positions, and an ack replaces any waiting ack. A clipboard text
@@ -356,6 +370,30 @@ impl OutQueue {
         true
     }
 
+    /// Queues `data` of the file `id`, waiting as `send_bulk` does.
+    pub fn send_data(&self, id: u32, data: &[u8]) -> bool {
+        let chunk = lock(&self.state).flow.as_ref().map_or(PLAIN_CHUNK, Bulk::chunk);
+        data.chunks(chunk).all(|part| self.send_bulk(ClientMsg::FileData { id, data: part.to_vec() }))
+    }
+
+    /// The host is done with `count` messages of file data (`ServerMsg::FileTaken`).
+    pub fn taken(&self, count: u32) {
+        if let Some(f) = &mut lock(&self.state).flow {
+            f.taken(count, Instant::now());
+        }
+        self.ready.notify_one();
+    }
+
+    /// Another `ServerMsg::FileData` was dealt with, whatever came of it.
+    pub fn data_done(&self) {
+        let mut s = lock(&self.state);
+        if s.flow.is_some() {
+            s.taken = s.taken.wrapping_add(1);
+            s.tell_taken = true;
+            self.ready.notify_one();
+        }
+    }
+
     /// The next message to send: the waiting ack, then control traffic, then bulk.
     pub fn next(&self, timeout: Duration) -> Next {
         let deadline = Instant::now() + timeout;
@@ -367,11 +405,19 @@ impl OutQueue {
             if let Some(id) = s.ack.take() {
                 return Next::Msg(ClientMsg::Ack(id));
             }
+            if std::mem::take(&mut s.tell_taken) {
+                return Next::Msg(ClientMsg::FileTaken(s.taken));
+            }
             if let Some(m) = s.control.pop_front() {
                 s.control_bytes -= held_bytes(&m);
                 return Next::Msg(m);
             }
-            if let Some(m) = s.bulk.pop_front() {
+            if s.flow.as_ref().is_none_or(Bulk::clear)
+                && let Some(m) = s.bulk.pop_front()
+            {
+                if let (ClientMsg::FileData { data, .. }, Some(f)) = (&m, &mut s.flow) {
+                    f.sent(data.len(), Instant::now());
+                }
                 self.space.notify_all();
                 return Next::Msg(m);
             }
@@ -1065,6 +1111,42 @@ mod tests {
     }
 
     #[test]
+    fn file_data_waits_until_the_host_takes_what_is_on_its_way() {
+        let q = OutQueue::new(F_FILES | F_FILE_FLOW);
+        assert!(q.send_data(3, &[7; 100_000]) && q.send_bulk(ClientMsg::FileEnd { id: 3, sha256: [0; 32] }));
+        let len = |n: Next| match n {
+            Next::Msg(ClientMsg::FileData { id: 3, data }) => data.len(),
+            other => panic!("unexpected {other:?}"),
+        };
+        let first = len(q.next(Duration::ZERO)) + len(q.next(Duration::ZERO));
+        assert!(first < 50_000);
+        // Two are on their way: the rest waits, but nothing else does.
+        assert_eq!(q.next(Duration::ZERO), Next::Idle);
+        q.send(ClientMsg::Refresh);
+        assert_eq!(q.next(Duration::ZERO), Next::Msg(ClientMsg::Refresh));
+        let (mut sent, mut count) = (first, 2);
+        while sent < 100_000 {
+            q.taken(count);
+            sent += len(q.next(Duration::ZERO));
+            count += 1;
+        }
+        assert_eq!(sent, 100_000);
+        q.taken(count);
+        assert_eq!(q.next(Duration::ZERO), Next::Msg(ClientMsg::FileEnd { id: 3, sha256: [0; 32] }));
+        // What the host sends is counted for it, told once each time.
+        q.data_done();
+        q.data_done();
+        assert_eq!(q.next(Duration::ZERO), Next::Msg(ClientMsg::FileTaken(2)));
+        assert_eq!(q.next(Duration::ZERO), Next::Idle);
+        // An older host says nothing, and is told nothing.
+        let q = OutQueue::new(F_FILES);
+        assert!(q.send_data(3, &[7; 400_000]));
+        q.data_done();
+        let sent: usize = (0..7).map(|_| len(q.next(Duration::ZERO))).sum();
+        assert_eq!((sent, q.next(Duration::ZERO)), (400_000, Next::Idle));
+    }
+
+    #[test]
     fn close_wakes_blocked_producers_and_coalesces_moves() {
         let q = Arc::new(OutQueue::default());
         q.send(ClientMsg::MouseMove { x: 1, y: 1 });
@@ -1545,7 +1627,7 @@ mod tests {
         // viewer; a newer one takes either hello and the instance message.
         let older: fn(&[u8]) -> bool = |h| h.len() == 5;
         let newer: fn(&[u8]) -> bool = |h| ClientMsg::decode(h).is_ok();
-        let hello = |flags| vec![C_HELLO, 1, QUALITY_DEFAULT, MONITOR_DEFAULT, flags | HELLO_COPY];
+        let hello = |flags| vec![C_HELLO, 1, QUALITY_DEFAULT, MONITOR_DEFAULT, flags | HELLO_COPY | HELLO_FILE_FLOW];
         let mut named = Vec::new();
         ClientMsg::Instance(9).encode(&mut named);
         let first = || ViewerOptions { instance: 9, ..ViewerOptions::default() };
@@ -1569,7 +1651,7 @@ mod tests {
         assert!(r.is_ok() && seen == [hello(0), named], "{seen:?}");
         let (seen, r) = exchange(F_FILES | F_INSTANCE, newer, reconnect(true));
         assert!(r.is_ok() && seen.len() == 1, "{seen:?}");
-        let flags = HELLO_RECONNECT | HELLO_COPY;
+        let flags = HELLO_RECONNECT | HELLO_COPY | HELLO_FILE_FLOW;
         let want = ClientMsg::Hello { downscale: 1, quality: QUALITY_DEFAULT, monitor: MONITOR_DEFAULT, flags, instance: 9 };
         assert_eq!(ClientMsg::decode(&seen[0]).unwrap(), want);
         // A viewer without an instance (Linux viewer, probe) names nothing.

@@ -31,6 +31,7 @@ pub const S_FILE_DATA: u8 = 0x0a;
 pub const S_FILE_END: u8 = 0x0b;
 pub const S_FILE_RESULT: u8 = 0x0c;
 pub const S_STATE: u8 = 0x0d;
+pub const S_FILE_TAKEN: u8 = 0x0e;
 
 // Client -> server
 pub const C_HELLO: u8 = 0x80;
@@ -51,6 +52,7 @@ pub const C_FILE_END: u8 = 0x8e;
 pub const C_FILE_PULL: u8 = 0x8f;
 pub const C_INSTANCE: u8 = 0x90;
 pub const C_TEXT: u8 = 0x91;
+pub const C_FILE_TAKEN: u8 = 0x92;
 
 // Host capability flags in `ServerMsg::Hello` (viewers ignore bits they do not know)
 pub const F_CLIPBOARD: u32 = 1;
@@ -68,6 +70,9 @@ pub const F_INSTANCE: u32 = 64;
 pub const F_QUALITY_STATE: u32 = 128;
 /// The host types `ClientMsg::Text` (Unicode text, as a phone's keyboard app gives it).
 pub const F_TEXT: u32 = 256;
+/// The host sends `ServerMsg::FileTaken` to viewers that take it (`HELLO_FILE_FLOW`), and takes
+/// `ClientMsg::FileTaken` from them.
+pub const F_FILE_FLOW: u32 = 512;
 
 // Viewer wishes in `ClientMsg::Hello::flags`
 pub const HELLO_AUDIO: u8 = 1;
@@ -77,6 +82,9 @@ pub const HELLO_PRIVACY: u8 = 2;
 pub const HELLO_RECONNECT: u8 = 4;
 /// The viewer takes `codec::ENC_COPY` tiles.
 pub const HELLO_COPY: u8 = 8;
+/// The viewer takes `ServerMsg::FileTaken`, and sends `ClientMsg::FileTaken` to a host that
+/// announces `F_FILE_FLOW`.
+pub const HELLO_FILE_FLOW: u8 = 16;
 
 /// The notice of a host that has been unable to capture its screen for a while; the viewers
 /// know it and show it in the user's language until there is a picture again.
@@ -207,6 +215,9 @@ pub enum ClientMsg {
     /// keyboard app composes it, Hangul included). Only for hosts that announce `F_TEXT`; the
     /// host leaves out control characters (Enter and Tab come as keys).
     Text(String),
+    /// How many `ServerMsg::FileData` of this session the viewer is done with (wraps around): the
+    /// host has only so many on their way (`flow::Bulk`).
+    FileTaken(u32),
 }
 
 #[derive(Debug, PartialEq)]
@@ -226,6 +237,9 @@ pub enum ServerMsg<'a> {
     /// Outcome of an upload: `ok` plus a human-readable detail (saved path or error).
     FileResult { id: u32, ok: bool, message: String },
     State { key: u8, value: u32 },
+    /// How many `ClientMsg::FileData` of this session the host is done with (wraps around): the
+    /// viewer has only so many on their way (`flow::Bulk`).
+    FileTaken(u32),
 }
 
 /// Little-endian cursor over a byte slice.
@@ -424,6 +438,10 @@ impl ClientMsg {
                 o.push(C_TEXT);
                 o.extend_from_slice(s.as_bytes());
             }
+            ClientMsg::FileTaken(n) => {
+                o.push(C_FILE_TAKEN);
+                o.extend_from_slice(&n.to_le_bytes());
+            }
         }
     }
 
@@ -454,6 +472,7 @@ impl ClientMsg {
             C_FILE_PULL => ClientMsg::FilePull,
             C_INSTANCE => ClientMsg::Instance(r.u64()?),
             C_TEXT => ClientMsg::Text(text(r.rest(), MAX_TEXT)?),
+            C_FILE_TAKEN => ClientMsg::FileTaken(r.u32()?),
             t => bail!("unknown client message {t:#x}"),
         };
         r.end()?;
@@ -532,6 +551,10 @@ impl<'a> ServerMsg<'a> {
                 o.extend_from_slice(&[S_STATE, *key]);
                 o.extend_from_slice(&value.to_le_bytes());
             }
+            ServerMsg::FileTaken(n) => {
+                o.push(S_FILE_TAKEN);
+                o.extend_from_slice(&n.to_le_bytes());
+            }
         }
     }
 
@@ -561,6 +584,7 @@ impl<'a> ServerMsg<'a> {
             S_FILE_END => ServerMsg::FileEnd { id: r.u32()?, sha256: r.arr32()? },
             S_FILE_RESULT => ServerMsg::FileResult { id: r.u32()?, ok: r.u8()? != 0, message: text(r.rest(), 4096)? },
             S_STATE => ServerMsg::State { key: r.u8()?, value: r.u32()? },
+            S_FILE_TAKEN => ServerMsg::FileTaken(r.u32()?),
             t => bail!("unknown server message {t:#x}"),
         };
         r.end()?;
@@ -590,6 +614,7 @@ mod tests {
             ClientMsg::Set { key: SET_MONITOR, value: 1 },
             ClientMsg::FileBegin { id: 3, size: 1 << 33, name: "보고서 v2.pdf".into() },
             ClientMsg::FileData { id: 3, data: vec![1, 2, 3] },
+            ClientMsg::FileTaken(u32::MAX),
             ClientMsg::FileEnd { id: 3, sha256: [9; 32] },
             ClientMsg::FilePull,
             ClientMsg::Instance(u64::MAX - 5),
@@ -627,6 +652,7 @@ mod tests {
             ServerMsg::Audio { seq: 1, rate: 48000, channels: 2, codec: AUDIO_IMA_ADPCM, data: &[5, 6] },
             ServerMsg::FileBegin { id: 1, size: 10, name: "a.txt".into() },
             ServerMsg::FileData { id: 1, data: &[0; 10] },
+            ServerMsg::FileTaken(77),
             ServerMsg::FileEnd { id: 1, sha256: [1; 32] },
             ServerMsg::FileResult { id: 1, ok: false, message: "disk full".into() },
             ServerMsg::State { key: SET_PRIVACY, value: STATE_UNAVAILABLE },

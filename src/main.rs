@@ -1,4 +1,4 @@
-//! safe-rdp: a small, auditable remote desktop for Windows and Linux, meant to run over Tailscale.
+//! safe-rdp: a small, auditable remote desktop for Windows, Linux and macOS, meant to run over Tailscale.
 
 mod audio;
 mod channel;
@@ -29,7 +29,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use util::{Error, Result, Secret};
 
 const USAGE: &str = "\
-safe-rdp - remote desktop for Windows and Linux over Tailscale
+safe-rdp - remote desktop for Windows, Linux and macOS over Tailscale
 
 USAGE:
   safe-rdp gui                       (Windows) Open the launcher window; also what a

@@ -1,4 +1,5 @@
-//! Flow control: how many frames may be on their way to the viewer.
+//! Flow control: how many frames may be on their way to the viewer (`Flow`), and how much file
+//! data either way (`Bulk`).
 //!
 //! The viewer acknowledges a frame once it has decoded it. `MIN_FRAMES` may always be on their
 //! way: one can then follow while the one before it is still being decoded. Where the way is
@@ -113,6 +114,159 @@ impl Flow {
         let (way, pace) = self.link();
         let bytes = self.sent.iter().map(|f| f.bytes).sum::<usize>() as f64;
         !self.late && bytes < (way / pace * GAIN).max(MIN_ROOM)
+    }
+}
+
+/// How much longer than on the empty link file data may take because of what went before it, and
+/// so how much longer a key press or a picture behind it takes (seconds). Less would leave links
+/// unused whose times vary, as those of radio links do.
+const WAIT: f64 = 0.03;
+/// How much of what fits on the empty link may still be on its way when the next message is to
+/// measure how long one takes there: the queue is gone then, and little of the link unused.
+const MEASURE_AT: f64 = 0.75;
+/// How often it is measured each time, of which the least counts.
+const MEASURE: u8 = 3;
+/// How many messages' average counts, where times vary.
+const AVERAGE: f64 = 16.0;
+/// How long (seconds) messages may take too long with little on its way, before that counts as
+/// what the link takes now, not as a queue: the way got longer, or its times vary a lot.
+const STUCK: f64 = 0.25;
+/// Little: a few messages of the smallest kind.
+const LITTLE: usize = 4 * MIN_CHUNK;
+/// File data on its way at most, in bytes.
+const MAX_BULK: usize = 16 << 20;
+/// Bytes of file data in one message: small ones where the link takes its time for each...
+const MIN_CHUNK: usize = 16 << 10;
+/// ...and large ones, which cost less, where it does not.
+const MAX_CHUNK: usize = 256 << 10;
+/// The same to a peer that does not say how far it got with them: a few milliseconds' worth on a
+/// typical link.
+pub const PLAIN_CHUNK: usize = 64 << 10;
+
+struct Chunk {
+    at: Instant,
+    bytes: usize,
+    /// All bytes that were on their way with it, its own included.
+    with: usize,
+    /// It went out when there was no queue.
+    measures: bool,
+}
+
+/// How much file data may be on its way: what the network and the systems' buffers take without
+/// limit can be seconds' worth, and everything sent behind it, input above all, waits as long.
+/// The other side says how many messages it is done with (`FileTaken`).
+pub struct Bulk {
+    /// The messages it is not known to be done with, oldest first, and their bytes.
+    sent: VecDeque<Chunk>,
+    bytes: usize,
+    /// Messages sent so far (wraps around).
+    count: u32,
+    /// Bytes that may be on their way.
+    room: usize,
+    /// What a message takes on the empty link: measured at `since`, or less if the average of
+    /// later ones was less.
+    empty: f64,
+    since: Instant,
+    /// The next message waits until there is no queue, to measure `empty` anew: a measurement
+    /// with the queue there is would allow for a longer one, and the next for a longer one yet.
+    measure: bool,
+    /// How often that is still to be done this time, and the least so far: a picture may be in
+    /// the way of one measurement.
+    tries: u8,
+    best: f64,
+    /// What the latest messages took, on average.
+    usual: f64,
+    /// The most bytes per second that got there since the last measurement.
+    fastest: f64,
+    /// Since when messages take too long with little on its way.
+    stuck: Option<Instant>,
+}
+
+impl Bulk {
+    pub fn new(now: Instant) -> Bulk {
+        Bulk {
+            sent: VecDeque::new(),
+            bytes: 0,
+            count: 0,
+            room: 0,
+            empty: f64::INFINITY,
+            since: now,
+            measure: true,
+            tries: 1,
+            best: f64::INFINITY,
+            usual: f64::INFINITY,
+            fastest: 0.0,
+            stuck: None,
+        }
+    }
+
+    /// Whether the next message, as large as the one before, may go out. Two always may: the
+    /// other side has one to work on while the next is on its way.
+    pub fn clear(&self) -> bool {
+        let bytes = self.bytes + self.sent.back().map_or(0, |c| c.bytes);
+        if self.measure {
+            // `room` is what gets there in `empty` and `WAIT`.
+            let fits = self.room as f64 * self.empty / (self.empty + WAIT);
+            return self.sent.is_empty() || bytes as f64 <= fits * MEASURE_AT;
+        }
+        self.sent.len() < 2 || bytes <= self.room
+    }
+
+    /// How much file data the next message should carry.
+    pub fn chunk(&self) -> usize {
+        (self.room / 16).clamp(MIN_CHUNK, MAX_CHUNK)
+    }
+
+    /// A message of `bytes` goes out.
+    pub fn sent(&mut self, bytes: usize, now: Instant) {
+        self.bytes += bytes;
+        self.count = self.count.wrapping_add(1);
+        let measures = std::mem::take(&mut self.measure);
+        self.sent.push_back(Chunk { at: now, bytes, with: self.bytes, measures });
+    }
+
+    /// The other side is done with the first `count` messages. A count that says nothing new, or
+    /// of messages never sent, changes nothing.
+    pub fn taken(&mut self, count: u32, now: Instant) {
+        let left = self.count.wrapping_sub(count) as usize;
+        let Some(n) = self.sent.len().checked_sub(left).filter(|n| *n > 0) else { return };
+        let measured = self.sent.range(..n).any(|c| c.measures);
+        let Some(last) = self.sent.drain(..n).inspect(|c| self.bytes -= c.bytes).last() else { return };
+        let took = secs(last.at, now).max(1e-6);
+        self.usual = if self.usual.is_finite() { self.usual + (took - self.usual) / AVERAGE } else { took };
+        if measured {
+            self.best = self.best.min(took);
+            self.tries -= 1;
+            self.measure = self.tries > 0;
+            if !self.measure {
+                self.empty = std::mem::replace(&mut self.best, f64::INFINITY);
+                (self.since, self.fastest) = (now, 0.0);
+            }
+        } else if self.tries == 0 && secs(self.since, now) > PERIOD {
+            (self.tries, self.measure) = (MEASURE, true);
+        }
+        self.empty = self.empty.min(self.usual);
+        self.fastest = self.fastest.max(last.with as f64 / took);
+        // How much of the time the messages ahead of this one explain, which are all the queue
+        // that file data makes: the rest is the way.
+        let ahead = (last.with - last.bytes) as f64 / self.fastest;
+        if last.with > LITTLE {
+            self.stuck = None;
+        } else if took - ahead > self.empty + WAIT
+            && secs(*self.stuck.get_or_insert(now), now) > STUCK
+        {
+            self.empty = self.empty.max(self.usual - ahead);
+            self.stuck = None;
+        }
+        // As much as was on its way with this one took `took` to get there: at the same pace,
+        // `more` times as much does within the time allowed.
+        let more = (self.empty + WAIT) / took;
+        let mut room = last.with as f64 * more.min(2.0);
+        if more > 1.0 {
+            // The link may well be faster than it was used so far.
+            room = room.max(last.with as f64 * 1.25).max((last.with + last.bytes) as f64);
+        }
+        self.room = (room as usize).min(MAX_BULK);
     }
 }
 
@@ -269,5 +423,104 @@ mod tests {
         assert!((0..250).all(|_| late(35)));
         assert!((0..350).any(|_| !late(35)));
         assert!((0..350).all(|_| !late(35)));
+    }
+
+    /// File data for `secs` seconds over a link of `mbit` Mbit/s, the last ten seconds of which
+    /// count: the share of the link used, and how many ms longer than on the empty link anything
+    /// behind the data takes, on average and at worst. A message takes `rtt(ms, random)` ms there
+    /// and back besides its time on the link.
+    fn bulk(mbit: u64, secs: u32, rtt: impl Fn(u32, u32) -> u32) -> (f64, u32, u32) {
+        let t0 = Instant::now();
+        let mut b = Bulk::new(t0);
+        let mut acks: VecDeque<(Instant, u32, u64)> = VecDeque::new();
+        let (mut free, mut seed, mut arrived, mut total, mut worst) = (t0, 1u32, 0, 0, 0);
+        let (ticks, from) = (secs * 10_000, (secs - 10) * 10_000);
+        for i in 0..ticks {
+            let now = t0 + i * MS / 10;
+            while acks.front().is_some_and(|a| a.0 <= now) {
+                let (_, count, len) = acks.pop_front().unwrap();
+                b.taken(count, now);
+                arrived += if i >= from { len } else { 0 };
+            }
+            while b.clear() {
+                let len = b.chunk();
+                b.sent(len, now);
+                free = free.max(now) + Duration::from_nanos(len as u64 * 8000 / mbit);
+                seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                let due = free + rtt(i / 10, seed >> 16) * MS;
+                acks.push_back((acks.back().map_or(due, |a| a.0.max(due)), b.count, len as u64));
+            }
+            if i >= from {
+                let queue = free.saturating_duration_since(now).as_micros() as u64;
+                (total, worst) = (total + queue, worst.max(queue));
+            }
+        }
+        ((arrived * 8) as f64 / (mbit * 10_000_000) as f64, (total / 100_000_000) as u32, (worst / 1000) as u32)
+    }
+
+    #[test]
+    fn file_data_leaves_the_link_free_for_what_comes_behind() {
+        for ((mbit, rtt, jitter), least, wait, worst) in [
+            ((1, 60, 0), 0.95, 140, 270), // two messages, whatever they take
+            ((5, 30, 0), 0.95, 50, 80),
+            ((10, 30, 0), 0.95, 40, 70),
+            ((10, 30, 20), 0.9, 45, 110),
+            ((50, 20, 0), 0.95, 40, 50),
+            ((50, 20, 20), 0.95, 40, 80),
+            ((100, 100, 0), 0.95, 45, 110),
+            ((1000, 1, 0), 0.95, 40, 45),
+            ((1000, 3, 10), 0.95, 40, 60),
+        ] {
+            // However long the transfer: what is measured must not be the queue it makes itself.
+            for secs in [15, 120] {
+                let r = bulk(mbit, secs, |_, r| rtt + r % (jitter + 1));
+                assert!(r.0 > least && r.1 <= wait && r.2 <= worst, "{:?}, {secs} s: {r:?}", (mbit, rtt, jitter));
+            }
+        }
+    }
+
+    #[test]
+    fn file_data_uses_links_whose_times_vary() {
+        // More than `WAIT`, which looks like a queue.
+        for ((mbit, rtt, jitter), least) in [((10, 30, 40), 0.7), ((100, 5, 60), 0.4), ((100, 100, 40), 0.5)] {
+            let r = bulk(mbit, 30, |_, r| rtt + r % (jitter + 1));
+            assert!(r.0 > least && r.1 <= 45, "{:?}: {r:?}", (mbit, rtt, jitter));
+        }
+        // Nine of ten messages wait for a radio that sleeps: what the tenth takes is no measure.
+        let r = bulk(20, 30, |_, r| if r % 10 == 0 { 40 } else { 100 });
+        assert!(r.0 > 0.8 && r.1 <= 45, "{r:?}");
+    }
+
+    #[test]
+    fn a_longer_route_slows_file_data_only_for_a_moment() {
+        // From the 11th second on, the first of those that count.
+        for (mbit, rtt, more) in [(50, 20, 40), (100, 5, 40), (300, 5, 100)] {
+            let r = bulk(mbit, 20, |ms, _| if ms < 10_000 { rtt } else { rtt + more });
+            assert!(r.0 > 0.7 && r.1 <= 45, "{mbit} Mbit/s, {rtt} ms and {more} more: {r:?}");
+        }
+        // A shorter one leaves no queue behind for long either.
+        let r = bulk(50, 30, |ms, _| if ms < 10_000 { 120 } else { 20 });
+        assert!(r.0 > 0.95 && r.1 <= 45, "{r:?}");
+    }
+
+    #[test]
+    fn a_wrong_count_of_file_messages_changes_nothing() {
+        let t0 = Instant::now();
+        let mut b = Bulk::new(t0);
+        b.count = u32::MAX - 1;
+        b.taken(0, t0);
+        for _ in 0..2 {
+            assert!(b.clear());
+            b.sent(1000, t0);
+        }
+        // The first says nothing new, the others lie.
+        for count in [u32::MAX - 1, 1, 7, u32::MAX - 9] {
+            b.taken(count, t0 + 5 * MS);
+            assert_eq!((b.sent.len(), b.bytes, b.clear()), (2, 2000, false), "{count}");
+        }
+        b.taken(u32::MAX, t0 + 5 * MS);
+        assert_eq!((b.sent.len(), b.bytes, b.clear()), (1, 1000, true));
+        b.taken(0, t0 + 6 * MS);
+        assert_eq!((b.sent.len(), b.bytes), (0, 0));
     }
 }

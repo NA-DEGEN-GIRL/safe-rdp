@@ -16,7 +16,7 @@
 use crate::channel::{self, Deadline, RecordReader, RecordWriter};
 use crate::codec::{self, EncodedRect, Encoder};
 use crate::files::{self, Incoming, Outgoing};
-use crate::flow::Flow;
+use crate::flow::{Bulk, Flow, PLAIN_CHUNK};
 use crate::net::{self, PeerPolicy};
 use crate::platform::audio::AudioCapture;
 use crate::platform::capture::{self, Capturer, CursorTracker};
@@ -973,6 +973,10 @@ struct View {
 struct Shared {
     /// The frames on their way to the viewer.
     flow: Mutex<Flow>,
+    /// The file data on its way to a viewer that says how far it got with it, and the messages
+    /// of file data from that viewer dealt with (wraps around).
+    files: Option<Mutex<Bulk>>,
+    taken: AtomicU32,
     refresh: AtomicBool,
     /// When the latest input came.
     last_input: Mutex<Option<Instant>>,
@@ -983,9 +987,12 @@ struct Shared {
 }
 
 impl Shared {
-    fn new(view: View) -> Shared {
+    /// `hello`: the flags of the viewer's hello.
+    fn new(view: View, hello: u8) -> Shared {
         Shared {
             flow: Mutex::new(Flow::new(Instant::now())),
+            files: (hello & HELLO_FILE_FLOW != 0).then(|| Mutex::new(Bulk::new(Instant::now()))),
+            taken: AtomicU32::new(0),
             refresh: AtomicBool::new(false),
             last_input: Mutex::new(None),
             view: Mutex::new(view),
@@ -1004,6 +1011,13 @@ impl Shared {
     fn nap(&self, longest: Duration) {
         let r = self.bell.wait_timeout_while(lock(&self.woken), longest, |woken| !*woken);
         *r.unwrap_or_else(PoisonError::into_inner).0 = false;
+    }
+
+    /// Another message of file data from the viewer was dealt with, whatever came of it: what to
+    /// tell a viewer that wants to know.
+    fn data_done(&self) -> Option<ServerMsg<'static>> {
+        self.files.as_ref()?;
+        Some(ServerMsg::FileTaken(self.taken.fetch_add(1, Ordering::SeqCst).wrapping_add(1)))
     }
 
     /// Whether the viewer's user is using the host right now.
@@ -1111,7 +1125,7 @@ fn effective_downscale(area: Area, d: usize) -> usize {
 /// Capabilities announced in the hello.
 fn host_flags(opts: &HostOptions, audio_available: bool, privacy_available: bool) -> u32 {
     // What every session of this host does (viewers send instances only to hosts that say so).
-    let mut flags = F_INSTANCE | F_QUALITY_STATE;
+    let mut flags = F_INSTANCE | F_QUALITY_STATE | F_FILE_FLOW;
     if opts.clipboard {
         flags |= F_CLIPBOARD;
     }
@@ -1160,7 +1174,7 @@ fn run_session(host: &Arc<Host>, out: Arc<Out>, reader: RecordReader<TcpStream>,
         monitors,
         name: crate::platform::hostname(),
     })?;
-    let shared = Arc::new(Shared::new(View { area, downscale: d }));
+    let shared = Arc::new(Shared::new(View { area, downscale: d }, hello.flags));
     let (received_tx, received) = mpsc::sync_channel(RECEIVED_QUEUE);
     {
         let (ctl, shared) = (ctl.clone(), shared.clone());
@@ -1225,6 +1239,12 @@ fn receive(mut reader: RecordReader<TcpStream>, to_input: mpsc::SyncSender<Resul
         if let Ok(ClientMsg::Ack(id)) = m {
             lock(&shared.flow).acked(id, Instant::now());
             shared.wake();
+            continue;
+        }
+        if let Ok(ClientMsg::FileTaken(count)) = m {
+            if let Some(f) = &shared.files {
+                lock(f).taken(count, Instant::now());
+            }
             continue;
         }
         // Named here, not by the input thread, which takes its first messages only once audio
@@ -1369,7 +1389,7 @@ impl Input {
             ClientMsg::Refresh => self.shared.refresh.store(true, Ordering::SeqCst),
             ClientMsg::Ping(t) => self.reply(ServerMsg::Pong(t))?,
             // The receiving thread takes the acknowledgements and names the session (`receive`).
-            ClientMsg::Hello { .. } | ClientMsg::Ack(_) | ClientMsg::Instance(_) => {}
+            ClientMsg::Hello { .. } | ClientMsg::Ack(_) | ClientMsg::FileTaken(_) | ClientMsg::Instance(_) => {}
             ClientMsg::Set { key: key @ (SET_QUALITY | SET_DOWNSCALE | SET_MONITOR), value } => {
                 // Waits while `SETTINGS_QUEUE` changes are pending (the capture thread takes them
                 // within a tick), so a flood slows down its sender instead of growing the queue.
@@ -1467,9 +1487,10 @@ impl Input {
         if self.uploads.is_none() {
             // Data of an upload refused or given up before.
             if !matches!(m, ClientMsg::FileBegin { .. }) {
-                return Ok(());
+                let done = if matches!(m, ClientMsg::FileData { .. }) { self.shared.data_done() } else { None };
+                return done.map_or(Ok(()), |m| self.reply(m));
             }
-            self.uploads = Some(UploadThread::start(&self.host, &self.out, &self.ctl)?);
+            self.uploads = Some(UploadThread::start(&self.host, &self.out, &self.shared, &self.ctl)?);
         }
         // Waits while the disk is `UPLOAD_QUEUE` messages behind, and so slows down the viewer.
         let taken = self.uploads.as_ref().is_some_and(|u| u.queue.as_ref().is_some_and(|q| q.send(m).is_ok()));
@@ -1484,10 +1505,11 @@ impl Input {
         if self.pulling.swap(true, Ordering::SeqCst) {
             return self.notice("files are already being sent".into());
         }
-        let (out, ctl, busy, ids) = (self.out.clone(), self.ctl.clone(), self.pulling.clone(), self.pull_ids.clone());
+        let (out, shared, ctl) = (self.out.clone(), self.shared.clone(), self.ctl.clone());
+        let (busy, ids) = (self.pulling.clone(), self.pull_ids.clone());
         let copied = self.host.opts.copied_files;
         let spawned = std::thread::Builder::new().name("file-pull".into()).spawn(move || {
-            pull_files(copied, &ids, &out, &ctl);
+            pull_files(copied, &ids, &out, &shared, &ctl);
             busy.store(false, Ordering::SeqCst);
         });
         if let Err(e) = spawned {
@@ -1506,14 +1528,19 @@ struct UploadThread {
 }
 
 impl UploadThread {
-    fn start(host: &Arc<Host>, out: &Arc<Out>, ctl: &Arc<SessionCtl>) -> Result<UploadThread> {
+    fn start(host: &Arc<Host>, out: &Arc<Out>, shared: &Arc<Shared>, ctl: &Arc<SessionCtl>) -> Result<UploadThread> {
         let (queue, messages) = mpsc::sync_channel(UPLOAD_QUEUE);
-        let (host, out, ctl) = (host.clone(), out.clone(), ctl.clone());
+        let (host, out, shared, ctl) = (host.clone(), out.clone(), shared.clone(), ctl.clone());
         let thread = std::thread::Builder::new().name("uploads".into()).spawn(move || {
             let mut uploads = Uploads { host, out, uploads: HashMap::new(), dir: None, refusals: LogBudget(SESSION_LOG_LINES) };
             for m in messages {
+                let data = matches!(m, ClientMsg::FileData { .. });
                 // What a session that ended left behind is not worth saving.
-                if ctl.stopped() || uploads.handle(m).is_err() {
+                let mut r = if ctl.stopped() { Err(channel::CLOSED.into()) } else { uploads.handle(m) };
+                if data && let Some(done) = shared.data_done() {
+                    r = r.and_then(|()| uploads.out.send(&done));
+                }
+                if r.is_err() {
                     ctl.kick();
                     return;
                 }
@@ -1707,7 +1734,7 @@ impl FileUser {
 
 /// Sends the files copied on the host, each opened as the user the host's session belongs to
 /// (`FileUser`: the host may be SYSTEM).
-fn pull_files(copied: fn() -> Vec<PathBuf>, ids: &AtomicU32, out: &Out, ctl: &SessionCtl) {
+fn pull_files(copied: fn() -> Vec<PathBuf>, ids: &AtomicU32, out: &Out, shared: &Shared, ctl: &SessionCtl) {
     let user = match FileUser::get() {
         Ok(u) => u,
         Err(e) => {
@@ -1725,17 +1752,17 @@ fn pull_files(copied: fn() -> Vec<PathBuf>, ids: &AtomicU32, out: &Out, ctl: &Se
         return;
     }
     let first_id = ids.fetch_add(paths.len() as u32, Ordering::SeqCst);
-    send_files(&paths, first_id, &user, out, ctl);
+    send_files(&paths, first_id, &user, out, shared, ctl);
 }
 
 /// Sends `paths` one after another as `S_FILE_BEGIN` / `S_FILE_DATA`... / `S_FILE_END`.
-fn send_files(paths: &[PathBuf], first_id: u32, user: &FileUser, out: &Out, ctl: &SessionCtl) {
+fn send_files(paths: &[PathBuf], first_id: u32, user: &FileUser, out: &Out, shared: &Shared, ctl: &SessionCtl) {
     let mut buf = Vec::new();
     for (i, path) in paths.iter().enumerate() {
         if ctl.stopped() {
             return;
         }
-        if let Err(e) = send_file(path, first_id.wrapping_add(i as u32), user, out, ctl, &mut buf) {
+        if let Err(e) = send_file(path, first_id.wrapping_add(i as u32), user, out, shared, ctl, &mut buf) {
             if ctl.stopped() {
                 return;
             }
@@ -1750,7 +1777,7 @@ fn send_files(paths: &[PathBuf], first_id: u32, user: &FileUser, out: &Out, ctl:
     }
 }
 
-fn send_file(path: &Path, id: u32, user: &FileUser, out: &Out, ctl: &SessionCtl, buf: &mut Vec<u8>) -> Result<()> {
+fn send_file(path: &Path, id: u32, user: &FileUser, out: &Out, shared: &Shared, ctl: &SessionCtl, buf: &mut Vec<u8>) -> Result<()> {
     // Opened as the user; reading through the open handle needs no further rights.
     let mut file = user.act(|| -> Result<Outgoing> {
         let file = Outgoing::open(path, id)?;
@@ -1774,10 +1801,20 @@ fn send_file(path: &Path, id: u32, user: &FileUser, out: &Out, ctl: &SessionCtl,
                 return Err(e);
             }
         }
-        if ctl.stopped() {
-            bail!("{}", channel::CLOSED);
+        let chunk = shared.files.as_ref().map_or(PLAIN_CHUNK, |f| lock(f).chunk());
+        for data in buf.chunks(chunk) {
+            // Input and pictures would wait behind more of it than the link takes at once.
+            while !ctl.stopped() && shared.files.as_ref().is_some_and(|f| !lock(f).clear()) {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            if ctl.stopped() {
+                bail!("{}", channel::CLOSED);
+            }
+            if let Some(f) = &shared.files {
+                lock(f).sent(data.len(), Instant::now());
+            }
+            out.send_bulk(&ServerMsg::FileData { id, data })?;
         }
-        out.send_bulk(&ServerMsg::FileData { id, data: buf })?;
     }
     out.send_bulk(&ServerMsg::FileEnd { id, sha256: file.finish() })
 }
@@ -2263,7 +2300,7 @@ mod tests {
 
     #[test]
     fn a_nap_ends_with_a_wake_even_one_that_came_first() {
-        let shared = Arc::new(Shared::new(View { area: Area { left: 0, top: 0, width: 1, height: 1 }, downscale: 1 }));
+        let shared = Arc::new(Shared::new(View { area: Area { left: 0, top: 0, width: 1, height: 1 }, downscale: 1 }, 0));
         let long = Duration::from_secs(20);
         let t = Instant::now();
         shared.nap(Duration::from_millis(30));
@@ -2507,7 +2544,7 @@ mod tests {
     #[test]
     fn capability_flags() {
         // Announced by every host of this version, whatever its options.
-        let always = F_INSTANCE | F_QUALITY_STATE;
+        let always = F_INSTANCE | F_QUALITY_STATE | F_FILE_FLOW;
         let base = HostOptions { clipboard: true, ..HostOptions::default() };
         assert_eq!(host_flags(&base, true, true), always | F_TEXT | F_CLIPBOARD | F_AUDIO | F_FILES | F_PRIVACY);
         assert_eq!(host_flags(&base, false, false), always | F_TEXT | F_CLIPBOARD | F_FILES);
@@ -2965,7 +3002,7 @@ mod tests {
         let (to_input, received) = mpsc::sync_channel(RECEIVED_QUEUE);
         let receiver = {
             let (ctl, reader) = (ctl.clone(), RecordReader::new(hs, hk.recv));
-            let shared = Shared::new(View { area: Area { left: 0, top: 0, width: 1, height: 1 }, downscale: 1 });
+            let shared = Shared::new(View { area: Area { left: 0, top: 0, width: 1, height: 1 }, downscale: 1 }, 0);
             std::thread::spawn(move || receive(reader, to_input, &ctl, &shared))
         };
         // The input thread is still switching audio and privacy mode on: nothing takes the
@@ -3038,7 +3075,7 @@ mod tests {
         let (to_input, received) = mpsc::sync_channel(RECEIVED_QUEUE);
         let receiver = {
             let (ctl, reader) = (ctl.clone(), RecordReader::new(hs, hk.recv));
-            let shared = Shared::new(View { area: Area { left: 0, top: 0, width: 1, height: 1 }, downscale: 1 });
+            let shared = Shared::new(View { area: Area { left: 0, top: 0, width: 1, height: 1 }, downscale: 1 }, 0);
             std::thread::spawn(move || receive(reader, to_input, &ctl, &shared))
         };
         // Frames the viewer has not read yet; it pings all the while, as the GUI viewer does.
@@ -3119,7 +3156,7 @@ mod tests {
         let (to_input, received) = mpsc::sync_channel(RECEIVED_QUEUE);
         let receiver = {
             let (ctl, reader) = (ctl.clone(), RecordReader::new(hs, hk.recv));
-            let shared = Shared::new(View { area: Area { left: 0, top: 0, width: 1, height: 1 }, downscale: 1 });
+            let shared = Shared::new(View { area: Area { left: 0, top: 0, width: 1, height: 1 }, downscale: 1 }, 0);
             std::thread::spawn(move || receive(reader, to_input, &ctl, &shared))
         };
         // The viewer sends once, then goes silent (frozen, or a link that went quiet): the
@@ -3180,7 +3217,8 @@ mod tests {
         // the thread sending the file ends the session.
         let t = Instant::now();
         assert!(out.send(&ServerMsg::Ping).is_err() && out.send_bulk(&ServerMsg::Ping).is_err());
-        send_files(std::slice::from_ref(&path), 1, &FileUser::get().unwrap(), &out, &ctl);
+        let shared = Shared::new(View { area: Area { left: 0, top: 0, width: 1, height: 1 }, downscale: 1 }, HELLO_FILE_FLOW);
+        send_files(std::slice::from_ref(&path), 1, &FileUser::get().unwrap(), &out, &shared, &ctl);
         assert!(ctl.stopped());
         assert!(!out.farewell(&hs, "another viewer connected to this host"));
         assert!(t.elapsed() < timeout / 2, "waited {:?}", t.elapsed());
@@ -3665,9 +3703,10 @@ mod session_tests {
         c.send(ClientMsg::FileEnd { id: 8, sha256: [0; 32] });
         let (ok, msg) = c.upload_result(8);
         assert!(!ok && msg.contains("checksum"), "{msg}");
-        // Stray data for unknown uploads is ignored without a reply.
+        // Stray data for unknown uploads is ignored without a reply, but counted as all data is.
         c.send(ClientMsg::FileData { id: 99, data: vec![1] });
         c.send(ClientMsg::FileEnd { id: 99, sha256: [0; 32] });
+        c.wait("the file data taken", |m| matches!(m, ServerMsg::FileTaken(5)).then_some(()));
         c.ping(2);
         assert_eq!(entries(&dir), [name]);
 
@@ -3825,7 +3864,20 @@ mod session_tests {
         let mut current: Option<Incoming> = None;
         let mut received = Vec::new();
         let mut notices = Vec::new();
+        let mut taken = 0;
         while received.len() < 2 {
+            if taken == 2 {
+                // Two messages of file data are on their way at most until the viewer takes one.
+                c.send(ClientMsg::Ping(77));
+                c.wait("a pong before more file data", |m| match m {
+                    ServerMsg::Pong(77) => Some(()),
+                    ServerMsg::FileData { .. } => panic!("more file data"),
+                    _ => None,
+                });
+            }
+            if taken >= 2 {
+                c.send(ClientMsg::FileTaken(taken));
+            }
             let done = c.wait("pulled files", |m| match m {
                 ServerMsg::FileBegin { id, size, name } => {
                     assert!(current.is_none());
@@ -3836,6 +3888,7 @@ mod session_tests {
                     let inc = current.as_mut().unwrap();
                     assert_eq!(inc.id, *id);
                     inc.write(data).unwrap();
+                    taken += 1;
                     Some(None)
                 }
                 ServerMsg::FileEnd { id, sha256 } => {

@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-/// Chunk size used when sending (well below `proto::MAX_FILE_CHUNK`, so frames interleave).
+/// Bytes read at a time when sending (how many go into one message is up to `flow::Bulk`).
 pub const SEND_CHUNK: usize = 256 * 1024;
 /// Partial files are `.srdp-<16 hex digits>.part`, independent of the peer's name and id.
 const PART_PREFIX: &str = ".srdp-";

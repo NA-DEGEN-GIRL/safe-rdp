@@ -168,9 +168,9 @@ struct Sender {
 }
 
 impl Sender {
-    /// Starts the writer thread.
-    fn start(mut w: crate::channel::RecordWriter<std::net::TcpStream>) -> Sender {
-        let s = Sender { queue: Arc::default(), failed: Arc::default() };
+    /// Starts the writer thread for a host that announced `flags`.
+    fn start(mut w: crate::channel::RecordWriter<std::net::TcpStream>, flags: u32) -> Sender {
+        let s = Sender { queue: Arc::new(OutQueue::new(flags)), failed: Arc::default() };
         let t = s.clone();
         std::thread::spawn(move || {
             let mut b = Vec::new();
@@ -232,7 +232,7 @@ impl Sender {
                 }
                 loop {
                     match out.next_chunk(&mut buf) {
-                        Ok(true) if s.queue.send_bulk(ClientMsg::FileData { id, data: buf.clone() }) => {}
+                        Ok(true) if s.queue.send_data(id, &buf) => {}
                         Ok(true) => return,
                         Ok(false) => break,
                         Err(e) => return s.fail(e),
@@ -290,7 +290,7 @@ pub fn run(target: &str, o: ProbeOptions, psk: Secret<32>) -> Result<()> {
     // and keeps the reader going. A host whose sends to the probe wait (its writer is shared)
     // stops reading too, until an upload's result has gone out: uploads sent from the main loop
     // would then wait for the main loop to read, and the host for the uploads to stop.
-    let sender = Sender::start(conn.writer);
+    let sender = Sender::start(conn.writer, conn.flags);
     let _stop = StopSending(sender.queue.clone());
     let uploads = o.uploads.iter().enumerate().map(|(i, path)| Outgoing::open(std::path::Path::new(path), 1000 + i as u32));
     let uploads = uploads.collect::<Result<Vec<_>>>()?;
@@ -402,6 +402,7 @@ pub fn run(target: &str, o: ProbeOptions, psk: Secret<32>) -> Result<()> {
                 }
             }
             ServerMsg::Audio { .. } => audio_packets += 1,
+            ServerMsg::FileTaken(count) => sender.queue.taken(count),
             ServerMsg::FileResult { id, ok, message } => {
                 let message = printable(&message);
                 println!("upload {id}:  {} {message}", if ok { "ok" } else { "FAILED" });
@@ -419,6 +420,7 @@ pub fn run(target: &str, o: ProbeOptions, psk: Secret<32>) -> Result<()> {
             ServerMsg::FileData { id, data } => match download.as_mut() {
                 Some(d) if d.id == id => {
                     d.write(data)?;
+                    sender.queue.data_done();
                     // A download that keeps arriving is waited for, however long it takes.
                     results_due = results_due.max(Instant::now() + Duration::from_secs(10));
                 }

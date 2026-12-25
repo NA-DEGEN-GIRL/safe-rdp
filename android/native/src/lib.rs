@@ -49,6 +49,10 @@ mod proto;
 #[path = "../../../src/viewer.rs"]
 mod viewer;
 #[cfg(target_os = "android")]
+#[path = "../../../src/flow.rs"]
+#[allow(dead_code)] // the host's part of it
+mod flow;
+#[cfg(target_os = "android")]
 #[path = "../../../src/files.rs"]
 #[allow(dead_code)] // the desktop's folders and the host's reserve
 mod files;

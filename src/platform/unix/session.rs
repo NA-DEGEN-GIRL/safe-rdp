@@ -528,6 +528,11 @@ pub(crate) fn net_loop(
             }
             ServerMsg::FileData { id, data } => {
                 downloads.data(shared, id, data);
+                out.data_done();
+                None
+            }
+            ServerMsg::FileTaken(count) => {
+                out.taken(count);
                 None
             }
             ServerMsg::FileEnd { id, sha256 } => {
@@ -635,10 +640,8 @@ pub(crate) fn send_file(shared: &Shared, out: &OutQueue, path: &Path, id: u32) -
     let mut buf = Vec::new();
     let r = (|| -> Result<bool> {
         while f.next_chunk(&mut buf)? {
-            for part in buf.chunks(core::FILE_MSG_CHUNK) {
-                if !out.send_bulk(ClientMsg::FileData { id, data: part.to_vec() }) {
-                    return Ok(false);
-                }
+            if !out.send_data(id, &buf) {
+                return Ok(false);
             }
             let p = format!("sending {name} ({} %)", core::percent(f.sent(), size));
             shared.notes(|n| n.progress = Some(p));
@@ -664,7 +667,7 @@ pub(crate) fn send_file(shared: &Shared, out: &OutQueue, path: &Path, id: u32) -
 /// One connection, until it ends: how and why.
 pub(crate) fn connection(shared: &Shared, conn: Connection, clip: Option<&Clipboard>) -> (EndKind, String) {
     let Connection { stream, pulse, mut reader, mut writer, flags, monitors, .. } = conn;
-    let out = Arc::new(OutQueue::default());
+    let out = Arc::new(OutQueue::new(flags));
     let installed = match stream.try_clone() {
         Ok(s) => shared.install(Link { out: out.clone(), stream: Some(s) }, flags, monitors.len()),
         Err(e) => return (EndKind::Network, e.to_string()),
