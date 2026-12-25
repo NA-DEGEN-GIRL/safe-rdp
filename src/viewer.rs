@@ -318,9 +318,10 @@ impl OutQueue {
     /// mouse move still waiting at the end of the queue, so a slow link does not replay a
     /// backlog of stale positions, and an ack replaces any waiting ack. A clipboard text
     /// replaces a waiting one in its place (`waiting_text`), so copying again and again over a
-    /// slow link sends only the latest. With `CONTROL_DEPTH` messages or `CONTROL_BYTES` of
-    /// text waiting the queue closes as `stalled`: the caller should end the session. (One
-    /// message is always taken while nothing waits.)
+    /// slow link sends only the latest. Typed text joins text waiting at the end of the queue:
+    /// a program types faster than a message per character leaves. With `CONTROL_DEPTH`
+    /// messages or `CONTROL_BYTES` of text waiting the queue closes as `stalled`: the caller
+    /// should end the session. (One message is always taken while nothing waits.)
     pub fn send(&self, m: ClientMsg) -> bool {
         let mut s = lock(&self.state);
         if s.closed {
@@ -330,6 +331,10 @@ impl OutQueue {
         match (s.control.back_mut(), &m) {
             (_, &ClientMsg::Ack(id)) => s.ack = Some(id),
             (Some(last @ ClientMsg::MouseMove { .. }), ClientMsg::MouseMove { .. }) => *last = m,
+            (Some(ClientMsg::Text(last)), ClientMsg::Text(t)) if last.len() + t.len() <= MAX_TEXT => {
+                last.push_str(t);
+                s.control_bytes += t.len();
+            }
             _ => {
                 let freed = replaces.map_or(0, |i| held_bytes(&s.control[i]));
                 let bytes = s.control_bytes - freed + held_bytes(&m);
@@ -1306,6 +1311,26 @@ mod tests {
         let q = OutQueue::default();
         q.close();
         assert!(!q.send(key(0)) && !q.stalled());
+    }
+
+    #[test]
+    fn typed_text_that_waits_travels_together() {
+        let q = OutQueue::default();
+        let text = |s: &str| ClientMsg::Text(s.into());
+        let enter = || ClientMsg::Key { vk: 13, scan: 0x1c, flags: 0 };
+        for m in [text("h"), text("가"), text("😀"), enter(), text("x")] {
+            assert!(q.send(m));
+        }
+        let next = || q.next(Duration::ZERO);
+        assert_eq!([next(), next(), next()], [Next::Msg(text("h가😀")), Next::Msg(enter()), Next::Msg(text("x"))]);
+        // No message grows beyond what a host takes in one.
+        for _ in 0..MAX_TEXT / 3 + 1 {
+            assert!(q.send(text("가")));
+        }
+        assert_eq!(lock(&q.state).control_bytes, MAX_TEXT / 3 * 3 + 3);
+        assert_eq!([next(), next()], [Next::Msg(text(&"가".repeat(MAX_TEXT / 3))), Next::Msg(text("가"))]);
+        assert_eq!(next(), Next::Idle);
+        assert_eq!(lock(&q.state).control_bytes, 0);
     }
 
     #[test]

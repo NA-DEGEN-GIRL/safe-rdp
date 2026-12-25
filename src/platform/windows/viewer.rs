@@ -303,6 +303,8 @@ struct Session {
     picture: AtomicBool,
     /// The host said that it cannot show its screen (`SCREEN_BLOCKED`), and no picture came since.
     blocked: AtomicBool,
+    /// The user was told that this host does not type text (`type_unit`).
+    untyped: AtomicBool,
     /// Play incoming audio.
     sound: AtomicBool,
     pull: Mutex<Pull>,
@@ -802,6 +804,9 @@ fn writer_loop(s: &Session, mut w: RecordWriter<TcpStream>) {
                     let r = w.send(&buf);
                     // Keystrokes, clipboard text and file data: do not leave plaintext around.
                     crate::util::wipe(&mut buf);
+                    if let ClientMsg::Text(t) = m {
+                        crate::util::wipe(&mut t.into_bytes());
+                    }
                     r?;
                 }
             }
@@ -1142,6 +1147,7 @@ impl Ui {
             last_notice_ms: AtomicU64::new(UNSET),
             picture: AtomicBool::new(false),
             blocked: AtomicBool::new(false),
+            untyped: AtomicBool::new(false),
             sound: AtomicBool::new(self.prefs.audio && flags & F_AUDIO != 0),
             pull: Mutex::new(Pull::default()),
             clipboard: Mutex::new(None),
@@ -2680,9 +2686,6 @@ const LOCAL_TAG: usize = 0x5352_4450;
 /// Key events the hook remembers, so the window can tell which messages it handled already.
 const HOOK_SEEN: usize = 32;
 
-/// Unicode text typed in the viewer: 1 once some was kept from the host, 2 once that is logged.
-static UNICODE_TEXT: AtomicU8 = AtomicU8::new(0);
-
 fn release_all(app: &App) {
     app.mods.store(0, Ordering::SeqCst);
     lock(&app.swallowed).clear();
@@ -2719,11 +2722,8 @@ fn on_key(app: &App, vk: u16, scan: u16, extended: bool, up: bool, hooked: bool)
         return false;
     }
     if vk == VK_PACKET {
-        // Text a program types as Unicode characters (auto-type, emoji panel): the scancode
-        // field holds a character, not a key position, and the host can only press keys. It
-        // stays here rather than pressing unrelated keys there.
-        let _ = UNICODE_TEXT.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst);
-        return false;
+        // (A window message has no room for the character.)
+        return hooked && type_unit(app, scan, up);
     }
     // Not a key of the keyboard (AltGr's Left Ctrl): the host's own layout decides what AltGr
     // does, and as Ctrl here it would turn AltGr+Enter and AltGr+End into the hotkeys.
@@ -2820,6 +2820,62 @@ fn on_key(app: &App, vk: u16, scan: u16, extended: bool, up: bool, hooked: bool)
     s.send(ClientMsg::Key { vk, scan, flags });
     // A shared modifier goes on to the local system as well.
     !shared
+}
+
+/// Text that a program types as characters (auto-type, say) comes as `VK_PACKET`: one UTF-16
+/// unit after the other where a key has its scancode, each pressed and released. The host types
+/// it as text, whatever its keyboard layout (`F_TEXT`); as a scancode it would press an unrelated
+/// key there. True if the host gets it, and this PC is not to.
+fn type_unit(app: &App, unit: u16, up: bool) -> bool {
+    thread_local! {
+        /// The first half of a character that takes two units.
+        static HIGH: Cell<u16> = const { Cell::new(0) };
+    }
+    let Some(s) = app.input() else { return false };
+    if s.flags & F_TEXT == 0 {
+        if !s.untyped.swap(true, Ordering::SeqCst) {
+            s.toast(Tone::Warning, tr(Txt::TextNotTyped).to_string(), tr(Txt::TextNotTypedHint).to_string(), None);
+        }
+        return false;
+    }
+    if up {
+        return true;
+    }
+    let (typed, high) = join_unit(HIGH.get(), unit);
+    HIGH.set(high);
+    let Some(c) = typed else { return true };
+    if let Some((vk, scan)) = control_key(c) {
+        for flags in [0, KEY_UP] {
+            s.send(ClientMsg::Key { vk, scan, flags });
+        }
+    } else if !c.is_control() {
+        // With room for what joins it in the queue, so that no copies of it are left behind.
+        let mut text = String::with_capacity(MAX_TEXT);
+        text.push(c);
+        s.send(ClientMsg::Text(text));
+    }
+    true
+}
+
+/// The character that `unit` completes after `high` (the first half of one, or 0), and what to
+/// keep for the next unit.
+fn join_unit(high: u16, unit: u16) -> (Option<char>, u16) {
+    let c = match unit {
+        0xd800..=0xdbff => return (None, unit),
+        0xdc00..=0xdfff if high != 0 => 0x10000 + ((high as u32 - 0xd800) << 10) + (unit as u32 - 0xdc00),
+        _ => unit as u32,
+    };
+    (char::from_u32(c), 0)
+}
+
+/// The key (and its scancode) that types a control character, which the host leaves out of text.
+fn control_key(c: char) -> Option<(u16, u16)> {
+    match c {
+        '\r' | '\n' => Some((VK_RETURN, 0x1c)),
+        '\t' => Some((VK_TAB, 0x0f)),
+        '\u{8}' => Some((VK_BACK, 0x0e)),
+        _ => None,
+    }
 }
 
 /// What a Ctrl+Alt chord with `vk` does here rather than on the host.
@@ -3102,13 +3158,15 @@ fn unhook_keyboard(app: &App) {
     }
 }
 
+/// Whether the keyboard's keys all pass the hook, before an input method of this PC sees them.
+fn hook_works(app: &App) -> bool {
+    app.hook_active.load(Ordering::SeqCst) && with_hook(|h| !h.missed) == Some(true)
+}
+
 /// From the timer: installs the hook afresh once it missed a key (`KeyHook::due`).
 fn rehook(app: &App) {
     if with_hook(KeyHook::due) == Some(true) {
         hook_keyboard(app);
-    }
-    if UNICODE_TEXT.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
-        log!("note: text typed as Unicode characters (auto-type, emoji panel) is not sent to the host");
     }
 }
 
@@ -3366,6 +3424,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
+            // Text that an input method enters by itself (the emoji panel, dictation), a unit at a
+            // time. (Text it composes from keys is not wanted: the host has the keys.)
+            WM_IME_CHAR if hook_works(app) && type_unit(app, wp as u16, false) => 0,
             WM_SYSCHAR | WM_SYSCOMMAND if msg == WM_SYSCHAR || (wp & 0xfff0) as u32 == SC_KEYMENU => 0,
             WM_DPICHANGED => {
                 let r = &*(lp as *const RECT);
@@ -3505,6 +3566,7 @@ mod tests {
             last_notice_ms: AtomicU64::new(UNSET),
             picture: AtomicBool::new(false),
             blocked: AtomicBool::new(false),
+            untyped: AtomicBool::new(false),
             sound: AtomicBool::new(false),
             pull: Mutex::new(Pull::default()),
             clipboard: Mutex::new(None),
@@ -3552,7 +3614,13 @@ mod tests {
     fn end_reasons_are_worded_for_people() {
         assert_eq!(reason_text(EndKind::Closed, crate::channel::CLOSED), tr(Txt::HostClosed));
         assert_eq!(reason_text(EndKind::Network, "connection timed out"), tr(Txt::NoAnswer));
-        assert_eq!(reason_text(EndKind::Network, "os error 10054"), "os error 10054");
+        assert_eq!(reason_text(EndKind::Network, core::SILENT), tr(Txt::NoAnswer));
+        assert_eq!(reason_text(EndKind::Network, "reset (os error 10054)"), tr(Txt::LinkBroke));
+        assert_eq!(reason_text(EndKind::Network, core::STALLED), core::STALLED);
+        // An attempt that failed for a known reason is told without the system's words.
+        let refused = attempt_error("desk", "cannot connect to 127.0.0.1:47300: refused (os error 10061)");
+        assert!(refused.contains("desk") && !refused.contains("10061") && !refused.contains('\n'), "{refused}");
+        assert_eq!(attempt_error("desk", "cannot connect to 127.0.0.1:47300: odd"), "odd");
         assert_eq!(short_error("cannot connect to 127.0.0.1:47300: refused (os error 10061)"), "refused (os error 10061)");
         assert_eq!(short_error("cannot resolve x: no such host"), "cannot resolve x: no such host");
     }
@@ -4137,6 +4205,25 @@ mod tests {
         }
         assert_eq!(sided_vk(b'A' as u16, 0x1e, false), b'A' as u16);
         assert!(!is_modifier(VK_TAB) && !is_modifier(VK_MASK));
+    }
+
+    #[test]
+    fn typed_units_make_characters() {
+        let typed = |units: &[u16]| {
+            let mut high = 0;
+            let of = |u: &u16| {
+                let (c, h) = join_unit(high, *u);
+                high = h;
+                c
+            };
+            units.iter().filter_map(of).collect::<String>()
+        };
+        let s = "Ab 가\r😀𝄞!";
+        assert_eq!(typed(&s.encode_utf16().collect::<Vec<_>>()), s);
+        // Halves without their other half type nothing, and take nothing with them.
+        assert_eq!(typed(&[0xd83d, 0x41, 0xde00, 0x42, 0xd83d, 0xd83d, 0xde00]), "AB😀");
+        assert_eq!(control_key('\n'), Some((VK_RETURN, 0x1c)));
+        assert_eq!((control_key('a'), control_key('\u{1b}')), (None, None));
     }
 
     #[test]

@@ -188,6 +188,9 @@ texts! {
     ChooseFiles => "Send files to {}", "{}(으)로 보낼 파일";
     AllFiles => "All files", "모든 파일";
     TooManyFiles => "Too many files were selected at once.", "한 번에 너무 많은 파일을 선택했습니다.";
+    TextNotTyped => "This host cannot take text typed by a program", "이 호스트에는 프로그램이 입력한 텍스트를 보낼 수 없습니다";
+    TextNotTypedHint => "An auto-type tool or an input method sent characters instead of keys. The host needs a newer version of safe-rdp to type them.",
+        "자동 입력 프로그램이나 입력기가 키 대신 문자를 보냈습니다. 호스트의 safe-rdp를 새 버전으로 바꾸면 입력할 수 있습니다.";
     SasDisabled => "Ctrl+Alt+Del forwarding is not enabled on this host.", "이 호스트에서는 Ctrl+Alt+Del 전달이 켜져 있지 않습니다.";
     // Why a connection failed, and on a second line what to do about it (`advice`).
     FailOffline => "{} is offline.\nTurn it on or wake it up, and check that Tailscale is connected there.",
