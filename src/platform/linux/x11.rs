@@ -1816,11 +1816,15 @@ impl Conn {
         self.send(Req::new(xfixes.opcode, 3).u32(root).u32(1)).map(|_| ())
     }
 
-    /// The name atom of the current cursor (0 if unnamed), via GetCursorImageAndName.
-    pub fn cursor_name(&mut self, xfixes: Ext) -> Result<u32> {
+    /// The name atom of the current cursor (0 if unnamed), and whether there is anything to see
+    /// of it, via GetCursorImageAndName.
+    pub fn cursor(&mut self, xfixes: Ext) -> Result<(u32, bool)> {
         let seq = self.send(Req::new(xfixes.opcode, 25))?;
         let r = self.reply(seq)?;
-        Ok(le32(&r, 24))
+        // The image comes before the name: ARGB, one byte in four its opacity.
+        let pixels = le16(&r, 12) as usize * le16(&r, 14) as usize;
+        let seen = r[32..].as_chunks::<4>().0.iter().take(pixels).any(|p| p[3] != 0);
+        Ok((le32(&r, 24), seen))
     }
 
     /// Has the server note where `window` and the windows on it are drawn on, all of it to

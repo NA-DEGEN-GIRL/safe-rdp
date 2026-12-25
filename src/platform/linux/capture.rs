@@ -476,7 +476,7 @@ impl CursorState {
         let mut conn = Conn::connect(target)?;
         let xfixes = conn.xfixes()?.ok_or("the X server lacks XFIXES")?;
         conn.select_cursor_input(xfixes)?;
-        let name = conn.cursor_name(xfixes)?;
+        let name = conn.cursor(xfixes)?.0;
         let mut s = CursorState { conn, xfixes, current: Cursor::Arrow, names: Vec::new() };
         s.current = s.shape(name)?;
         Ok(s)
@@ -484,7 +484,10 @@ impl CursorState {
 
     fn shape(&mut self, atom: u32) -> Result<Cursor> {
         if atom == 0 {
-            return Ok(Cursor::Arrow);
+            // Programs hide the cursor by one without a name that shows nothing (a terminal
+            // while one types, a video player).
+            let (name, seen) = self.conn.cursor(self.xfixes)?;
+            return Ok(if name == 0 && !seen { Cursor::Hidden } else { Cursor::Arrow });
         }
         if let Some(&(_, c)) = self.names.iter().find(|(a, _)| *a == atom) {
             return Ok(c);
@@ -792,6 +795,13 @@ mod tests {
         };
         inj.handle(&crate::proto::ClientMsg::MouseMove { x: 150, y: 100 });
         wait_for(Cursor::IBeam);
+        // Of those without a name, the ones that show nothing hide the cursor.
+        let (own, blank) = (c.create_glyph_cursor(font, 88).unwrap(), c.create_blank_cursor(win).unwrap());
+        for (cursor, want) in [(blank, Cursor::Hidden), (own, Cursor::Arrow), (blank, Cursor::Hidden), (cursor, Cursor::IBeam)] {
+            c.change_window_attributes(win, x11::CW_CURSOR, &[cursor]).unwrap();
+            c.sync().unwrap();
+            wait_for(want);
+        }
         inj.handle(&crate::proto::ClientMsg::MouseMove { x: 20, y: 100 });
         wait_for(Cursor::Arrow);
     }

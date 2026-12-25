@@ -700,15 +700,25 @@ impl Ui {
         self.send(ClientMsg::Set { key, value });
     }
 
+    /// In full screen, says how to leave it: nothing on the screen does.
+    fn tell_way_back(&self) {
+        if self.view.fullscreen {
+            self.shared.toast("Ctrl+Alt+Enter leaves full screen".into());
+        }
+    }
+
     fn hotkey(&mut self, h: Hotkey) -> Result<()> {
         let (flags, shared) = (self.shared.flags(), self.shared.clone());
         let toast = |t: String| shared.toast(t);
         match h {
-            Hotkey::FullScreen => return self.view.toggle_fullscreen(),
+            Hotkey::FullScreen => {
+                self.view.toggle_fullscreen()?;
+                self.tell_way_back();
+            }
             // Meant for another window, like the keys typed there.
             _ if self.typed_elsewhere() => {}
             Hotkey::Sas if flags & F_SAS != 0 && !self.view_only() => self.send(ClientMsg::Sas),
-            Hotkey::Sas => log!("Ctrl+Alt+Del forwarding is not enabled on the host"),
+            Hotkey::Sas => toast("Ctrl+Alt+Del forwarding is not enabled on the host".into()),
             // Only for a monitor the host has (`local_hotkey`).
             Hotkey::Monitor(m) => {
                 toast(format!("showing {}", monitor_name(m)));
@@ -1093,7 +1103,12 @@ impl Ui {
         }
         self.view.present(shared)?;
         if shared.cursor_changed.swap(false, Ordering::SeqCst) {
-            self.view.set_cursor(Cursor::from_u8(shared.cursor.load(Ordering::SeqCst)))?;
+            let mut c = Cursor::from_u8(shared.cursor.load(Ordering::SeqCst));
+            // Who only watches could not bring a hidden pointer back by moving it.
+            if c == Cursor::Hidden && self.view_only() {
+                c = Cursor::Arrow;
+            }
+            self.view.set_cursor(c)?;
         }
         let note = shared.notes.lock().unwrap().current(Instant::now()).map(str::to_string);
         if note != self.view.note {
@@ -1212,6 +1227,7 @@ pub fn run(target: &str, mut opts: ViewerOptions, psk: Secret<32>) -> Result<()>
 
     let ui = View::create(conn, &title, w, h, fullscreen).and_then(|view| Ui::new(view, shared.clone(), view_only));
     let r = ui.and_then(|mut ui| {
+        ui.tell_way_back();
         let r = ui.run(&shared, &wake);
         if let Some(reason) = ui.closed.take() {
             shared.close(reason);
@@ -1557,6 +1573,22 @@ mod tests {
         assert!(got.contains(&ClientMsg::FilePull), "{got:?}");
         assert!(!got.iter().any(|m| matches!(m, ClientMsg::Key { scan: 0x19, .. })), "{got:?}");
         assert!(shared.pull.lock().unwrap().begin(shared.ms()).is_some(), "files are taken now");
+        // Ctrl+Alt+End is refused by a host that does not take it, which is told.
+        ui.hotkey(Hotkey::Sas).unwrap();
+        assert!(drain_messages(&rx).is_empty());
+        assert!(shared.notes.lock().unwrap().current(Instant::now()).is_some_and(|t| t.starts_with("Ctrl+Alt+Del forwarding is not")));
+        shared.notes(|n| n.toast = Some(("asking the host".into(), Instant::now() + TOAST)));
+
+        // A pointer hidden on the host is hidden here, but not from someone who only watches.
+        let hidden = |ui: &mut Ui, flags: u32| {
+            shared.flags.store(flags, Ordering::SeqCst);
+            shared.cursor.store(Cursor::Hidden as u8, Ordering::SeqCst);
+            shared.cursor_changed.store(true, Ordering::SeqCst);
+            ui.sync_remote(&shared).unwrap();
+            ui.view.cursors.iter().any(|(c, _)| *c == Cursor::Hidden)
+        };
+        assert!(!hidden(&mut ui, F_VIEW_ONLY));
+        assert!(hidden(&mut ui, F_FILES));
 
         // The note: in the title and drawn in the corner, then gone.
         let lit = |ui: &mut Ui| {
@@ -1688,6 +1720,8 @@ mod tests {
             assert_eq!(on_server_msg(&shared, &mut dec, msg, None, Some(&mut sound)).unwrap(), None);
         }
         assert!(sound.warned);
+        let told = shared.notes.lock().unwrap().toast.take();
+        assert!(told.is_some_and(|(t, _)| t.starts_with("cannot play the host's sound: ")));
         // Audio nobody asked for is ignored.
         let msg = ServerMsg::Audio { seq: 4, rate: 1, channels: 9, codec: 0, data: &[] };
         assert_eq!(on_server_msg(&shared, &mut dec, msg, None, None).unwrap(), None);
@@ -1947,6 +1981,7 @@ mod tests {
         }
         pump_until(&mut ui, |ui| ui.view.size == (400, 300));
         assert!(ui.view.fullscreen);
+        assert_eq!(shared.notes.lock().unwrap().current(Instant::now()), Some("Ctrl+Alt+Enter leaves full screen"));
         let got = drain_messages(&rx);
         assert!(!got.iter().any(|m| matches!(m, ClientMsg::Key { scan: 0x1c, .. })), "{got:?}");
         assert_eq!(got.iter().filter(|m| matches!(m, ClientMsg::Key { .. })).count(), 4);

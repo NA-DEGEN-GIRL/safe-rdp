@@ -343,8 +343,8 @@ impl Shared {
     }
 }
 
-/// Plays the host's sound (when it was asked for). Problems are reported once and never end
-/// the session.
+/// Plays the host's sound (when it was asked for). Problems are told once and never end the
+/// session.
 #[derive(Default)]
 pub(crate) struct Sound {
     pub(crate) rx: AudioReceiver,
@@ -352,11 +352,11 @@ pub(crate) struct Sound {
 }
 
 impl Sound {
-    pub(crate) fn play(&mut self, rate: u32, channels: u8, codec: u8, data: &[u8]) {
+    pub(crate) fn play(&mut self, shared: &Shared, rate: u32, channels: u8, codec: u8, data: &[u8]) {
         if let Err(e) = self.rx.play(rate, channels, codec, data)
             && !std::mem::replace(&mut self.warned, true)
         {
-            log!("cannot play the host's sound: {e}");
+            shared.toast(format!("cannot play the host's sound: {e}"));
         }
     }
 }
@@ -393,7 +393,7 @@ pub(crate) fn on_server_msg(
         }
         ServerMsg::Audio { rate, channels, codec, data, .. } => {
             if let Some(s) = sound {
-                s.play(rate, channels, codec, data);
+                s.play(shared, rate, channels, codec, data);
             }
         }
         _ => {}
