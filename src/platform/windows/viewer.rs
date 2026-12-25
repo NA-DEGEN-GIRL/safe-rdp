@@ -6,6 +6,7 @@
 //!
 //! Hotkeys (handled locally, never forwarded):
 //!   Ctrl+Alt+Enter  toggle full screen
+//!   Ctrl+Alt+Home   everything the bar offers, as a menu
 //!   Ctrl+Alt+End    send Ctrl+Alt+Del to the host (service mode only)
 //!   Ctrl+Alt+1..9   show the host's monitor 1..9, Ctrl+Alt+0 all of them (a host with
 //!                   several monitors only; otherwise they go to the host)
@@ -68,6 +69,8 @@ const T_FRAME: usize = 3;
 const T_REFINE: usize = 4;
 /// The window has waited long enough for its first picture and comes up without one.
 const T_SHOW: usize = 5;
+/// The pointer has touched the top edge for `REVEAL_MS`: the full-screen bar slides in.
+const T_REVEAL: usize = 6;
 const TICK_MS: u32 = 250;
 /// A host that is near answers and sends its picture within this time: the window then comes up
 /// with it, instead of saying for a blink that it is connecting.
@@ -97,6 +100,9 @@ const MAX_HOST_TEXT: usize = 4096;
 const MAX_BATCH: usize = 1000;
 /// How long the floating bar stays after being revealed.
 const BAR_HOLD_MS: u32 = 2000;
+/// How long the pointer has to stay at the top edge to reveal it. The remote screen has things
+/// there too (tabs, a maximised window's buttons), which the pointer often passes.
+const REVEAL_MS: u32 = 300;
 /// How long the viewer waits at exit for the session reader to end, wiping its copy of the screen.
 const READER_EXIT_WAIT: Duration = Duration::from_secs(1);
 
@@ -622,6 +628,8 @@ enum After {
     Quit,
     ChooseFiles,
     ToggleFullscreen,
+    Minimize,
+    OpenMenu(Bar),
 }
 
 /// Runs the viewer. Started from a shortcut or Explorer, it has a console only of its own (or
@@ -1636,6 +1644,8 @@ impl Ui {
         let session = APP.get().unwrap().session();
         match cmd {
             toolbar::CMD_FULLSCREEN => return After::ToggleFullscreen,
+            toolbar::CMD_MINIMIZE => return After::Minimize,
+            toolbar::CMD_MENU => return After::OpenMenu(self.bar),
             toolbar::CMD_DISCONNECT => return After::Quit,
             toolbar::CMD_VIEW_FIT | toolbar::CMD_VIEW_ACTUAL => {
                 set_actual_size(self.hwnd, cmd == toolbar::CMD_VIEW_ACTUAL);
@@ -1971,6 +1981,10 @@ fn follow_up(hwnd: HWND, after: After) {
         After::Nothing => {}
         After::Connected(w, h) => first_connected(hwnd, w, h),
         After::ToggleFullscreen => toggle_fullscreen(hwnd),
+        After::Minimize => {
+            unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+        }
+        After::OpenMenu(bar) => bar.open_menu(),
         After::ChooseFiles => {
             let host = with_ui(|ui| ui.host.clone()).unwrap_or_default();
             match choose_files(hwnd, &host) {
@@ -2658,7 +2672,8 @@ fn toggle_fullscreen(hwnd: HWND) {
                 let r = mi.rcMonitor;
                 *fs = Some(Saved { style, placement });
                 drop(fs);
-                SetWindowLongPtrW(hwnd, GWL_STYLE, style & !(WS_OVERLAPPEDWINDOW as isize));
+                // (It has no such button any more, but the taskbar minimises only windows that may have one.)
+                SetWindowLongPtrW(hwnd, GWL_STYLE, style & !((WS_OVERLAPPEDWINDOW & !WS_MINIMIZEBOX) as isize));
                 SetWindowPos(hwnd, HWND_TOP, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOOWNERZORDER | SWP_FRAMECHANGED);
             }
         }
@@ -2774,6 +2789,9 @@ fn on_key(app: &App, vk: u16, scan: u16, extended: bool, up: bool, hooked: bool)
                     s.toast(Tone::Info, tr(Txt::SasDisabled).to_string(), String::new(), None);
                 }
             }
+            Hotkey::Menu => unsafe {
+                PostMessageW(app.hwnd(), WM_COMMAND, toolbar::CMD_MENU as WPARAM, 0);
+            },
             // As if picked from the bar's menu, which checks it against the monitors again.
             Hotkey::Monitor(m) => unsafe {
                 PostMessageW(app.hwnd(), WM_COMMAND, (toolbar::CMD_MONITOR + m as u16) as WPARAM, 0);
@@ -2883,17 +2901,19 @@ fn control_key(c: char) -> Option<(u16, u16)> {
 enum Hotkey {
     FullScreen,
     Sas,
+    Menu,
     /// `proto::SET_MONITOR`'s value.
     Monitor(u8),
 }
 
-/// The local hotkey Ctrl+Alt+`vk` is, for a host with `monitors` monitors: Enter, End, and the
-/// digits (top row or keypad) while there is more than one monitor to choose from; a digit
+/// The local hotkey Ctrl+Alt+`vk` is, for a host with `monitors` monitors: Enter, End, Home, and
+/// the digits (top row or keypad) while there is more than one monitor to choose from; a digit
 /// past the last monitor, or any with just one, goes to the host as it is.
 fn hotkey(vk: u16, monitors: usize) -> Option<Hotkey> {
     let digit = match vk {
         VK_RETURN => return Some(Hotkey::FullScreen),
         VK_END => return Some(Hotkey::Sas),
+        VK_HOME => return Some(Hotkey::Menu),
         0x30..=0x39 => vk - 0x30,
         VK_NUMPAD0..=VK_NUMPAD9 => vk - VK_NUMPAD0,
         _ => return None,
@@ -3199,6 +3219,29 @@ unsafe extern "system" fn ll_keyboard(code: i32, wp: WPARAM, lp: LPARAM) -> LRES
     }
 }
 
+/// The pointer touches the top edge where the floating bar comes from, and drags nothing there.
+fn at_edge(hwnd: HWND) -> bool {
+    let mut p = POINT { x: 0, y: 0 };
+    let over = unsafe { GetCursorPos(&mut p) != 0 && WindowFromPoint(p) == hwnd && ScreenToClient(hwnd, &mut p) != 0 };
+    over && APP.get().unwrap().buttons.load(Ordering::SeqCst) == 0 && with_ui(|ui| ui.bar.in_reveal_zone(p.x, p.y)) == Some(true)
+}
+
+/// Starts (`waiting`) or ends the wait of a pointer at the top edge for the bar.
+fn wait_at_edge(hwnd: HWND, waiting: bool) {
+    thread_local! {
+        static ARMED: Cell<bool> = const { Cell::new(false) };
+    }
+    if ARMED.replace(waiting) != waiting {
+        unsafe {
+            if waiting {
+                SetTimer(hwnd, T_REVEAL, REVEAL_MS, None);
+            } else {
+                KillTimer(hwnd, T_REVEAL);
+            }
+        }
+    }
+}
+
 fn point(lp: LPARAM) -> (i32, i32) {
     ((lp & 0xffff) as i16 as i32, ((lp >> 16) & 0xffff) as i16 as i32)
 }
@@ -3280,6 +3323,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         show_frame(hwnd);
                     }
                     T_REFINE => refine(hwnd),
+                    T_REVEAL => {
+                        wait_at_edge(hwnd, false);
+                        if app.is_fullscreen() && at_edge(hwnd) {
+                            with_ui(|ui| ui.bar.reveal(BAR_HOLD_MS));
+                        }
+                    }
                     T_SHOW => show_window(hwnd),
                     _ => {}
                 }
@@ -3334,12 +3383,8 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 if follow_pointer(hwnd, (cx, cy)) {
                     InvalidateRect(hwnd, null(), 0);
                 }
-                if cy <= 2 && app.is_fullscreen() {
-                    with_ui(|ui| {
-                        if ui.bar.in_reveal_zone(cx, cy) {
-                            ui.bar.reveal(BAR_HOLD_MS);
-                        }
-                    });
+                if app.is_fullscreen() {
+                    wait_at_edge(hwnd, cy <= 2 && at_edge(hwnd));
                 }
                 if let Some(s) = app.input() {
                     let (x, y) = to_remote(hwnd, cx, cy);
@@ -3499,6 +3544,7 @@ mod tests {
     fn local_hotkeys() {
         assert_eq!(hotkey(VK_RETURN, 0), Some(Hotkey::FullScreen));
         assert_eq!(hotkey(VK_END, 1), Some(Hotkey::Sas));
+        assert_eq!(hotkey(VK_HOME, 0), Some(Hotkey::Menu));
         // Monitors by number, top row or keypad, only for a host with several.
         assert_eq!(hotkey(0x31, 2), Some(Hotkey::Monitor(0)));
         assert_eq!(hotkey(VK_NUMPAD2, 2), Some(Hotkey::Monitor(1)));

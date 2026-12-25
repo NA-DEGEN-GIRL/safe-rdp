@@ -35,6 +35,11 @@ pub const CMD_DISCONNECT: u16 = 1008;
 pub const CMD_CANCEL: u16 = 1009;
 pub const CMD_TRY_NOW: u16 = 1010;
 pub const CMD_CONNECT: u16 = 1011;
+pub const CMD_MINIMIZE: u16 = 1012;
+/// Open the bar's menu (`Bar::open_menu`).
+pub const CMD_MENU: u16 = 1013;
+/// The menu's entry for the pin (handled by the bar).
+const CMD_PIN: u16 = 1014;
 /// `CMD_QUALITY + proto::QUALITY_*`.
 pub const CMD_QUALITY: u16 = 1100;
 /// `CMD_SCALE + downscale factor` (1 = full resolution).
@@ -109,9 +114,12 @@ texts! {
     FullScreen => "Full screen", "전체 화면";
     ExitFullScreen => "Exit full screen", "전체 화면 종료";
     FullScreenHint => "Shortcut: Ctrl+Alt+Enter", "단축키: Ctrl+Alt+Enter";
+    Minimize => "Minimize", "최소화";
+    MinimizeHint => "The session goes on; the window is on the taskbar.", "세션은 유지되며, 창은 작업 표시줄에서 다시 열 수 있습니다.";
     Disconnect => "Disconnect", "연결 끊기";
     DisconnectHint => "End the session and close this window.", "세션을 끝내고 이 창을 닫습니다.";
-    InfoHint => "Round-trip time · frames per second · incoming data rate", "왕복 시간 · 초당 프레임 · 수신 속도";
+    InfoHint => "Round-trip time · frames per second · incoming data rate.\nCtrl+Alt+Home opens everything on this bar as a menu.",
+        "왕복 시간 · 초당 프레임 · 수신 속도.\nCtrl+Alt+Home을 누르면 이 표시줄의 모든 기능이 메뉴로 열립니다.";
     On => "on", "켜짐";
     Off => "off", "꺼짐";
     NotOnHost => "Not available on this host.", "이 호스트에서는 사용할 수 없습니다.";
@@ -366,6 +374,7 @@ const G_MUTE: u16 = 0xe74f;
 const G_PRIVACY: u16 = 0xe7ef;
 const G_FULL: u16 = 0xe740;
 const G_UNFULL: u16 = 0xe73f;
+const G_MINIMIZE: u16 = 0xe921;
 const G_CLOSE: u16 = 0xe711;
 const G_CHEVRON: u16 = 0xe70d;
 const G_INFO: u16 = 0xe946;
@@ -787,6 +796,7 @@ pub enum Item {
     GetFiles,
     Sound,
     Privacy,
+    Minimize,
     FullScreen,
     Disconnect,
 }
@@ -840,6 +850,7 @@ fn command(item: Item) -> Option<u16> {
         Item::GetFiles => CMD_GET_FILES,
         Item::Sound => CMD_SOUND,
         Item::Privacy => CMD_PRIVACY,
+        Item::Minimize => CMD_MINIMIZE,
         Item::FullScreen => CMD_FULLSCREEN,
         Item::Disconnect => CMD_DISCONNECT,
         _ => return None,
@@ -891,6 +902,10 @@ fn specs(m: &BarModel, floating: bool, pinned: bool) -> Vec<Spec> {
             let enabled = m.connected && matches!(f, Feature::Off | Feature::On);
             v.push(spec(item, group, kind, glyph, &label, enabled, f == Feature::On));
         }
+    }
+    if floating {
+        // (A window has a button of its own for it.)
+        v.push(spec(Item::Minimize, 4, Kind::Action, G_MINIMIZE, tr(Txt::Minimize), true, false));
     }
     let (glyph, label) = if m.fullscreen { (G_UNFULL, Txt::ExitFullScreen) } else { (G_FULL, Txt::FullScreen) };
     v.push(spec(Item::FullScreen, 4, Kind::Action, glyph, tr(label), true, false));
@@ -955,16 +970,48 @@ fn choose_layout(specs: &[Spec], avail: i32, m: Metrics, icons: bool, host: &str
     l
 }
 
-/// One entry of a popup menu; `id == 0` is a separator.
+/// One entry of a popup menu.
 #[derive(Clone, Debug, PartialEq)]
 struct MenuEntry {
+    /// 0: a separator, or an entry that opens the menu `sub`.
     id: u16,
     text: String,
     checked: bool,
+    enabled: bool,
+    sub: Vec<MenuEntry>,
+}
+
+impl MenuEntry {
+    fn is_separator(&self) -> bool {
+        self.id == 0 && self.sub.is_empty()
+    }
+}
+
+/// The whole bar as a menu, for the keyboard: its toggles and actions with their shortcuts, and
+/// its menus.
+fn bar_menu(m: &BarModel, specs: &[Spec], pinned: bool) -> Vec<MenuEntry> {
+    let mut v: Vec<MenuEntry> = Vec::new();
+    let mut group = None;
+    for sp in specs.iter().filter(|sp| sp.kind != Kind::Info) {
+        if group.is_some_and(|g| g != sp.group) {
+            v.push(MenuEntry { id: 0, text: String::new(), checked: false, enabled: true, sub: Vec::new() });
+        }
+        group = Some(sp.group);
+        let (id, text) = match sp.item {
+            Item::Pin => (CMD_PIN, tr(Txt::PinHint).to_string()),
+            Item::Sas => (CMD_SAS, format!("{}\tCtrl+Alt+End", sp.label)),
+            Item::FullScreen => (CMD_FULLSCREEN, format!("{}\tCtrl+Alt+Enter", sp.label)),
+            // Their labels are the current choice, which says little without the bar's icon.
+            Item::Monitor | Item::Quality | Item::Scale => (0, hint_text(m, sp.item, pinned).0),
+            item => (command(item).unwrap_or(0), sp.label.clone()),
+        };
+        v.push(MenuEntry { id, text, checked: sp.on, enabled: sp.enabled, sub: menu_entries(m, sp.item) });
+    }
+    v
 }
 
 fn menu_entries(m: &BarModel, item: Item) -> Vec<MenuEntry> {
-    let entry = |id: u16, text: String, checked: bool| MenuEntry { id, text, checked };
+    let entry = |id: u16, text: String, checked: bool| MenuEntry { id, text, checked, enabled: true, sub: Vec::new() };
     match item {
         Item::Monitor => {
             let mut v: Vec<MenuEntry> = m
@@ -977,11 +1024,14 @@ fn menu_entries(m: &BarModel, item: Item) -> Vec<MenuEntry> {
                     if i == 0 {
                         text.push_str(&format!(" ({})", tr(Txt::Primary)));
                     }
+                    if i < 9 {
+                        text.push_str(&format!("\tCtrl+Alt+{}", i + 1));
+                    }
                     entry(CMD_MONITOR + i as u16, text, m.monitor as usize == i)
                 })
                 .collect();
             v.push(entry(0, String::new(), false));
-            v.push(entry(CMD_MONITOR + MONITOR_ALL as u16, tr(Txt::AllMonitors).to_string(), m.monitor == MONITOR_ALL));
+            v.push(entry(CMD_MONITOR + MONITOR_ALL as u16, format!("{}\tCtrl+Alt+0", tr(Txt::AllMonitors)), m.monitor == MONITOR_ALL));
             v
         }
         Item::Quality => [
@@ -1023,6 +1073,7 @@ fn hint_text(m: &BarModel, item: Item, pinned: bool) -> (String, String) {
         Item::GetFiles => (tr(Txt::GetFiles).to_string(), tr(Txt::GetFilesHint).to_string(), m.get_files),
         Item::Sound => (state(tr(Txt::Sound), m.sound), tr(Txt::SoundHint).to_string(), m.sound),
         Item::Privacy => (state(tr(Txt::Privacy), m.privacy), tr(Txt::PrivacyHint).to_string(), m.privacy),
+        Item::Minimize => (tr(Txt::Minimize).to_string(), tr(Txt::MinimizeHint).to_string(), Feature::Off),
         Item::FullScreen => (
             tr(if m.fullscreen { Txt::ExitFullScreen } else { Txt::FullScreen }).to_string(),
             tr(Txt::FullScreenHint).to_string(),
@@ -1030,7 +1081,7 @@ fn hint_text(m: &BarModel, item: Item, pinned: bool) -> (String, String) {
         ),
         Item::Disconnect => (tr(Txt::Disconnect).to_string(), tr(Txt::DisconnectHint).to_string(), Feature::Off),
     };
-    let session_item = !matches!(item, Item::Pin | Item::Info | Item::FullScreen | Item::Disconnect);
+    let session_item = !matches!(item, Item::Pin | Item::Info | Item::Minimize | Item::FullScreen | Item::Disconnect);
     let why = match feature {
         Feature::Unavailable => Some(Txt::NotOnHost),
         Feature::NoLocal => Some(Txt::NotOnThisPc),
@@ -1053,6 +1104,7 @@ const T_HIDE: usize = 2;
 const T_HINT: usize = 3;
 
 /// The connection bar. The window (and its state) is destroyed with its parent.
+#[derive(Clone, Copy)]
 pub struct Bar {
     hwnd: HWND,
 }
@@ -1192,8 +1244,14 @@ impl Bar {
         }
     }
 
-    /// True if a pointer at `(x, y)` in parent coordinates should reveal the floating bar:
-    /// it touches the top edge near the bar.
+    /// Opens everything the bar offers as a menu, and returns once it is closed.
+    pub fn open_menu(self) {
+        self.reveal(2000);
+        open_menu(self.hwnd, None);
+    }
+
+    /// True if a pointer at `(x, y)` in parent coordinates, should it stay there, asks for the
+    /// floating bar: it touches the top edge near the bar.
     pub fn in_reveal_zone(&self, x: i32, y: i32) -> bool {
         let m = Metrics(dpi_of(self.hwnd));
         self.with(|s| s.floating && !s.show && y <= m.px(1) && x >= s.x - m.px(80) && x < s.x + s.layout.width + m.px(80)).unwrap_or(false)
@@ -1376,44 +1434,54 @@ fn paint_bar(hwnd: HWND, s: &BarState) {
     }
 }
 
-/// Opens the popup menu of a menu button and forwards the choice to the parent.
-fn open_menu(hwnd: HWND, item: Item) {
+/// The Win32 menu for `entries`, with the menus below it (null if there is no memory for it).
+/// `choices`: each group between separators is a choice of one, unlike the toggles of the bar.
+fn build_menu(entries: &[MenuEntry], choices: bool) -> HMENU {
+    unsafe {
+        let menu = CreatePopupMenu();
+        for e in entries.iter().take_while(|_| !menu.is_null()) {
+            let text = wide(&e.text);
+            let state = if e.enabled { 0 } else { MF_GRAYED } | if e.checked { MF_CHECKED } else { 0 };
+            if e.is_separator() {
+                AppendMenuW(menu, MF_SEPARATOR, 0, null());
+            } else if e.sub.is_empty() {
+                AppendMenuW(menu, MF_STRING | state, e.id as usize, text.as_ptr());
+            } else {
+                AppendMenuW(menu, MF_POPUP | state, build_menu(&e.sub, true) as usize, text.as_ptr());
+            }
+        }
+        for group in entries.split(MenuEntry::is_separator).filter(|_| choices) {
+            let ids = group.iter().map(|e| e.id as u32);
+            let (first, last) = (ids.clone().min().unwrap_or(0), ids.max().unwrap_or(0));
+            if let Some(c) = group.iter().find(|e| e.checked) {
+                CheckMenuRadioItem(menu, first, last, c.id as u32, MF_BYCOMMAND);
+            }
+        }
+        menu
+    }
+}
+
+/// Opens the popup menu of a menu button, or that of the whole bar, and forwards the choice to
+/// the parent.
+fn open_menu(hwnd: HWND, item: Option<Item>) {
     let Some((parent, entries, anchor)) = with_state(hwnd, |s: &mut BarState| {
         s.menu_open = true;
         hide_hint(s);
         unsafe { KillTimer(hwnd, T_HIDE) };
-        let slot = s.layout.slots.iter().find(|sl| sl.item == item).copied();
-        let mut pt = POINT { x: s.origin + slot.map_or(0, |sl| sl.x), y: scale(BAR_HEIGHT, dpi_of(hwnd)) };
-        unsafe { ClientToScreen(hwnd, &mut pt) };
-        (s.parent, menu_entries(&s.model, item), pt)
+        let slot = s.layout.slots.iter().find(|sl| item.is_none_or(|i| i == sl.item)).copied();
+        // Below the bar, where that is once it has slid in.
+        let mut pt = POINT { x: s.x + s.origin + slot.map_or(0, |sl| sl.x), y: scale(BAR_HEIGHT, dpi_of(hwnd)) };
+        unsafe { ClientToScreen(s.parent, &mut pt) };
+        let entries = item.map_or_else(|| bar_menu(&s.model, &s.specs, s.pinned), |i| menu_entries(&s.model, i));
+        (s.parent, entries, pt)
     }) else {
         return;
     };
     let cmd = unsafe {
-        let menu = CreatePopupMenu();
-        if menu.is_null() {
-            0
-        } else {
-            for e in &entries {
-                if e.id == 0 {
-                    AppendMenuW(menu, MF_SEPARATOR, 0, null());
-                } else {
-                    AppendMenuW(menu, MF_STRING, e.id as usize, wide(&e.text).as_ptr());
-                }
-            }
-            // Each group between separators is a choice of its own.
-            for group in entries.split(|e| e.id == 0) {
-                let ids = group.iter().map(|e| e.id as u32);
-                let (first, last) = (ids.clone().min().unwrap_or(0), ids.max().unwrap_or(0));
-                if let Some(c) = group.iter().find(|e| e.checked) {
-                    CheckMenuRadioItem(menu, first, last, c.id as u32, MF_BYCOMMAND);
-                }
-            }
-            let r =
-                TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON, anchor.x, anchor.y, 0, parent, null());
-            DestroyMenu(menu);
-            r
-        }
+        let menu = build_menu(&entries, item.is_some());
+        let r = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_LEFTBUTTON, anchor.x, anchor.y, 0, parent, null());
+        DestroyMenu(menu);
+        r
     };
     with_state(hwnd, |s: &mut BarState| {
         s.menu_open = false;
@@ -1424,7 +1492,9 @@ fn open_menu(hwnd: HWND, item: Item) {
         }
         unsafe { InvalidateRect(hwnd, null(), 0) };
     });
-    if cmd > 0 && cmd <= u16::MAX as i32 {
+    if cmd == CMD_PIN as i32 {
+        activate(hwnd, Item::Pin);
+    } else if cmd > 0 && cmd <= u16::MAX as i32 {
         unsafe { PostMessageW(parent, WM_COMMAND, cmd as usize, 0) };
     }
 }
@@ -1439,7 +1509,7 @@ fn activate(hwnd: HWND, item: Item) {
                 arm_hide(hwnd, s, 2000);
             });
         }
-        Item::Monitor | Item::Quality | Item::Scale => open_menu(hwnd, item),
+        Item::Monitor | Item::Quality | Item::Scale => open_menu(hwnd, Some(item)),
         Item::Info => {}
         other => {
             if let (Some(cmd), Some(parent)) = (command(other), with_state(hwnd, |s: &mut BarState| s.parent)) {
@@ -2203,6 +2273,7 @@ mod tests {
         let floating = specs(&m, true, true);
         assert_eq!(floating[0].item, Pin);
         assert!(floating[0].on);
+        assert!(floating.iter().any(|s| s.item == Minimize), "no title bar to do it from");
         let sound = floating.iter().find(|s| s.item == Sound).unwrap();
         assert!(!sound.enabled && sound.glyph == G_MUTE);
         assert!(floating.iter().find(|s| s.item == Clipboard).unwrap().on);
@@ -2291,6 +2362,32 @@ mod tests {
         assert!(!hint_text(&m, Item::Disconnect, false).1.contains(tr(Txt::NeedsConnection)));
         assert_eq!(command(Item::Disconnect), Some(CMD_DISCONNECT));
         assert_eq!(command(Item::Quality), None);
+    }
+
+    #[test]
+    fn the_menu_has_everything_the_bar_has() {
+        let m = model();
+        let sp = specs(&m, true, true);
+        let menu = bar_menu(&m, &sp, true);
+        // One entry per button, and a separator between groups.
+        let entries: Vec<&MenuEntry> = menu.iter().filter(|e| !e.is_separator()).collect();
+        assert_eq!(entries.len(), sp.iter().filter(|s| s.kind != Kind::Info).count());
+        assert_eq!(menu.len() - entries.len(), 3);
+        assert!(!menu[0].is_separator() && !menu.last().unwrap().is_separator());
+        for e in &entries {
+            // Something to do or something to open, each with a text.
+            assert!((e.id != 0) != !e.sub.is_empty() && !e.text.trim().is_empty(), "{e:?}");
+        }
+        let find = |id: u16| entries.iter().find(|e| e.id == id).unwrap();
+        assert!(find(CMD_PIN).checked && find(CMD_CLIPBOARD).checked && !find(CMD_SEND_FILES).checked);
+        assert!(!find(CMD_SOUND).enabled, "not available on this host");
+        assert!(find(CMD_FULLSCREEN).text.ends_with("\tCtrl+Alt+Enter") && find(CMD_MINIMIZE).enabled);
+        assert_eq!(entries.iter().filter(|e| !e.sub.is_empty()).count(), 3);
+        // Without a session only the window's own entries are of use.
+        let off = BarModel { connected: false, ..m };
+        let menu = bar_menu(&off, &specs(&off, true, false), false);
+        let usable: Vec<u16> = menu.iter().filter(|e| e.enabled && e.id != 0).map(|e| e.id).collect();
+        assert_eq!(usable, [CMD_PIN, CMD_MINIMIZE, CMD_FULLSCREEN, CMD_DISCONNECT]);
     }
 
     #[test]
