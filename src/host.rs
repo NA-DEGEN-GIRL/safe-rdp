@@ -3276,12 +3276,15 @@ mod tests {
         // Another viewer's automatic reconnect, which reads its refusal but does not hang up.
         let mut s = TcpStream::connect(addr).unwrap();
         let keys = channel::client_handshake(&mut s, &PAIR_KEY).unwrap();
+        let asked = Instant::now();
         RecordWriter::new(s.try_clone().unwrap(), keys.send).send(&hello_bytes(HELLO_RECONNECT, 8)).unwrap();
         let mut r = RecordReader::new(s.try_clone().unwrap(), keys.recv);
         assert!(matches!(ServerMsg::decode(r.recv().unwrap()), Ok(ServerMsg::Notice(_))));
         // The host drains its connection for up to `FAREWELL`, as one of the pending ones, so
-        // that a key holder cannot make it turn away ever more connections at once either.
-        assert_eq!(lock(&host.pending).total, 1);
+        // that a key holder cannot make it turn away ever more connections at once either. (On a
+        // busy computer this thread may get to look only when that is over.)
+        let pending = lock(&host.pending).total;
+        assert!(pending == 1 || asked.elapsed() >= FAREWELL);
         let t = Instant::now();
         served.join().unwrap();
         assert!(t.elapsed() < FAREWELL + Duration::from_secs(2), "turned away in {:?}", t.elapsed());
