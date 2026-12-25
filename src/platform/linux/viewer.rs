@@ -124,6 +124,17 @@ fn to_remote(px: i32, py: i32, dest: (usize, usize, usize, usize), fw: usize, fh
     (rx.min(u16::MAX as i64) as u16, ry.min(u16::MAX as i64) as u16)
 }
 
+/// The event that tells about `window` what `kind` stands for.
+fn client_message(window: u32, kind: u32, data: [u32; 5]) -> [u8; 32] {
+    let mut ev = [0u8; 32];
+    ev[0] = 33; // ClientMessage
+    ev[1] = 32;
+    for (i, v) in [window, kind].iter().chain(&data).enumerate() {
+        ev[4 + 4 * i..8 + 4 * i].copy_from_slice(&v.to_le_bytes());
+    }
+    ev
+}
+
 /// Where the scaled image lives: an MIT-SHM segment the server reads directly, or our memory
 /// uploaded with PutImage.
 enum Canvas {
@@ -145,6 +156,7 @@ struct Atoms {
     wm_delete: u32,
     net_wm_state: u32,
     fullscreen: u32,
+    may_grab: u32,
     utf8: u32,
     net_wm_name: u32,
     xdnd: XdndAtoms,
@@ -274,6 +286,7 @@ impl View {
             wm_delete: conn.atom("WM_DELETE_WINDOW")?,
             net_wm_state: conn.atom("_NET_WM_STATE")?,
             fullscreen: conn.atom("_NET_WM_STATE_FULLSCREEN")?,
+            may_grab: conn.atom("_XWAYLAND_MAY_GRAB_KEYBOARD")?,
             utf8,
             net_wm_name,
             xdnd,
@@ -552,16 +565,7 @@ impl View {
         let on = !self.fullscreen;
         let win = self.win;
         if self.has_wm {
-            let mut ev = [0u8; 32];
-            ev[0] = 33; // ClientMessage
-            ev[1] = 32;
-            ev[4..8].copy_from_slice(&win.to_le_bytes());
-            ev[8..12].copy_from_slice(&self.atoms.net_wm_state.to_le_bytes());
-            for (i, v) in [on as u32, self.atoms.fullscreen, 0, 1, 0].iter().enumerate() {
-                ev[12 + 4 * i..16 + 4 * i].copy_from_slice(&v.to_le_bytes());
-            }
-            let root = self.conn.root();
-            self.conn.send_event(root, x11::SUBSTRUCTURE_REDIRECT_MASK | x11::SUBSTRUCTURE_NOTIFY_MASK, &ev)?;
+            self.tell_wm(self.atoms.net_wm_state, [on as u32, self.atoms.fullscreen, 0, 1, 0])?;
         } else if on {
             // No window manager: cover the screen ourselves.
             let g = self.conn.get_geometry(win)?;
@@ -578,11 +582,21 @@ impl View {
         if on { self.try_grab() } else { self.conn.ungrab_keyboard() }
     }
 
+    /// Tells the window manager something about this window.
+    fn tell_wm(&mut self, kind: u32, data: [u32; 5]) -> Result<()> {
+        let root = self.conn.root();
+        let mask = x11::SUBSTRUCTURE_REDIRECT_MASK | x11::SUBSTRUCTURE_NOTIFY_MASK;
+        self.conn.send_event(root, mask, &client_message(self.win, kind, data))
+    }
+
     /// Grabs the keyboard while full screen (retried until the window is viewable and has the
     /// focus).
     fn try_grab(&mut self) -> Result<()> {
-        if self.want_grab && self.focused && self.conn.grab_keyboard(self.win)? {
-            self.want_grab = false;
+        if self.want_grab && self.focused {
+            // On a Wayland desktop a grab says nothing about the desktop's own shortcuts. GNOME
+            // hands those over as well to a window that announces it.
+            self.tell_wm(self.atoms.may_grab, [1, x11::CURRENT_TIME, 0, 0, 0])?;
+            self.want_grab = !self.conn.grab_keyboard(self.win)?;
         }
         Ok(())
     }
@@ -1052,15 +1066,7 @@ impl Ui {
     }
 
     fn xdnd_send(&mut self, to: u32, kind: u32, data: [u32; 5]) -> Result<()> {
-        let mut ev = [0u8; 32];
-        ev[0] = 33; // ClientMessage
-        ev[1] = 32;
-        ev[4..8].copy_from_slice(&to.to_le_bytes());
-        ev[8..12].copy_from_slice(&kind.to_le_bytes());
-        for (i, v) in data.iter().enumerate() {
-            ev[12 + 4 * i..16 + 4 * i].copy_from_slice(&v.to_le_bytes());
-        }
-        self.view.conn.send_event(to, 0, &ev)
+        self.view.conn.send_event(to, 0, &client_message(to, kind, data))
     }
 
     /// Handles every event received so far.
@@ -2158,6 +2164,7 @@ mod tests {
         for w in [root, check] {
             wm.change_property(w, supporting, x11::ATOM_WINDOW, 32, &check.to_le_bytes()).unwrap();
         }
+        wm.change_window_attributes(root, x11::CW_EVENT_MASK, &[x11::SUBSTRUCTURE_NOTIFY_MASK]).unwrap();
         wm.sync().unwrap();
         let view = View::create(Conn::connect(&t).unwrap(), "safe-rdp - pointer focus", 640, 480, true).unwrap();
         assert!(view.has_wm && view.fullscreen && !view.focused);
@@ -2187,6 +2194,12 @@ mod tests {
         wm.sync().unwrap();
         pump_until(&mut ui, |ui| ui.view.size == (400, 300) && ui.view.focused && !ui.view.want_grab);
         assert!(viewer_holds_keyboard(&mut other));
+        // Announced for a Wayland desktop, which would keep its shortcuts to itself.
+        let mut data = [0; 20];
+        data[0] = 1;
+        let kind = wm.atom("_XWAYLAND_MAY_GRAB_KEYBOARD").unwrap();
+        let announced = Event::ClientMessage { window: viewer, kind, format: 32, data };
+        assert!(std::iter::from_fn(|| wm.poll_event().unwrap()).any(|e| e == announced));
 
         // A dialog takes the focus: the viewer lets the keyboard go.
         other.set_input_focus(win).unwrap();
