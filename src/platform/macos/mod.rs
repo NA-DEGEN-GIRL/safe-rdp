@@ -1,5 +1,5 @@
-//! macOS platform layer: ScreenCaptureKit capture, Quartz event injection, the pasteboard. The
-//! Mac is a host; it has no viewer yet.
+//! macOS platform layer. As a host: ScreenCaptureKit for the picture and the sound, Quartz events
+//! for the input. As a viewer: an AppKit window. The pasteboard serves both.
 //!
 //! The program needs two permissions, granted once at the Mac in System Settings > Privacy &
 //! Security: Screen & System Audio Recording (capture) and Accessibility (input). macOS ties them
@@ -15,6 +15,7 @@ pub mod input;
 mod keys;
 #[macro_use]
 pub mod objc;
+mod power;
 pub mod privacy;
 pub mod viewer;
 
@@ -25,7 +26,7 @@ pub(crate) use super::unix::keymap;
 compile_error!("safe-rdp's macOS layer was written and checked for Apple silicon (aarch64) only");
 
 mod libc {
-    use std::ffi::{c_char, c_int};
+    use std::ffi::{c_char, c_int, c_void};
 
     #[repr(C)]
     pub struct Rlimit {
@@ -37,6 +38,10 @@ mod libc {
         pub fn ptrace(request: c_int, pid: c_int, addr: *mut c_char, data: c_int) -> c_int;
         pub fn setrlimit(resource: c_int, rlp: *const Rlimit) -> c_int;
         pub fn gethostname(name: *mut c_char, len: usize) -> c_int;
+        pub fn pthread_set_qos_class_self_np(class: u32, relative: c_int) -> c_int;
+        pub fn pthread_self() -> *mut c_void;
+        pub fn pthread_mach_thread_np(thread: *mut c_void) -> u32;
+        pub fn thread_policy_set(thread: u32, flavour: u32, policy: *const c_int, count: u32) -> c_int;
     }
 
     pub const PT_DENY_ATTACH: c_int = 31;
@@ -58,8 +63,33 @@ pub fn request_sas() -> bool {
     false
 }
 
-/// Whether the host goes before ordinary programs (nothing to do here).
-pub fn prioritise(_on: bool) {}
+/// Whether the host goes before ordinary programs, as it does while a viewer is connected: called
+/// by the thread that captures and encodes for it, before it looks for a monitor. A sleeping
+/// display would be none, so it is also woken and kept awake for as long.
+pub fn prioritise(on: bool) {
+    if on {
+        go_first();
+        power::keep_display_awake();
+    } else {
+        power::let_display_sleep();
+    }
+}
+
+/// The class of threads that draw and take input for the program in front.
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+
+/// Puts this thread before those of ordinary work (a build, a render): with every core busy it
+/// would otherwise wait its turn. And has it woken on time: macOS lets others sleep up to half as
+/// long again as they asked for, and some of 60 frames a second were lost to that.
+fn go_first() {
+    const THREAD_LATENCY_QOS_POLICY: u32 = 7;
+    const LATENCY_QOS_TIER_0: i32 = 0xff_0001;
+    unsafe {
+        libc::pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+        let this = libc::pthread_mach_thread_np(libc::pthread_self());
+        libc::thread_policy_set(this, THREAD_LATENCY_QOS_POLICY, &LATENCY_QOS_TIER_0, 1);
+    }
+}
 
 /// This machine's name as shown to viewers (without `.local`).
 pub fn hostname() -> String {

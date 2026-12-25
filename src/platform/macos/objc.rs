@@ -189,6 +189,16 @@ impl<C> Block<C> {
 
 #[link(name = "System")]
 unsafe extern "C" {
-    pub fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
+    fn dispatch_queue_create(label: *const c_char, attr: *const c_void) -> *mut c_void;
+    fn dispatch_queue_attr_make_with_qos_class(attr: *const c_void, class: u32, relative: i32) -> *const c_void;
     pub fn dispatch_release(obj: *mut c_void);
+}
+
+/// A serial queue for the frames or the sound of a stream, served before ordinary work; released
+/// with `dispatch_release`.
+pub fn stream_queue(label: &CStr) -> *mut c_void {
+    unsafe {
+        let attr = dispatch_queue_attr_make_with_qos_class(std::ptr::null(), super::QOS_CLASS_USER_INTERACTIVE, 0);
+        dispatch_queue_create(label.as_ptr(), attr)
+    }
 }

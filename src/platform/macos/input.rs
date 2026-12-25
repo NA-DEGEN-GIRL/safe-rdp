@@ -10,6 +10,7 @@ use super::capture::{Display, display_for};
 use super::cf::{CFRelease, CGPoint};
 use super::keymap;
 use super::keys::mac_key;
+use super::power;
 use crate::log;
 use crate::proto::*;
 use crate::screen::Area;
@@ -65,6 +66,8 @@ const MAX_WHEEL_LINES: i32 = 20;
 /// Presses closer than this in time and space make a double (triple) click.
 const MULTI_CLICK: Duration = Duration::from_millis(500);
 const MULTI_CLICK_POINTS: f64 = 4.0;
+/// How often input looks whether the display still is as it was: awake, and at the same scale.
+const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// Characters in one text event (Quartz takes at most 20 UTF-16 units).
 const TEXT_UNITS: usize = 20;
 
@@ -105,6 +108,7 @@ const FLAGS_CHANGED: u32 = 12;
 pub struct Injector {
     area: Area,
     display: Option<Display>,
+    looked: Option<Instant>,
     source: CGEventSourceRef,
     /// Mac keys and mouse buttons the remote user holds down.
     keys: HashSet<u16>,
@@ -121,10 +125,13 @@ pub struct Injector {
 unsafe impl Send for Injector {}
 
 impl Default for Injector {
+    /// For the thread that calls this: nothing else on the Mac is as urgent as its input.
     fn default() -> Injector {
+        super::go_first();
         Injector {
             area: Area::default(),
             display: None,
+            looked: None,
             source: unsafe { CGEventSourceCreate(HID_SYSTEM_STATE) },
             keys: HashSet::new(),
             buttons: [false; 5],
@@ -138,9 +145,10 @@ impl Default for Injector {
 
 impl Injector {
     pub fn set_area(&mut self, a: Area) {
-        if a != self.area || self.display.is_none() {
-            self.area = a;
-            self.display = display_for(a);
+        if a != self.area || self.looked.is_none_or(|t| t.elapsed() > LOOK_AGAIN) {
+            // Someone at the Mac may have put it to sleep, or changed how large things are shown.
+            power::wake_display();
+            (self.area, self.display, self.looked) = (a, display_for(a), Some(Instant::now()));
         }
     }
 

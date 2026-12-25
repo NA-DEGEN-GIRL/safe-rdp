@@ -252,7 +252,7 @@ impl AudioCapture {
             *slot(sink.get()) = Arc::into_raw(shared);
             let stream = msg!(objc::class(c"SCStream"), c"alloc" => Id);
             let stream = Obj::own(msg!(stream, c"initWithFilter:configuration:delegate:", filter.get(); Id, c; Id, sink.get(); Id => Id)).ok_or("SCStream")?;
-            let queue = objc::dispatch_queue_create(c"safe-rdp.audio".as_ptr(), std::ptr::null());
+            let queue = objc::stream_queue(c"safe-rdp.audio");
             let mut err: Id = NIL;
             let added = msg!(stream.get(), c"addStreamOutput:type:sampleHandlerQueue:error:",
                 sink.get(); Id, SC_STREAM_OUTPUT_TYPE_AUDIO; isize, queue; *mut c_void, &mut err; *mut Id => i8);
