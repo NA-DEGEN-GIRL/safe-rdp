@@ -183,6 +183,7 @@ struct Text {
     stop: &'static str,
     st_off: &'static str,
     st_off_detail: &'static str,
+    st_service: &'static str,
     st_service_detail: &'static str,
     st_service_old_key: &'static str,
     /// While it cannot be told which key the running service has.
@@ -343,7 +344,9 @@ static EN: Text = Text {
     stop: "Stop sharing",
     st_off: "Not sharing",
     st_off_detail: "Start sharing to let your other PCs connect. Only devices in your tailnet that have the same key can.",
-    st_service_detail: "The background service is running, so this PC can already be reached.",
+    st_service: "Shared by the background service",
+    st_service_detail: "This PC can be reached at any time, even while this window is closed. What is ticked below applies to \
+                        the service only once it is reinstalled.",
     st_service_old_key: "The background service is running with another key than yours (perhaps a previous one). Update its key \
                          or remove it below.",
     st_service_unknown_key: "The background service is running, but it cannot be told which key it has (an earlier safe-rdp \
@@ -536,7 +539,9 @@ static KO: Text = Text {
     stop: "공유 중지",
     st_off: "공유하지 않음",
     st_off_detail: "공유를 시작하면 다른 PC에서 접속할 수 있습니다. 같은 키를 가진 내 tailnet 기기만 접속할 수 있습니다.",
-    st_service_detail: "백그라운드 서비스가 실행 중이므로 이미 이 PC에 접속할 수 있습니다.",
+    st_service: "백그라운드 서비스로 공유 중",
+    st_service_detail: "이 창을 닫아도 언제든 이 PC에 접속할 수 있습니다. 아래에서 고른 기능은 서비스를 다시 설치해야 서비스에 \
+                        적용됩니다.",
     st_service_old_key: "백그라운드 서비스가 내 키가 아닌 다른 키(이전 키일 수 있음)로 실행 중입니다. 아래에서 키를 업데이트하거나 \
                          서비스를 제거하세요.",
     st_service_unknown_key: "백그라운드 서비스가 실행 중이지만 어떤 키를 쓰는지 확인할 수 없어 (이전 버전의 safe-rdp로 설치했거나 \
@@ -3090,7 +3095,8 @@ impl App {
         if focus {
             let target = match page {
                 Page::Connect => self.c.c_host,
-                Page::Share => self.c.s_toggle,
+                Page::Share if unsafe { IsWindowEnabled(self.c.s_toggle) } != 0 => self.c.s_toggle,
+                Page::Share => self.c.s_control,
                 Page::Key if self.st.borrow().key == KeyState::Present => self.c.k_show,
                 Page::Key => self.c.k_create,
             };
@@ -4232,9 +4238,9 @@ impl App {
             let running = st.host.is_some();
             let (status, tone, detail): (String, Tone, String) = match &st.share {
                 Share::Off if st.svc == Svc::Running => match svc_key(st.svc_key.as_deref(), st.key_fp.as_deref()) {
-                    SvcKey::Mine => (t.st_off.into(), Tone::Muted, t.st_service_detail.into()),
-                    SvcKey::Other => (t.st_off.into(), Tone::Warn, t.st_service_old_key.into()),
-                    SvcKey::Unknown => (t.st_off.into(), Tone::Warn, t.st_service_unknown_key.into()),
+                    SvcKey::Mine => (t.st_service.into(), Tone::Good, t.st_service_detail.into()),
+                    SvcKey::Other => (t.st_service.into(), Tone::Warn, t.st_service_old_key.into()),
+                    SvcKey::Unknown => (t.st_service.into(), Tone::Warn, t.st_service_unknown_key.into()),
                 },
                 Share::Off => (t.st_off.into(), Tone::Muted, t.st_off_detail.into()),
                 Share::Starting => (t.st_starting.into(), Tone::Accent, String::new()),
@@ -4255,11 +4261,19 @@ impl App {
         set_text(self.c.s_toggle, if running { t.stop } else { t.start });
         self.sharing.set(running);
         unsafe { InvalidateRect(self.c.s_toggle, null(), 0) };
-        let stopping = self.st.borrow().share == Share::Stopping;
-        enable(self.c.s_toggle, !stopping);
+        let (stopping, by_service) = {
+            let st = self.st.borrow();
+            (st.share == Share::Stopping, st.share == Share::Off && st.svc == Svc::Running)
+        };
         for h in self.c.share_options() {
             enable(h, !running && !stopping);
         }
+        // The service has the port: a host of this window's own could not listen there.
+        if by_service && unsafe { GetFocus() } == self.c.s_toggle {
+            // (A disabled control would swallow the keyboard, Tab included.)
+            unsafe { SetFocus(self.c.s_control) };
+        }
+        enable(self.c.s_toggle, !stopping && !by_service);
         self.layout();
     }
 
