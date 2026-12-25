@@ -309,7 +309,7 @@ static EN: Text = Text {
         "NeedsMachineAuth" => "This device is waiting for approval in the Tailscale admin console.".into(),
         s => format!("Tailscale is not connected ({s})."),
     },
-    ts_failed: |e| format!("Could not list your devices: {e}"),
+    ts_failed: |e| format!("Could not refresh your devices: {e}"),
     ts_count: |on, all| format!("{on} of {all} online · double-click a device to connect"),
     host_title: "PC to connect to",
     host_cue: "Device name or Tailscale IP",
@@ -2131,8 +2131,10 @@ struct App {
     page: Cell<Page>,
     /// The share button shows "Stop" (red) while true.
     sharing: Cell<bool>,
-    /// Set while the device list is being refilled (ignore its selection notifications).
-    filling: Cell<bool>,
+    /// What the rows of the device list say.
+    rows: RefCell<Vec<[String; 4]>>,
+    /// Set while the launcher itself selects a device (ignore the list's notifications).
+    selecting: Cell<bool>,
     /// The host the options shown were last set for by picking it: picked again (the second
     /// click of a double click), it keeps what the user ticked since. Typing in the host field forgets it.
     options_for: RefCell<String>,
@@ -2587,7 +2589,8 @@ fn run_window() -> crate::util::Result<()> {
         decor: RefCell::new(Vec::new()),
         page: Cell::new(Page::Connect),
         sharing: Cell::new(false),
-        filling: Cell::new(false),
+        rows: RefCell::default(),
+        selecting: Cell::new(false),
         options_for: RefCell::new(String::new()),
         applied: RefCell::default(),
         last_focus: Cell::new(null_mut()),
@@ -2951,7 +2954,7 @@ impl App {
             }
             VK_F5 => {
                 match self.page.get() {
-                    Page::Connect => self.refresh_devices(),
+                    Page::Connect => self.refresh_devices(true),
                     Page::Share => self.refresh_service(),
                     Page::Key => {}
                 }
@@ -2990,7 +2993,7 @@ impl App {
         self.update_share_ui();
         self.update_service_ui();
         self.set_page(if key == KeyState::Present { Page::Connect } else { Page::Key }, true);
-        self.refresh_devices();
+        self.refresh_devices(true);
         self.refresh_service();
         unsafe { SetTimer(self.hwnd, TIMER_DEVICES, DEVICE_REFRESH_MS, None) };
     }
@@ -3106,7 +3109,7 @@ impl App {
             Page::Connect => {
                 let stale = self.st.borrow().ts_updated.is_none_or(|t| t.elapsed() > Duration::from_secs(10));
                 if stale {
-                    self.refresh_devices();
+                    self.refresh_devices(false);
                 }
             }
             Page::Share => self.refresh_service(),
@@ -3423,7 +3426,11 @@ impl App {
 
     /// Sets a status text and its colour.
     fn say(&self, h: HWND, text: &str, tone: Tone) {
-        self.tones.borrow_mut().insert(h as usize, tone);
+        let before = self.tones.borrow_mut().insert(h as usize, tone);
+        // (Said again every few seconds, it would flicker, and a screen reader might read it out.)
+        if before == Some(tone) && get_text(h) == text {
+            return;
+        }
         set_text(h, text);
         unsafe { InvalidateRect(h, null(), 1) };
     }
@@ -3434,7 +3441,7 @@ impl App {
         let clicked = code == BN_CLICKED;
         match id {
             _ if (ID_NAV..ID_NAV + 3).contains(&id) && clicked => self.set_page(PAGES[(id - ID_NAV) as usize], false),
-            ID_REFRESH if clicked => self.refresh_devices(),
+            ID_REFRESH if clicked => self.refresh_devices(true),
             ID_HOST if code == CBN_SELCHANGE => {
                 let i = unsafe { SendMessageW(self.c.c_host, CB_GETCURSEL, 0, 0) };
                 if i >= 0 {
@@ -3444,6 +3451,7 @@ impl App {
             // Typed over: the host picked next has its options applied, even if it is the same one again.
             ID_HOST if code == CBN_EDITCHANGE => {
                 let typed = get_text(self.c.c_host);
+                self.select_device(&typed);
                 let mut picked = self.options_for.borrow_mut();
                 if *picked != typed {
                     picked.clear();
@@ -3497,7 +3505,7 @@ impl App {
             NM_CUSTOMDRAW => Some(self.list_custom_draw(unsafe { &mut *(nm as *mut NMLVCUSTOMDRAW) })),
             LVN_ITEMCHANGED => {
                 let lv = unsafe { &*(nm as *const NMLISTVIEW) };
-                if !self.filling.get() && lv.uNewState & LVIS_SELECTED != 0 && lv.uOldState & LVIS_SELECTED == 0 {
+                if !self.selecting.get() && lv.uNewState & LVIS_SELECTED != 0 && lv.uOldState & LVIS_SELECTED == 0 {
                     self.device_selected(lv.iItem);
                 }
                 Some(0)
@@ -3539,7 +3547,7 @@ impl App {
         match id {
             TIMER_DEVICES => {
                 if self.page.get() == Page::Connect && unsafe { IsIconic(self.hwnd) } == 0 {
-                    self.refresh_devices();
+                    self.refresh_devices(false);
                 }
                 // Notices the service being given another key (or installed, or removed) in a
                 // terminal, and the key being changed there.
@@ -3669,117 +3677,103 @@ impl App {
         set_text(self.c.c_host, &typed);
     }
 
-    fn refresh_devices(&self) {
-        {
-            let mut st = self.st.borrow_mut();
-            if st.ts_busy {
-                return;
-            }
-            st.ts_busy = true;
-        }
-        let first = self.st.borrow().ts_updated.is_none();
-        if first {
+    /// Asks Tailscale for the devices (`on_devices`). `asked`: the user waits for the answer.
+    fn refresh_devices(&self, asked: bool) {
+        if asked {
             self.say(self.c.c_ts, self.t.ts_loading, Tone::Muted);
         }
-        enable(self.c.c_refresh, false);
+        if std::mem::replace(&mut self.st.borrow_mut().ts_busy, true) {
+            return; // The answer is on its way.
+        }
         let n = self.notifier.clone();
         if !spawn_thread("tailscale-status", move || n.send(Event::Devices(tailscale::status()))) {
-            self.st.borrow_mut().ts_busy = false;
-            enable(self.c.c_refresh, true);
+            self.on_devices(Err(Problem::Failed("cannot start a thread".into())));
         }
     }
 
     fn on_devices(&self, r: Result<tailscale::Status, Problem>) {
         let t = self.t;
-        let first;
-        let (msg, tone) = {
+        let (msg, tone) = match &r {
+            Ok(s) if !s.running() => ((t.ts_state)(&s.backend_state), Tone::Warn),
+            Ok(s) if s.peers().next().is_none() => (t.ts_none.to_string(), Tone::Muted),
+            Ok(s) => ((t.ts_count)(s.peers().filter(|d| d.online).count(), s.peers().count()), Tone::Muted),
+            Err(Problem::NotInstalled) => (t.ts_not_installed.to_string(), Tone::Bad),
+            Err(Problem::NotRunning) => (t.ts_not_running.to_string(), Tone::Warn),
+            Err(Problem::Failed(e)) => ((t.ts_failed)(e), Tone::Bad),
+        };
+        self.say(self.c.c_ts, &msg, tone);
+        let (first, changed) = {
             let mut st = self.st.borrow_mut();
             st.ts_busy = false;
             st.ts_updated = Some(Instant::now());
-            first = st.devices.is_empty();
-            match r {
-                Ok(status) => {
-                    st.me = status.self_device().cloned();
-                    st.devices = status.peers().cloned().collect();
-                    let (on, all) = (st.devices.iter().filter(|d| d.online).count(), st.devices.len());
-                    if !status.running() {
-                        ((t.ts_state)(&status.backend_state), Tone::Warn)
-                    } else if all == 0 {
-                        (t.ts_none.to_string(), Tone::Muted)
-                    } else {
-                        ((t.ts_count)(on, all), Tone::Muted)
-                    }
-                }
-                Err(p) => {
-                    st.me = None;
-                    st.devices.clear();
-                    match p {
-                        Problem::NotInstalled => (t.ts_not_installed.to_string(), Tone::Bad),
-                        Problem::NotRunning => (t.ts_not_running.to_string(), Tone::Warn),
-                        Problem::Failed(e) => ((t.ts_failed)(&e), Tone::Bad),
-                    }
-                }
-            }
+            let (me, devices) = match r {
+                Ok(s) => (s.self_device().cloned(), s.peers().cloned().collect()),
+                // It gave no answer this time: the last one is the best there is.
+                Err(Problem::Failed(_)) => (st.me.clone(), st.devices.clone()),
+                Err(_) => (None, Vec::new()),
+            };
+            let (first, changed) = (st.devices.is_empty(), st.me != me || st.devices != devices);
+            (st.me, st.devices) = (me, devices);
+            (first, changed)
         };
-        enable(self.c.c_refresh, true);
+        if !changed {
+            return;
+        }
         self.fill_devices();
         if first {
             self.refresh_host_options();
         }
-        self.say(self.c.c_ts, &msg, tone);
         self.update_share_ui();
     }
 
+    /// Shows the devices in the list, touching only the rows that say something else now: filled
+    /// anew, it would flicker, scroll back and lose its place for the keyboard and for screen readers.
     fn fill_devices(&self) {
         let t = self.t;
-        let (rows, selected) = {
-            let st = self.st.borrow();
-            let typed = get_text(self.c.c_host);
-            let rows: Vec<[String; 4]> = st
-                .devices
-                .iter()
-                .map(|d| {
-                    [
-                        d.name.clone(),
-                        d.os_label().to_string(),
-                        d.address().map(|a| a.to_string()).unwrap_or_default(),
-                        if d.online { t.online } else { t.offline }.to_string(),
-                    ]
-                })
-                .collect();
-            (rows, st.devices.iter().position(|d| d.matches(&typed)))
+        let row = |d: &Device| {
+            let address = d.address().map(|a| a.to_string()).unwrap_or_default();
+            [d.name.clone(), d.os_label().to_string(), address, if d.online { t.online } else { t.offline }.to_string()]
         };
+        let rows: Vec<[String; 4]> = self.st.borrow().devices.iter().map(row).collect();
+        let old = self.rows.replace(rows.clone());
         let list = self.c.c_list;
-        self.filling.set(true);
-        unsafe {
-            SendMessageW(list, WM_SETREDRAW, 0, 0);
-            SendMessageW(list, LVM_DELETEALLITEMS, 0, 0);
-            for (i, row) in rows.iter().enumerate() {
-                for (sub, text) in row.iter().enumerate() {
-                    let mut w = wide(text);
-                    let mut item: LVITEMW = std::mem::zeroed();
-                    item.mask = LVIF_TEXT;
-                    item.iItem = i as i32;
-                    item.iSubItem = sub as i32;
-                    item.pszText = w.as_mut_ptr();
-                    if sub == 0 {
-                        SendMessageW(list, LVM_INSERTITEMW, 0, &item as *const _ as LPARAM);
-                    } else {
-                        SendMessageW(list, LVM_SETITEMTEXTW, i, &item as *const _ as LPARAM);
-                    }
-                }
+        for i in (rows.len()..old.len()).rev() {
+            unsafe { SendMessageW(list, LVM_DELETEITEM, i, 0) };
+        }
+        for (i, row) in rows.iter().enumerate().filter(|&(i, row)| old.get(i) != Some(row)) {
+            for (sub, text) in row.iter().enumerate() {
+                let mut w = wide(text);
+                let mut item: LVITEMW = unsafe { std::mem::zeroed() };
+                (item.mask, item.iItem, item.iSubItem, item.pszText) = (LVIF_TEXT, i as i32, sub as i32, w.as_mut_ptr());
+                let msg = if sub == 0 && i >= old.len() { LVM_INSERTITEMW } else { LVM_SETITEMW };
+                unsafe { SendMessageW(list, msg, 0, &item as *const _ as LPARAM) };
             }
-            if let Some(i) = selected {
-                let mut item: LVITEMW = std::mem::zeroed();
-                item.stateMask = LVIS_SELECTED | LVIS_FOCUSED;
+        }
+        self.select_device(&get_text(self.c.c_host));
+    }
+
+    /// Selects the device that `host`, the text of the host field, names; none if it names none.
+    fn select_device(&self, host: &str) {
+        let named = self.st.borrow().devices.iter().position(|d| d.matches(host));
+        let list = self.c.c_list;
+        unsafe {
+            let selected = SendMessageW(list, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as LPARAM);
+            if selected == named.map_or(-1, |i| i as LRESULT) {
+                return;
+            }
+            let mut item: LVITEMW = std::mem::zeroed();
+            if named.is_some() {
                 item.state = LVIS_SELECTED | LVIS_FOCUSED;
-                SendMessageW(list, LVM_SETITEMSTATE, i, &item as *const _ as LPARAM);
+            }
+            item.stateMask = LVIS_SELECTED | item.state;
+            self.selecting.set(true);
+            // (usize::MAX: every one of them.)
+            SendMessageW(list, LVM_SETITEMSTATE, named.unwrap_or(usize::MAX), &item as *const _ as LPARAM);
+            self.selecting.set(false);
+            if let Some(i) = named {
                 SendMessageW(list, LVM_ENSUREVISIBLE, i, 0);
             }
-            SendMessageW(list, WM_SETREDRAW, 1, 0);
-            InvalidateRect(list, null(), 1);
         }
-        self.filling.set(false);
     }
 
     fn device_selected(&self, index: i32) {
@@ -3799,6 +3793,7 @@ impl App {
         let picked = self.st.borrow().recent.get(i).cloned();
         if let Some(text) = picked {
             self.apply_host_options(&text, self.known_device(&text).as_ref());
+            self.select_device(&text);
         }
     }
 
