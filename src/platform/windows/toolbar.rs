@@ -13,6 +13,7 @@ use std::path::PathBuf;
 use std::ptr::{null, null_mut};
 use std::rc::Rc;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -30,6 +31,10 @@ pub const CMD_SOUND: u16 = 1005;
 pub const CMD_PRIVACY: u16 = 1006;
 pub const CMD_FULLSCREEN: u16 = 1007;
 pub const CMD_DISCONNECT: u16 = 1008;
+/// The overlay's button: give up connecting, do not wait for the next attempt, connect again.
+pub const CMD_CANCEL: u16 = 1009;
+pub const CMD_TRY_NOW: u16 = 1010;
+pub const CMD_CONNECT: u16 = 1011;
 /// `CMD_QUALITY + proto::QUALITY_*`.
 pub const CMD_QUALITY: u16 = 1100;
 /// `CMD_SCALE + downscale factor` (1 = full resolution).
@@ -111,20 +116,42 @@ texts! {
     Off => "off", "꺼짐";
     NotOnHost => "Not available on this host.", "이 호스트에서는 사용할 수 없습니다.";
     NotOnThisPc => "Not available on this computer.", "이 컴퓨터에서는 사용할 수 없습니다.";
-    WhileReconnecting => "Unavailable while reconnecting.", "다시 연결하는 동안에는 사용할 수 없습니다.";
+    NeedsConnection => "Available once connected.", "연결되어 있을 때만 사용할 수 있습니다.";
     OpenFolder => "Open folder", "폴더 열기";
     HostMessage => "Message from the host", "호스트 메시지";
+    ConnectingTo => "Connecting to {}…", "{}에 연결하는 중…";
+    Cancel => "Cancel", "취소";
+    WaitingForPicture => "Waiting for the picture…", "화면을 기다리는 중…";
+    ConnectedTo => "Connected to {}.", "{}에 연결되었습니다.";
+    ScreenBlocked => "{} cannot show its screen right now", "{}의 화면을 지금은 표시할 수 없습니다";
+    ScreenBlockedText => "It is locked, or asks for an administrator. The picture comes back when that is over. (The background service can \
+        show these screens too.)",
+        "잠겨 있거나 관리자 권한을 확인하는 창이 떠 있습니다. 그 상태가 끝나면 화면이 다시 표시됩니다. (백그라운드 서비스로 공유하면 이런 화면도 \
+        볼 수 있습니다.)";
     Reconnecting => "Reconnecting to {}…", "{}에 다시 연결하는 중…";
     ReconnectingShort => "Reconnecting…", "다시 연결하는 중…";
     LostBecause => "Connection lost: {}", "연결이 끊어졌습니다: {}";
     AttemptFailed => "Attempt {} failed: {}", "{}번째 시도 실패: {}";
     NextAttempt => "Next attempt in {} s.", "{}초 후 다시 시도합니다.";
     Trying => "Connecting…", "연결하는 중…";
+    TryNow => "Try now", "지금 시도";
     Reconnected => "Reconnected to {}", "{}에 다시 연결되었습니다";
-    GaveUp => "Could not reconnect to {}.\n\nLast error: {}", "{}에 다시 연결하지 못했습니다.\n\n마지막 오류: {}";
-    KickedAgain => "{} closed the connection again right after reconnecting. Another viewer has probably connected to it.",
-        "다시 연결하자마자 {}에서 연결을 닫았습니다. 다른 뷰어가 연결한 것 같습니다.";
-    SessionEnded => "The connection to {} ended: {}", "{} 연결이 끊어졌습니다: {}";
+    // The window without a session: what happened, and what connecting again would do.
+    GaveUp => "Could not reconnect to {}", "{}에 다시 연결하지 못했습니다";
+    CouldNotConnect => "Could not connect to {}", "{}에 연결하지 못했습니다";
+    TakenOver => "Another viewer connected to {}", "다른 뷰어가 {}에 연결했습니다";
+    InUse => "Another viewer is using {}", "다른 뷰어가 {}에 연결되어 있습니다";
+    TakeBackText => "This window's session has ended. Taking it back disconnects the other viewer.",
+        "이 창의 세션은 끝났습니다. 연결을 되찾으면 다른 뷰어의 연결이 끊어집니다.";
+    ClosedAgain => "{} closed the connection again", "{}에서 연결을 다시 닫았습니다";
+    ClosedAgainText => "It did so right after reconnecting: another viewer has probably connected. Reconnecting would disconnect that one.",
+        "다시 연결하자마자 닫혔습니다. 다른 뷰어가 연결한 것 같습니다. 다시 연결하면 그 뷰어의 연결이 끊어집니다.";
+    EndedByHost => "{} ended the session", "{}에서 세션을 끝냈습니다";
+    SessionFailed => "The connection to {} failed", "{} 연결에 문제가 생겼습니다";
+    TryAgain => "Try again", "다시 시도";
+    Reconnect => "Reconnect", "다시 연결";
+    TakeBack => "Take back", "연결 되찾기";
+    NotConnectedShort => "Not connected", "연결 안 됨";
     HostClosed => "the host closed the connection", "호스트가 연결을 닫음";
     NoAnswer => "the host stopped responding", "호스트 응답 없음";
     Received => "Received {}", "{} 받음";
@@ -709,11 +736,11 @@ pub struct BarModel {
     pub status: String,
     /// The same in a few characters ("12 ms", "↑ 45%"), for narrow bars.
     pub status_short: String,
-    /// Show `status` as a warning (not responding, reconnecting).
+    /// Show `status` as a warning (not responding, not connected).
     pub warn: bool,
     /// Transfer progress, 0..=1.
     pub progress: Option<f32>,
-    /// False while reconnecting: session features are disabled.
+    /// False without a session: its features are disabled.
     pub connected: bool,
     pub monitors: Vec<MonitorInfo>,
     pub monitor: u8,
@@ -993,7 +1020,7 @@ fn hint_text(m: &BarModel, item: Item, pinned: bool) -> (String, String) {
     let why = match feature {
         Feature::Unavailable => Some(Txt::NotOnHost),
         Feature::NoLocal => Some(Txt::NotOnThisPc),
-        _ if session_item && !m.connected => Some(Txt::WhileReconnecting),
+        _ if session_item && !m.connected => Some(Txt::NeedsConnection),
         _ => None,
     };
     let body = match why {
@@ -1539,11 +1566,34 @@ pub enum Tone {
     Error,
 }
 
-/// What a toast's button does.
+/// What a panel's button does.
 #[derive(Clone, Debug, PartialEq)]
-pub enum ToastAction {
+pub enum PanelAction {
     /// Show this folder in Explorer (never opens a file).
     OpenFolder(PathBuf),
+    /// Posted to the parent as `WM_COMMAND`: the label, the command and whether it can be used now.
+    Command(Txt, u16, bool),
+}
+
+impl PanelAction {
+    fn label(&self) -> &'static str {
+        match self {
+            PanelAction::OpenFolder(_) => tr(Txt::OpenFolder),
+            PanelAction::Command(label, ..) => tr(*label),
+        }
+    }
+
+    fn enabled(&self) -> bool {
+        !matches!(self, PanelAction::Command(_, _, false))
+    }
+
+    /// Whether both are the same button, usable or not.
+    fn same(&self, other: &PanelAction) -> bool {
+        match (self, other) {
+            (PanelAction::Command(_, a, _), PanelAction::Command(_, b, _)) => a == b,
+            _ => self == other,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -1561,6 +1611,11 @@ enum Part {
 
 const T_EXPIRE: usize = 1;
 const MAX_TOASTS: usize = 4;
+/// How long the overlay has to have shown a button before it takes a click, and before it takes
+/// Enter: neither what was meant for the remote screen it came up over, nor what someone goes on
+/// typing without looking, may press it.
+const SETTLED_CLICK: Duration = Duration::from_millis(400);
+const SETTLED_KEY: Duration = Duration::from_secs(2);
 /// Toast and overlay text is cut to this many lines and characters before it is shown...
 const MAX_TITLE_LINES: usize = 2;
 const MAX_TITLE_CHARS: usize = 160;
@@ -1576,7 +1631,9 @@ struct PanelState {
     tone: Option<Tone>,
     title: String,
     text: String,
-    action: Option<ToastAction>,
+    action: Option<PanelAction>,
+    /// Since when it has had this `action`.
+    since: Instant,
     w: i32,
     h: i32,
     icon_rc: RECT,
@@ -1594,20 +1651,13 @@ fn empty_rect() -> RECT {
 }
 
 fn tone_glyph(kind: PanelKind, tone: Option<Tone>) -> Option<(u16, COLORREF)> {
-    if kind == PanelKind::Overlay {
-        return Some((G_SYNC, WARN));
-    }
-    tone.map(|t| match t {
-        Tone::Info => (G_INFO, INFO),
-        Tone::Success => (G_CHECK, GOOD),
-        Tone::Warning => (G_WARN, WARN),
-        Tone::Error => (G_ERROR, BAD),
-    })
-}
-
-fn action_label(a: &ToastAction) -> &'static str {
-    match a {
-        ToastAction::OpenFolder(_) => tr(Txt::OpenFolder),
+    match tone {
+        Some(Tone::Info) => Some((G_INFO, INFO)),
+        Some(Tone::Success) => Some((G_CHECK, GOOD)),
+        Some(Tone::Warning) => Some((G_WARN, WARN)),
+        Some(Tone::Error) => Some((G_ERROR, BAD)),
+        // The overlay while something is going on.
+        None => (kind == PanelKind::Overlay).then_some((G_SYNC, WARN)),
     }
 }
 
@@ -1629,7 +1679,7 @@ fn layout_panel(hwnd: HWND, s: &mut PanelState) {
     let (tw, mut th, bw, mut bh, aw, rows) = with_dc(hwnd, |dc| {
         let (tw, th) = text_size(dc, f.bold, &s.title, Some(wrap));
         let (bw, bh) = text_size(dc, f.text, &s.text, Some(wrap));
-        let aw = s.action.as_ref().map_or(0, |a| text_size(dc, f.text, action_label(a), None).0 + m.px(24));
+        let aw = s.action.as_ref().map_or(0, |a| (text_size(dc, f.text, a.label(), None).0 + m.px(24)).max(m.px(80)));
         let rows = (text_size(dc, f.bold, "Ag", None).1.max(1), text_size(dc, f.text, "Ag", None).1.max(1));
         (tw.min(wrap), th, bw.min(wrap), bh, aw, rows)
     });
@@ -1671,7 +1721,7 @@ fn layout_panel(hwnd: HWND, s: &mut PanelState) {
 }
 
 /// Creates a hidden panel; the caller positions and shows it.
-fn create_panel(parent: HWND, kind: PanelKind, tone: Option<Tone>, title: &str, text: &str, action: Option<ToastAction>) -> Option<HWND> {
+fn create_panel(parent: HWND, kind: PanelKind, tone: Option<Tone>, title: &str, text: &str, action: Option<PanelAction>) -> Option<HWND> {
     let hwnd = match create_child(parent, "SafeRdpPanel") {
         Ok(h) => h,
         Err(e) => {
@@ -1688,6 +1738,7 @@ fn create_panel(parent: HWND, kind: PanelKind, tone: Option<Tone>, title: &str, 
             title: title.to_string(),
             text: text.to_string(),
             action,
+            since: Instant::now(),
             w: 0,
             h: 0,
             icon_rc: empty_rect(),
@@ -1723,8 +1774,13 @@ fn paint_panel(hwnd: HWND, s: &PanelState) {
     draw_text(dc, f.bold, FG, &s.title, s.title_rc, wrap);
     draw_text(dc, f.text, FG_DIM, &s.text, s.text_rc, wrap);
     if let (Some(r), Some(a)) = (s.action_rc, s.action.as_ref()) {
-        round_rect(dc, &r, m.px(8), if s.hover == Some(Part::Action) { ACCENT_HOVER } else { ACCENT }, None);
-        draw_text(dc, f.text, FG, action_label(a), r, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
+        let (fill, fg) = match (a.enabled(), s.hover == Some(Part::Action)) {
+            (false, _) => (ACCENT_OFF, FG_DISABLED),
+            (true, true) => (ACCENT_HOVER, FG),
+            (true, false) => (ACCENT, FG),
+        };
+        round_rect(dc, &r, m.px(8), fill, None);
+        draw_text(dc, f.text, fg, a.label(), r, DT_SINGLELINE | DT_CENTER | DT_VCENTER);
     }
     if let Some(r) = s.close_rc {
         if s.hover == Some(Part::Close) {
@@ -1758,15 +1814,18 @@ fn close_toast(hwnd: HWND) {
     }
 }
 
-fn run_action(a: &ToastAction) {
+fn run_action(parent: HWND, a: &PanelAction) {
     match a {
-        ToastAction::OpenFolder(dir) => {
+        PanelAction::OpenFolder(dir) => {
             let (verb, path) = (wide("explore"), wide(&dir.to_string_lossy()));
             let r = unsafe { ShellExecuteW(null_mut(), verb.as_ptr(), path.as_ptr(), null(), null(), SW_SHOWNORMAL) };
             if (r as isize) <= 32 {
                 crate::log!("could not open {}", dir.display());
             }
         }
+        PanelAction::Command(_, cmd, _) => unsafe {
+            PostMessageW(parent, WM_COMMAND, *cmd as WPARAM, 0);
+        },
     }
 }
 
@@ -1808,24 +1867,29 @@ unsafe extern "system" fn panel_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARA
             }
             WM_LBUTTONDOWN => {
                 let (x, y) = point(lp);
-                with_state(hwnd, |s: &mut PanelState| s.pressed = part_at(s, x, y));
+                with_state(hwnd, |s: &mut PanelState| {
+                    let settled = s.kind != PanelKind::Overlay || s.since.elapsed() >= SETTLED_CLICK;
+                    let usable = settled && s.action.as_ref().is_some_and(PanelAction::enabled);
+                    s.pressed = part_at(s, x, y).filter(|&p| p != Part::Action || usable);
+                });
                 SetCapture(hwnd);
                 0
             }
             WM_LBUTTONUP => {
                 let (x, y) = point(lp);
                 let clicked = with_state(hwnd, |s: &mut PanelState| {
-                    let p = s.pressed.take();
-                    (p.filter(|&p| part_at(s, x, y) == Some(p)), s.action.clone())
-                });
+                    let p = s.pressed.take().filter(|&p| part_at(s, x, y) == Some(p));
+                    p.map(|p| (p, s.action.clone(), s.parent, s.kind))
+                })
+                .flatten();
                 ReleaseCapture();
-                match clicked {
-                    Some((Some(Part::Action), Some(a))) => {
-                        run_action(&a);
+                if let Some((part, action, parent, kind)) = clicked {
+                    if let (Part::Action, Some(a)) = (part, &action) {
+                        run_action(parent, a);
+                    }
+                    if kind == PanelKind::Toast {
                         close_toast(hwnd);
                     }
-                    Some((Some(Part::Close), _)) => close_toast(hwnd),
-                    _ => {}
                 }
                 0
             }
@@ -1860,7 +1924,7 @@ impl Toasts {
     }
 
     /// Shows a toast. Its text may come from the host: it is cleaned and cut short here.
-    pub fn show(&mut self, tone: Tone, title: &str, text: &str, action: Option<ToastAction>) {
+    pub fn show(&mut self, tone: Tone, title: &str, text: &str, action: Option<PanelAction>) {
         self.prune();
         while self.list.len() >= MAX_TOASTS {
             unsafe { DestroyWindow(self.list.remove(0)) };
@@ -1941,6 +2005,17 @@ fn stack(ph: i32, margin: i32, gap: i32, min_top: i32, heights: &[i32]) -> Vec<i
     tops
 }
 
+/// What the overlay says and offers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Status {
+    /// `None` while something is going on that ends by itself.
+    pub tone: Option<Tone>,
+    pub title: String,
+    pub text: String,
+    /// Its button: a `PanelAction::Command`.
+    pub button: Option<PanelAction>,
+}
+
 /// A status panel centred over the remote screen (e.g. "Reconnecting...").
 pub struct Overlay {
     parent: HWND,
@@ -1952,21 +2027,45 @@ impl Overlay {
         Overlay { parent, hwnd: None }
     }
 
-    pub fn show(&mut self, title: &str, text: &str) {
-        let (title, text) = panel_texts(title, text);
+    pub fn show(&mut self, status: Status) {
+        let (title, text) = panel_texts(&status.title, &status.text);
+        let Status { tone, button, .. } = status;
         match self.hwnd {
             Some(h) => {
-                with_state(h, |s: &mut PanelState| {
-                    if s.title != title || s.text != text {
-                        s.title = title;
-                        s.text = text;
-                        layout_panel(h, s);
+                let changed = with_state(h, |s: &mut PanelState| {
+                    if (s.tone, &s.title, &s.text, &s.action) == (tone, &title, &text, &button) {
+                        return false;
                     }
+                    let same = matches!((&s.action, &button), (Some(a), Some(b)) if a.same(b));
+                    if !same {
+                        s.since = Instant::now();
+                    }
+                    if !same || !button.as_ref().is_some_and(PanelAction::enabled) {
+                        s.pressed = None;
+                    }
+                    (s.tone, s.title, s.text, s.action) = (tone, title, text, button);
+                    true
                 });
+                if changed != Some(true) {
+                    return;
+                }
             }
-            None => self.hwnd = create_panel(self.parent, PanelKind::Overlay, None, &title, &text, None),
+            None => self.hwnd = create_panel(self.parent, PanelKind::Overlay, tone, &title, &text, button),
         }
         self.relayout();
+    }
+
+    pub fn is_shown(&self) -> bool {
+        self.hwnd.is_some()
+    }
+
+    /// The command of its button, for the keyboard (`SETTLED_KEY`).
+    pub fn command(&self) -> Option<u16> {
+        with_state(self.hwnd?, |s: &mut PanelState| match s.action {
+            Some(PanelAction::Command(_, cmd, true)) if s.since.elapsed() >= SETTLED_KEY => Some(cmd),
+            _ => None,
+        })
+        .flatten()
     }
 
     pub fn hide(&mut self) {
@@ -2174,8 +2273,8 @@ mod tests {
         let (title, _) = hint_text(&m, Item::Clipboard, false);
         assert!(title.ends_with(tr(Txt::On)));
         m.connected = false;
-        assert!(hint_text(&m, Item::SendFiles, false).1.ends_with(tr(Txt::WhileReconnecting)));
-        assert!(!hint_text(&m, Item::Disconnect, false).1.contains(tr(Txt::WhileReconnecting)));
+        assert!(hint_text(&m, Item::SendFiles, false).1.ends_with(tr(Txt::NeedsConnection)));
+        assert!(!hint_text(&m, Item::Disconnect, false).1.contains(tr(Txt::NeedsConnection)));
         assert_eq!(command(Item::Disconnect), Some(CMD_DISCONNECT));
         assert_eq!(command(Item::Quality), None);
     }

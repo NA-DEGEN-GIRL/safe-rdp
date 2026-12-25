@@ -1,6 +1,8 @@
 //! Viewer: a Win32 window that renders the remote screen and forwards keyboard and mouse,
 //! with a connection bar (monitor, quality, scale, Ctrl+Alt+Del, clipboard, files, sound,
-//! privacy screen), toasts for events, and automatic reconnects when the link drops.
+//! privacy screen), toasts for events, and automatic reconnects when the link drops. The window
+//! also says what it is doing while there is no picture, and stays, with a way to connect again,
+//! when a session is over for good (`Phase`).
 //!
 //! Hotkeys (handled locally, never forwarded):
 //!   Ctrl+Alt+Enter  toggle full screen
@@ -8,15 +10,16 @@
 //!   Ctrl+Alt+1..9   show the host's monitor 1..9, Ctrl+Alt+0 all of them (a host with
 //!                   several monitors only; otherwise they go to the host)
 //!
-//! Threads: the UI thread owns the window, the chrome and `Ui` (thread-local). Each session
-//! has a writer thread draining its `OutQueue`, a reader thread (frames, clipboard, audio,
-//! downloads) and, while files are being sent, an uploader. Session threads reach the UI
-//! through `App::events` + `WM_APP_EVENT`. A reconnect replaces the whole `Session`;
-//! anything still arriving from an old one is recognised by its generation number.
+//! Threads: the UI thread owns the window, the chrome and `Ui` (thread-local). Connecting takes
+//! a thread of its own. Each session has a writer thread draining its `OutQueue`, a reader
+//! thread (frames, clipboard, audio, downloads) and, while files are being sent, an uploader.
+//! These threads reach the UI through `App::events` + `WM_APP_EVENT`. A reconnect replaces the
+//! whole `Session`; anything still arriving from an old one is recognised by its generation
+//! number.
 
 use super::capture::CURSOR_IDS;
 use super::clipboard::Clipboard;
-use super::toolbar::{self, Bar, BarModel, Feature, Overlay, ToastAction, Toasts, Tone, Txt, tr, trf};
+use super::toolbar::{self, Bar, BarModel, Feature, Overlay, PanelAction, Status, Toasts, Tone, Txt, tr, trf};
 use crate::channel::{RecordReader, RecordWriter};
 use crate::codec::Rect;
 use crate::files;
@@ -33,7 +36,7 @@ use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -60,7 +63,18 @@ const T_RECONNECT: usize = 2;
 const T_FRAME: usize = 3;
 /// What was painted unsmoothed while it moved is to be smoothed (`Scaling::Rough`).
 const T_REFINE: usize = 4;
+/// The window has waited long enough for its first picture and comes up without one.
+const T_SHOW: usize = 5;
 const TICK_MS: u32 = 250;
+/// A host that is near answers and sends its picture within this time: the window then comes up
+/// with it, instead of saying for a blink that it is connecting.
+const SHOW_AFTER_MS: u32 = 300;
+/// How long a new session may be without a picture before the window says that it waits for it.
+const PICTURE_SOON: Duration = Duration::from_millis(500);
+/// The size (at 100 % scale) of the remote screen the window is made for until the real one is known.
+const FIRST_SIZE: (usize, usize) = (720, 405);
+/// A `tick` this late means that the computer was asleep.
+const ASLEEP: Duration = Duration::from_secs(10);
 
 const MOD_CTRL: u8 = 1;
 const MOD_ALT: u8 = 2;
@@ -76,8 +90,6 @@ const EVENTS_PER_WAKE: usize = 16;
 const NOTICE_GAP: Duration = Duration::from_secs(1);
 const MAX_HOST_NAME: usize = 64;
 const MAX_HOST_TEXT: usize = 4096;
-/// Largest remote screen accepted (keeps a hostile size from exhausting memory).
-const MAX_PIXELS: usize = 64 << 20;
 /// Most files queued from one selection or drop.
 const MAX_BATCH: usize = 1000;
 /// How long the floating bar stays after being revealed.
@@ -136,15 +148,15 @@ struct App {
     /// How far the 1:1 picture is scrolled (`pan_for`).
     pan_x: AtomicI32,
     pan_y: AtomicI32,
-    /// The live session; `None` while reconnecting.
+    /// The live session; `None` while there is none (`Phase`).
     session: Mutex<Option<Arc<Session>>>,
     events: Mutex<VecDeque<Event>>,
 }
 
 static APP: OnceLock<App> = OnceLock::new();
 
-/// True once the viewer window exists (later errors are reported in the window).
-fn window_shown() -> bool {
+/// True once the viewer window exists (it reports later errors itself).
+fn window_exists() -> bool {
     APP.get().is_some_and(|a| a.hwnd.load(Ordering::SeqCst) != 0)
 }
 
@@ -242,7 +254,7 @@ fn enqueue(q: &mut VecDeque<Event>, mut ev: Event) -> bool {
 enum Event {
     Ended { generation: u64, kind: EndKind, reason: String, lifetime: Duration, since_notice: Option<Duration> },
     Attempt { id: u64, result: Result<Connection> },
-    Toast { generation: u64, tone: Tone, title: String, text: String, action: Option<ToastAction> },
+    Toast { generation: u64, tone: Tone, title: String, text: String, action: Option<PanelAction> },
     Notice { generation: u64, text: String },
     /// The latest of `states` host `State`s for `key` (more than one once merged in the queue).
     State { generation: u64, key: u8, value: u32, states: u32 },
@@ -284,6 +296,10 @@ struct Session {
     rx_bytes: AtomicU64,
     pulse: Arc<core::Pulse>,
     last_notice_ms: AtomicU64,
+    /// A picture of this session has been shown.
+    picture: AtomicBool,
+    /// The host said that it cannot show its screen (`SCREEN_BLOCKED`), and no picture came since.
+    blocked: AtomicBool,
     /// Play incoming audio.
     sound: AtomicBool,
     pull: Mutex<Pull>,
@@ -334,7 +350,7 @@ impl Session {
         lock(&self.clipboard).take();
     }
 
-    fn toast(&self, tone: Tone, title: String, text: String, action: Option<ToastAction>) {
+    fn toast(&self, tone: Tone, title: String, text: String, action: Option<PanelAction>) {
         APP.get().unwrap().post(Event::Toast { generation: self.generation, tone, title, text, action });
     }
 
@@ -456,6 +472,65 @@ impl Reconnect {
     }
 }
 
+/// Where the window stands with its host.
+enum Phase {
+    /// Connecting because the user asked for it: the attempt, and what `Cancel` goes back to
+    /// (`None` for the first connection: it closes the window).
+    Connecting { attempt: u64, before: Option<Stopped> },
+    /// There is a session (until `Event::Ended` says otherwise).
+    Live,
+    /// The link was lost: connecting again by itself.
+    Reconnecting(Reconnect),
+    /// No session, and none until the user asks for one, or the computer wakes up if a series
+    /// of reconnects ended for want of a network.
+    Stopped(Stopped, Option<Reconnect>),
+}
+
+/// Why there is no session any more, as the overlay says it.
+struct Stopped {
+    title: String,
+    text: String,
+    /// The label of the button that connects again; `None` where that would not help.
+    offer: Option<Txt>,
+    /// The same in one line, for whoever started the viewer.
+    error: String,
+}
+
+impl Stopped {
+    /// The session ended for good. `reason`: in words for the user; `notice`: what the host said
+    /// just before it closed the connection.
+    fn session(host: &str, kind: EndKind, reason: &str, notice: Option<&str>) -> Stopped {
+        let (title, text, offer, error) = match (kind, notice) {
+            (EndKind::Closed, Some(TAKEN_OVER)) => (Txt::TakenOver, tr(Txt::TakeBackText), Txt::TakeBack, TAKEN_OVER),
+            (EndKind::Closed, Some(n)) => (Txt::EndedByHost, n, Txt::Reconnect, n),
+            (EndKind::Closed, None) => (Txt::ClosedAgain, tr(Txt::ClosedAgainText), Txt::Reconnect, reason),
+            _ => (Txt::SessionFailed, reason, Txt::Reconnect, reason),
+        };
+        Stopped { title: trf(title, &[&host]), text: text.to_string(), offer: Some(offer), error: host_line(error) }
+    }
+
+    /// Connecting failed with `e`: by hand, or for the last time since the link was lost (`lost`).
+    fn attempt(host: &str, e: &Error, lost: bool) -> Stopped {
+        let error = e.to_string();
+        let failed = trf(if lost { Txt::GaveUp } else { Txt::CouldNotConnect }, &[&host]);
+        let again = if lost { Txt::Reconnect } else { Txt::TryAgain };
+        let refused = error.strip_prefix(core::REFUSED);
+        let (title, text, offer) = match (refused, toolbar::advice(core::failure(&error), host, false)) {
+            (Some(IN_USE), _) => (trf(Txt::InUse, &[&host]), tr(Txt::TakeBackText).to_string(), Some(Txt::TakeBack)),
+            (Some(why), _) => (failed, host_text(why, false), Some(again)),
+            (None, advice) => {
+                let offer = core::retryable(e).then_some(again);
+                match advice {
+                    Some((what, how)) if lost => (failed, format!("{what}\n{how}"), offer),
+                    Some((what, how)) => (what, how.to_string(), offer),
+                    None => (failed, short_error(&error), offer),
+                }
+            }
+        };
+        Stopped { title, text, offer, error }
+    }
+}
+
 /// UI-thread state. Lives in `UI`; handlers borrow it briefly and never across calls that
 /// run a modal loop (menus, dialogs, message boxes).
 struct Ui {
@@ -483,15 +558,22 @@ struct Ui {
     generation: u64,
     /// The latest session's reader thread.
     reader: Option<std::thread::JoinHandle<()>>,
-    reconnect: Option<Reconnect>,
-    next_attempt: u64,
+    phase: Phase,
+    /// The latest attempt to connect (`attempt`).
+    attempts: u64,
+    /// Nobody reads what this process prints (`run`): the window itself says why the first
+    /// connection failed.
+    alone: bool,
+    /// The window has come up (`show_window`).
+    shown: bool,
+    /// The latest `tick`, by a clock that also runs while the computer sleeps.
+    ticked: SystemTime,
     last_notice: Option<String>,
     /// `last_notice` still needs a toast, and when the latest such toast appeared.
     notice_waiting: bool,
     notice_shown: Option<Instant>,
     /// Set once the window is going away; later events are ignored.
     closing: bool,
-    exit_error: Option<String>,
 }
 
 thread_local! {
@@ -509,46 +591,39 @@ fn with_ui<R>(f: impl FnOnce(&mut Ui) -> R) -> Option<R> {
 /// Follow-up work that must run outside the `Ui` borrow.
 enum After {
     Nothing,
-    Quit(Option<String>),
+    /// The first connection is made, to a screen of this size.
+    Connected(usize, usize),
+    Quit,
     ChooseFiles,
     ToggleFullscreen,
 }
 
-/// Runs the viewer. When started from a shortcut or Explorer the console exists only for us:
-/// hide it, and report errors that happen before the window appears in a message box.
+/// Runs the viewer. Started from a shortcut or Explorer, it has a console only of its own (or
+/// none): hide it, and leave what there is to say to the window.
 pub fn run(target: &str, opts: ViewerOptions, psk: Secret<32>) -> Result<()> {
-    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
-    let own_console = unsafe {
-        let mut pids = [0u32; 4];
-        GetConsoleProcessList(pids.as_mut_ptr(), 4) == 1
-    };
-    if own_console {
-        unsafe { FreeConsole() };
+    let alone = super::launcher::started_from_explorer();
+    if alone {
+        unsafe { windows_sys::Win32::System::Console::FreeConsole() };
     }
-    let r = run_window(target, opts, psk);
-    if let (true, false, Err(e)) = (own_console, window_shown(), &r) {
+    let r = run_window(target, opts, psk, alone);
+    if let (true, false, Err(e)) = (alone, window_exists(), &r) {
         let (text, title) = (wide(&e.to_string()), wide("safe-rdp"));
         unsafe { MessageBoxW(null_mut(), text.as_ptr(), title.as_ptr(), MB_ICONERROR | MB_OK) };
     }
     r
 }
 
-fn run_window(target: &str, mut opts: ViewerOptions, psk: Secret<32>) -> Result<()> {
+fn run_window(target: &str, mut opts: ViewerOptions, psk: Secret<32>, alone: bool) -> Result<()> {
     // Names this window's connections to the host, so that its automatic reconnects take back
     // only the session it lost, never one another viewer has started since. The first hello is
     // the five-byte one every host takes; `connect` names the session only to a host that
     // announced `F_INSTANCE`.
     opts.instance = core::new_instance()?;
-    let conn = core::connect(target, &opts, &psk)?;
-    let (w, h) = (conn.width, conn.height);
-    if w * h > MAX_PIXELS {
-        bail!("the host's screen ({w}x{h}) is too large");
-    }
     let app = App {
         hwnd: AtomicUsize::new(0),
-        fb: core::FrameLock::new(Framebuffer::new(w, h)),
-        fb_w: AtomicU32::new(w as u32),
-        fb_h: AtomicU32::new(h as u32),
+        fb: core::FrameLock::new(Framebuffer::new(0, 0)),
+        fb_w: AtomicU32::new(0),
+        fb_h: AtomicU32::new(0),
         resized: AtomicBool::new(false),
         top: AtomicI32::new(0),
         cursor: AtomicU8::new(Cursor::Arrow as u8),
@@ -581,7 +656,7 @@ fn run_window(target: &str, mut opts: ViewerOptions, psk: Secret<32>) -> Result<
     app.hwnd.store(hwnd as usize, Ordering::SeqCst);
     let bar = Bar::create(hwnd)?;
     app.top.store(bar.docked_height(), Ordering::SeqCst);
-    fit_window(hwnd, w, h, bar.docked_height());
+    fit_window(hwnd, FIRST_SIZE.0, FIRST_SIZE.1, bar.docked_height());
 
     let prefs = Prefs {
         quality: opts.quality,
@@ -591,15 +666,12 @@ fn run_window(target: &str, mut opts: ViewerOptions, psk: Secret<32>) -> Result<
         privacy: opts.privacy,
         clipboard: opts.clipboard,
     };
-    if opts.clipboard && conn.flags & F_CLIPBOARD == 0 {
-        log!("host has clipboard sharing disabled");
-    }
     let ui = Ui {
         hwnd,
         target: target.to_string(),
         psk: Arc::new(psk),
         prefs,
-        host: String::new(),
+        host: target.to_string(),
         monitors: Vec::new(),
         flags: 0,
         view_only: opts.view_only,
@@ -615,35 +687,26 @@ fn run_window(target: &str, mut opts: ViewerOptions, psk: Secret<32>) -> Result<
         mbps: 0.0,
         generation: 0,
         reader: None,
-        reconnect: None,
-        next_attempt: 0,
+        phase: Phase::Connecting { attempt: 0, before: None },
+        attempts: 0,
+        alone,
+        shown: false,
+        ticked: SystemTime::now(),
         last_notice: None,
         notice_waiting: false,
         notice_shown: None,
         closing: false,
-        exit_error: None,
         opts,
     };
-    let fullscreen = ui.opts.fullscreen;
     UI.with(|cell| *cell.borrow_mut() = Some(ui));
-    with_ui(|ui| {
-        ui.install(conn, false);
-        ui.refresh_bar();
-    });
-
     unsafe {
         DragAcceptFiles(hwnd, 1);
         // Locking and unlocking (Win+L, Ctrl+Alt+Del) hide key releases from the hook.
         WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
-        ShowWindow(hwnd, SW_SHOW);
         SetTimer(hwnd, T_TICK, TICK_MS, None);
+        SetTimer(hwnd, T_SHOW, SHOW_AFTER_MS, None);
     }
-    if !hook_keyboard(app) {
-        log!("warning: keyboard hook unavailable; system shortcuts stay local");
-    }
-    if fullscreen {
-        toggle_fullscreen(hwnd);
-    }
+    with_ui(|ui| ui.connect());
 
     unsafe {
         let mut msg: MSG = std::mem::zeroed();
@@ -670,9 +733,9 @@ fn run_window(target: &str, mut opts: ViewerOptions, psk: Secret<32>) -> Result<
     lock(&app.events).clear();
     // Wipe the remote screen contents before exiting.
     app.ui_fb().clear();
-    match ui.and_then(|u| u.exit_error) {
-        Some(e) => Err(e.into()),
-        None => Ok(()),
+    match ui.map(|u| u.phase) {
+        Some(Phase::Stopped(s, _)) => Err(s.error.into()),
+        _ => Ok(()),
     }
 }
 
@@ -783,6 +846,10 @@ fn read_session(
                 }
             }
             ServerMsg::Pong(t) => s.pulse.pong(t),
+            ServerMsg::Notice(text) if text == SCREEN_BLOCKED => {
+                log!("host: {text}");
+                s.blocked.store(true, Ordering::SeqCst);
+            }
             ServerMsg::Notice(text) => {
                 let text = host_text(&text, true);
                 log!("host: {}", host_line(&text));
@@ -819,6 +886,8 @@ fn apply_tiles(app: &App, s: &Session, dec: &mut core::TileDecoder, p: &[u8]) ->
         s.send(ClientMsg::Ack(u.frame));
     }
     if u.shown {
+        s.picture.store(true, Ordering::SeqCst);
+        s.blocked.store(false, Ordering::SeqCst);
         post_once(app.hwnd(), &app.frame_posted, WM_APP_FRAME);
     }
     Ok(u.last)
@@ -906,7 +975,7 @@ impl Downloads {
                     Tone::Success,
                     trf(Txt::Received, &[&name]),
                     trf(Txt::SavedTo, &[&path.display()]),
-                    folder.map(ToastAction::OpenFolder),
+                    folder.map(PanelAction::OpenFolder),
                 );
             }
             Err(e) => s.toast(Tone::Error, trf(Txt::ReceiveFailed, &[&name]), e.to_string(), None),
@@ -1031,7 +1100,7 @@ fn send_file(s: &Session, path: &Path, id: u32) -> Result<bool> {
 impl Ui {
     /// Makes `conn` the live session and starts its threads.
     fn install(&mut self, conn: Connection, reconnected: bool) {
-        let Connection { host_name, monitors, monitor, stream, pulse, reader, writer, flags, .. } = conn;
+        let Connection { host_name, monitors, monitor, stream, pulse, reader, writer, flags, width, height, .. } = conn;
         self.generation += 1;
         let view_only = self.opts.view_only || flags & F_VIEW_ONLY != 0;
         let session = Arc::new(Session {
@@ -1047,6 +1116,8 @@ impl Ui {
             rx_bytes: AtomicU64::new(0),
             pulse,
             last_notice_ms: AtomicU64::new(UNSET),
+            picture: AtomicBool::new(false),
+            blocked: AtomicBool::new(false),
             sound: AtomicBool::new(self.prefs.audio && flags & F_AUDIO != 0),
             pull: Mutex::new(Pull::default()),
             clipboard: Mutex::new(None),
@@ -1055,7 +1126,11 @@ impl Ui {
         // Shown in the title, the bar, toasts and message boxes: no bidi tricks, bounded.
         let host_name = toolbar::clean_text(&host_name, false, MAX_HOST_NAME);
         self.host = if host_name.is_empty() { self.target.clone() } else { host_name };
-        APP.get().unwrap().monitors.store(monitors.len(), Ordering::SeqCst);
+        let app = APP.get().unwrap();
+        app.monitors.store(monitors.len(), Ordering::SeqCst);
+        // Where the pointer is on the remote screen counts before its first picture is here.
+        app.fb_w.store(width as u32, Ordering::SeqCst);
+        app.fb_h.store(height as u32, Ordering::SeqCst);
         self.monitors = monitors;
         self.prefs.monitor = monitor;
         // The hello left the quality to a host that will not say which it uses (an earlier
@@ -1098,7 +1173,7 @@ impl Ui {
         }
         // An earlier session's reader was stopped with its session and ends by itself.
         self.reader = r.ok();
-        *lock(&APP.get().unwrap().session) = Some(session);
+        *lock(&app.session) = Some(session);
         let title = wide(&if self.host == self.target {
             format!("{} - safe-rdp", self.host)
         } else {
@@ -1122,8 +1197,9 @@ impl Ui {
         }
     }
 
-    /// The hello of an automatic reconnect.
-    fn hello_options(&self) -> ViewerOptions {
+    /// What to ask the host for: by hand, or as an automatic reconnect (`by_itself`), which takes
+    /// back this window's own session only.
+    fn hello_options(&self, by_itself: bool) -> ViewerOptions {
         let announced = self.flags & F_INSTANCE != 0;
         ViewerOptions {
             fullscreen: false,
@@ -1137,12 +1213,63 @@ impl Ui {
             audio: self.prefs.audio,
             privacy: self.prefs.privacy,
             instance: self.opts.instance,
-            reconnect: true,
+            reconnect: by_itself,
             // Only a host that announced it takes the instance in the hello: an older one rejects
             // that hello after replacing its viewer. Without it, an older host takes the hello as
-            // any other, and a newer one lets it in only while nobody is connected.
-            instance_in_hello: self.reconnect.as_ref().map_or(announced, |rc| rc.names(announced)),
+            // any other, and a newer one lets a reconnect in only while nobody is connected.
+            instance_in_hello: matches!(&self.phase, Phase::Reconnecting(rc) if by_itself && rc.names(announced)),
         }
+    }
+
+    /// Starts connecting; `Event::Attempt` with the returned number tells how it went.
+    fn attempt(&mut self, by_itself: bool) -> u64 {
+        self.attempts += 1;
+        let id = self.attempts;
+        let (target, psk, opts) = (self.target.clone(), self.psk.clone(), self.hello_options(by_itself));
+        let spawned = std::thread::Builder::new().name("connect".into()).spawn(move || {
+            let result = core::connect(&target, &opts, &*psk);
+            APP.get().unwrap().post(Event::Attempt { id, result });
+        });
+        if spawned.is_err() {
+            APP.get().unwrap().post(Event::Attempt { id, result: Err("cannot start a thread".into()) });
+        }
+        id
+    }
+
+    /// Connects because the user asked for it: as any viewer started by hand, in place of the
+    /// host's current one.
+    fn connect(&mut self) {
+        let attempt = self.attempt(false);
+        let before = match std::mem::replace(&mut self.phase, Phase::Live) {
+            Phase::Stopped(s, _) => Some(s),
+            _ => None,
+        };
+        self.enter(Phase::Connecting { attempt, before });
+    }
+
+    /// Changes to phase `p`, with the chrome that goes with it.
+    fn enter(&mut self, p: Phase) {
+        self.phase = p;
+        // Without a session the bar stays: it says so, and it has the way out.
+        self.bar.set_keep_visible(!matches!(self.phase, Phase::Live));
+        self.refresh_overlay();
+        self.refresh_bar();
+    }
+
+    /// There is no session, and none follows by itself: says so and offers to connect again.
+    /// `series`: the reconnects that led to it, to be taken up when the computer wakes up.
+    fn stop(&mut self, s: Stopped, series: Option<Reconnect>) {
+        log!("{}: {}", s.title, host_line(&s.text));
+        // Nobody may be there to see it: no picture of the remote screen is left standing.
+        let app = APP.get().unwrap();
+        app.ui_fb().clear();
+        app.fb_w.store(0, Ordering::SeqCst);
+        app.fb_h.store(0, Ordering::SeqCst);
+        unsafe {
+            KillTimer(self.hwnd, T_RECONNECT);
+            InvalidateRect(self.hwnd, null(), 0);
+        }
+        self.enter(Phase::Stopped(s, series));
     }
 
     fn handle(&mut self, ev: Event) -> After {
@@ -1162,8 +1289,9 @@ impl Ui {
             }
             Event::Notice { generation, text } => {
                 if generation == self.generation {
+                    // The end that follows this one is told in the user's language (`Stopped`).
+                    self.notice_waiting = text != TAKEN_OVER;
                     self.last_notice = Some(text);
-                    self.notice_waiting = true;
                     self.show_notice();
                 }
                 After::Nothing
@@ -1200,7 +1328,7 @@ impl Ui {
     }
 
     fn on_ended(&mut self, generation: u64, kind: EndKind, reason: String, lifetime: Duration, since_notice: Option<Duration>) -> After {
-        if generation != self.generation || self.reconnect.is_some() {
+        if generation != self.generation || !matches!(self.phase, Phase::Live) {
             return After::Nothing;
         }
         let session = APP.get().unwrap().session();
@@ -1210,104 +1338,174 @@ impl Ui {
         log!("connection to {} lost: {reason}", self.host);
         let reason = reason_text(kind, &reason);
         if !core::should_reconnect(kind, lifetime, reconnected, since_notice) {
-            let message = match (kind, &self.last_notice) {
-                // One line: the message also ends up in the log as the viewer's last error.
-                (EndKind::Closed, Some(n)) if since_notice.is_some_and(|d| d < core::NOTICE_GRACE) => {
-                    trf(Txt::SessionEnded, &[&self.host, &host_line(n)])
-                }
-                (EndKind::Closed, _) if reconnected => trf(Txt::KickedAgain, &[&self.host]),
-                _ => trf(Txt::SessionEnded, &[&self.host, &reason]),
-            };
-            return After::Quit(Some(message));
+            let notice = self.last_notice.as_deref().filter(|_| since_notice.is_some_and(|d| d < core::NOTICE_GRACE));
+            self.stop(Stopped::session(&self.host, kind, &reason, notice), None);
+            return After::Nothing;
         }
         dim_framebuffer();
-        let now = Instant::now();
-        let delay = core::reconnect_delay(0);
-        self.reconnect = Some(Reconnect {
-            since: now,
+        let rc = Reconnect {
+            since: Instant::now(),
             attempt: 0,
-            due: Some(now + delay),
+            due: None,
             in_flight: None,
             cause: reason,
             last_error: None,
             instance_unanswered: false,
             unnamed,
-        });
-        unsafe { SetTimer(self.hwnd, T_RECONNECT, delay.as_millis() as u32, None) };
-        self.bar.set_keep_visible(true);
-        self.refresh_overlay();
-        self.refresh_bar();
+        };
+        self.wait_for_attempt(rc);
         After::Nothing
     }
 
+    /// Goes on with a series of reconnects: its next attempt comes after its delay.
+    fn wait_for_attempt(&mut self, mut rc: Reconnect) {
+        let delay = core::reconnect_delay(rc.attempt);
+        rc.due = Some(Instant::now() + delay);
+        unsafe { SetTimer(self.hwnd, T_RECONNECT, delay.as_millis() as u32, None) };
+        self.enter(Phase::Reconnecting(rc));
+    }
+
+    /// The next attempt of a series of reconnects, now.
     fn launch_attempt(&mut self) {
         unsafe { KillTimer(self.hwnd, T_RECONNECT) };
-        let (target, psk, opts) = (self.target.clone(), self.psk.clone(), self.hello_options());
-        let id = self.next_attempt + 1;
-        let Some(rc) = self.reconnect.as_mut() else { return };
-        if rc.in_flight.is_some() {
+        if !matches!(&self.phase, Phase::Reconnecting(rc) if rc.in_flight.is_none()) {
             return;
         }
-        self.next_attempt = id;
-        rc.in_flight = Some(id);
-        rc.due = None;
-        let spawned = std::thread::Builder::new().name("reconnect".into()).spawn(move || {
-            let result = core::connect(&target, &opts, &*psk);
-            APP.get().unwrap().post(Event::Attempt { id, result });
-        });
-        if spawned.is_err() {
-            rc.in_flight = None;
-            rc.due = Some(Instant::now() + Duration::from_secs(1));
-            unsafe { SetTimer(self.hwnd, T_RECONNECT, 1000, None) };
+        let id = self.attempt(true);
+        if let Phase::Reconnecting(rc) = &mut self.phase {
+            (rc.in_flight, rc.due) = (Some(id), None);
         }
         self.refresh_overlay();
     }
 
     fn on_attempt(&mut self, id: u64, result: Result<Connection>) -> After {
-        let Some(rc) = self.reconnect.as_mut() else { return After::Nothing };
-        if rc.in_flight != Some(id) {
-            return After::Nothing;
-        }
-        rc.in_flight = None;
-        match result {
+        let by_itself = match &self.phase {
+            Phase::Connecting { attempt, .. } if *attempt == id => false,
+            Phase::Reconnecting(rc) if rc.in_flight == Some(id) => true,
+            // Given up meanwhile: its connection, if it made one, closes here.
+            _ => return After::Nothing,
+        };
+        let first = self.generation == 0;
+        let e = match result {
             Ok(conn) => {
-                self.reconnect = None;
-                self.install(conn, true);
-                self.overlay.hide();
-                self.bar.set_keep_visible(false);
-                self.toasts.show(Tone::Success, &trf(Txt::Reconnected, &[&self.host]), "", None);
-                self.refresh_bar();
-                After::Nothing
-            }
-            Err(e) => {
-                log!("reconnect failed: {e}");
-                if !rc.failed(&e, self.flags & F_INSTANCE != 0) {
-                    return After::Quit(Some(trf(Txt::GaveUp, &[&self.host, &e])));
+                let (w, h) = (conn.width, conn.height);
+                self.install(conn, by_itself);
+                self.enter(Phase::Live);
+                if by_itself {
+                    self.toasts.show(Tone::Success, &trf(Txt::Reconnected, &[&self.host]), "", None);
                 }
-                let delay = core::reconnect_delay(rc.attempt);
-                rc.due = Some(Instant::now() + delay);
-                unsafe { SetTimer(self.hwnd, T_RECONNECT, delay.as_millis() as u32, None) };
-                self.refresh_overlay();
-                After::Nothing
+                return if first { After::Connected(w, h) } else { After::Nothing };
             }
+            Err(e) => e,
+        };
+        let announced = self.flags & F_INSTANCE != 0;
+        match std::mem::replace(&mut self.phase, Phase::Live) {
+            Phase::Reconnecting(mut rc) => {
+                log!("reconnect failed: {e}");
+                rc.in_flight = None;
+                if rc.failed(&e, announced) {
+                    self.wait_for_attempt(rc);
+                } else {
+                    self.stop(Stopped::attempt(&self.host, &e, true), Some(rc).filter(|_| core::retryable(&e)));
+                }
+            }
+            _ => {
+                self.stop(Stopped::attempt(&self.host, &e, false), None);
+                // Whoever started the viewer is told, and shows it (the launcher, a terminal).
+                if first && !self.alone {
+                    return After::Quit;
+                }
+                log!("cannot connect: {e}");
+            }
+        }
+        After::Nothing
+    }
+
+    /// The computer was asleep, and its network comes back only now: a reconnect does not wait
+    /// for its turn, and starts counting afresh; one given up is taken up again.
+    fn woke_up(&mut self) {
+        match std::mem::replace(&mut self.phase, Phase::Live) {
+            Phase::Reconnecting(mut rc) | Phase::Stopped(_, Some(mut rc)) => {
+                (rc.since, rc.attempt) = (Instant::now(), 0);
+                self.enter(Phase::Reconnecting(rc));
+                self.launch_attempt();
+            }
+            other => self.phase = other,
         }
     }
 
+    /// What the overlay has to say now, if anything.
+    fn status(&self) -> Option<Status> {
+        let button = |label, cmd, usable| Some(PanelAction::Command(label, cmd, usable));
+        Some(match &self.phase {
+            Phase::Connecting { .. } => Status {
+                tone: None,
+                title: trf(Txt::ConnectingTo, &[&self.host]),
+                text: String::new(),
+                button: button(Txt::Cancel, toolbar::CMD_CANCEL, true),
+            },
+            Phase::Live => {
+                let s = APP.get().unwrap().session()?;
+                if s.blocked.load(Ordering::SeqCst) {
+                    let title = trf(Txt::ScreenBlocked, &[&self.host]);
+                    Status { tone: Some(Tone::Info), title, text: tr(Txt::ScreenBlockedText).to_string(), button: None }
+                } else if !s.picture.load(Ordering::SeqCst) && s.start.elapsed() >= PICTURE_SOON {
+                    let text = trf(Txt::ConnectedTo, &[&self.host]);
+                    Status { tone: None, title: tr(Txt::WaitingForPicture).to_string(), text, button: None }
+                } else {
+                    return None;
+                }
+            }
+            Phase::Reconnecting(rc) => {
+                let cause = match &rc.last_error {
+                    Some(e) => trf(Txt::AttemptFailed, &[&rc.attempt, e]),
+                    None => trf(Txt::LostBecause, &[&rc.cause]),
+                };
+                let next = match rc.due {
+                    Some(due) => trf(Txt::NextAttempt, &[&due.saturating_duration_since(Instant::now()).as_secs_f64().ceil()]),
+                    None => tr(Txt::Trying).to_string(),
+                };
+                Status {
+                    tone: None,
+                    title: trf(Txt::Reconnecting, &[&self.host]),
+                    text: format!("{cause}\n{next}"),
+                    button: button(Txt::TryNow, toolbar::CMD_TRY_NOW, rc.due.is_some()),
+                }
+            }
+            Phase::Stopped(s, _) => Status {
+                tone: Some(Tone::Warning),
+                title: s.title.clone(),
+                text: s.text.clone(),
+                button: s.offer.and_then(|label| button(label, toolbar::CMD_CONNECT, true)),
+            },
+        })
+    }
+
     fn refresh_overlay(&mut self) {
-        let Some(rc) = &self.reconnect else { return };
-        let cause = match &rc.last_error {
-            Some(e) => trf(Txt::AttemptFailed, &[&rc.attempt, e]),
-            None => trf(Txt::LostBecause, &[&rc.cause]),
-        };
-        let next = match rc.due {
-            Some(due) => trf(Txt::NextAttempt, &[&due.saturating_duration_since(Instant::now()).as_secs_f64().ceil()]),
-            None => tr(Txt::Trying).to_string(),
-        };
-        let text = format!(
-            "{cause}
-{next}"
-        );
-        self.overlay.show(&trf(Txt::Reconnecting, &[&self.host]), &text);
+        match self.status() {
+            Some(s) => self.overlay.show(s),
+            None => self.overlay.hide(),
+        }
+    }
+
+    /// New pixels are in the framebuffer: what the overlay said of their absence goes. True
+    /// while the window has yet to come up.
+    fn picture_shown(&mut self) -> bool {
+        if self.overlay.is_shown() {
+            self.refresh_overlay();
+        }
+        !self.shown
+    }
+
+    /// The command a key gives while the keys are this computer's: Enter presses the overlay's
+    /// button, Esc gives up connecting.
+    fn overlay_key(&self, vk: u16) -> Option<u16> {
+        let connecting = matches!(self.phase, Phase::Connecting { .. });
+        match vk {
+            VK_RETURN if !connecting => self.overlay.command(),
+            VK_ESCAPE if connecting => Some(toolbar::CMD_CANCEL),
+            _ => None,
+        }
     }
 
     fn on_state(&mut self, key: u8, value: u32, states: u32) {
@@ -1391,14 +1589,35 @@ impl Ui {
 
     fn on_command(&mut self, cmd: u16) -> After {
         let session = APP.get().unwrap().session();
-        let needs_session = !matches!(cmd, toolbar::CMD_FULLSCREEN | toolbar::CMD_DISCONNECT | toolbar::CMD_VIEW_FIT | toolbar::CMD_VIEW_ACTUAL);
-        if needs_session && session.is_none() {
-            self.toasts.show(Tone::Warning, tr(Txt::NotConnected), "", None);
-            return After::Nothing;
-        }
         match cmd {
             toolbar::CMD_FULLSCREEN => return After::ToggleFullscreen,
-            toolbar::CMD_DISCONNECT => return After::Quit(None),
+            toolbar::CMD_DISCONNECT => return After::Quit,
+            toolbar::CMD_VIEW_FIT | toolbar::CMD_VIEW_ACTUAL => {
+                set_actual_size(self.hwnd, cmd == toolbar::CMD_VIEW_ACTUAL);
+                self.refresh_bar();
+                return After::Nothing;
+            }
+            // The overlay's button, unless what it was for is over.
+            toolbar::CMD_CANCEL => {
+                let Phase::Connecting { before, .. } = &mut self.phase else { return After::Nothing };
+                let Some(before) = before.take() else { return After::Quit };
+                self.enter(Phase::Stopped(before, None));
+                return After::Nothing;
+            }
+            toolbar::CMD_TRY_NOW => {
+                self.launch_attempt();
+                return After::Nothing;
+            }
+            toolbar::CMD_CONNECT => {
+                if matches!(self.phase, Phase::Stopped(..)) {
+                    self.connect();
+                }
+                return After::Nothing;
+            }
+            _ if session.is_none() => {
+                self.toasts.show(Tone::Warning, tr(Txt::NotConnected), "", None);
+                return After::Nothing;
+            }
             toolbar::CMD_SAS => {
                 if let Some(s) = session.filter(|s| s.flags & F_SAS != 0 && !s.view_only) {
                     s.send(ClientMsg::Sas);
@@ -1414,7 +1633,6 @@ impl Ui {
                     }
                 }
             }
-            toolbar::CMD_VIEW_FIT | toolbar::CMD_VIEW_ACTUAL => set_actual_size(self.hwnd, cmd == toolbar::CMD_VIEW_ACTUAL),
             toolbar::CMD_SEND_FILES => return After::ChooseFiles,
             toolbar::CMD_GET_FILES => {
                 if let Some(s) = session.filter(|s| s.files_allowed()) {
@@ -1481,15 +1699,17 @@ impl Ui {
 
     /// Periodic work: statistics, the reconnect countdown, the bar.
     fn tick(&mut self) {
+        let before = std::mem::replace(&mut self.ticked, SystemTime::now());
+        if self.ticked.duration_since(before).is_ok_and(|d| d >= ASLEEP) {
+            self.woke_up();
+        }
         if let Some(s) = APP.get().unwrap().session() {
             let (frames, bytes) = (s.frames.load(Ordering::Relaxed), s.rx_bytes.load(Ordering::Relaxed));
             if let Some((fps, mbps)) = self.meter.update(Instant::now(), frames, bytes) {
                 (self.fps, self.mbps) = (fps, mbps);
             }
         }
-        if self.reconnect.is_some() {
-            self.refresh_overlay();
-        }
+        self.refresh_overlay();
         self.show_notice();
         self.refresh_bar();
     }
@@ -1538,7 +1758,12 @@ impl Ui {
         };
         match &session {
             None => {
-                m.status = tr(Txt::ReconnectingShort).to_string();
+                m.status = tr(match self.phase {
+                    Phase::Connecting { .. } => Txt::Trying,
+                    Phase::Stopped(..) => Txt::NotConnectedShort,
+                    _ => Txt::ReconnectingShort,
+                })
+                .to_string();
                 m.status_short = "…".to_string();
                 m.warn = true;
             }
@@ -1580,9 +1805,6 @@ impl Ui {
             self.refresh_bar();
             if floating {
                 self.bar.reveal(3000);
-            }
-            if self.reconnect.is_some() {
-                self.bar.set_keep_visible(true);
             }
         }
         self.bar.relayout();
@@ -1692,6 +1914,7 @@ fn dispatch_events(hwnd: HWND) {
 fn follow_up(hwnd: HWND, after: After) {
     match after {
         After::Nothing => {}
+        After::Connected(w, h) => first_connected(hwnd, w, h),
         After::ToggleFullscreen => toggle_fullscreen(hwnd),
         After::ChooseFiles => {
             let host = with_ui(|ui| ui.host.clone()).unwrap_or_default();
@@ -1705,36 +1928,58 @@ fn follow_up(hwnd: HWND, after: After) {
                 }
             }
         }
-        After::Quit(message) => quit(hwnd, message),
+        After::Quit => quit(hwnd),
     }
 }
 
-/// Ends the viewer: stops the session, shows `message` (if any) and closes the window.
-fn quit(hwnd: HWND, message: Option<String>) {
+/// Brings the window up, once: with the first picture, or without one after `SHOW_AFTER_MS`.
+fn show_window(hwnd: HWND) {
+    // (Busy: the timer comes again.)
+    let Some(shown) = with_ui(|ui| std::mem::replace(&mut ui.shown, true)) else { return };
+    unsafe {
+        KillTimer(hwnd, T_SHOW);
+        if !shown {
+            ShowWindow(hwnd, SW_SHOW);
+        }
+    }
+}
+
+/// The first connection is made, to a `w`x`h` screen: the window takes its shape, and the keys
+/// are the host's from now on.
+fn first_connected(hwnd: HWND, w: usize, h: usize) {
+    let app = APP.get().unwrap();
+    let Some((top, fullscreen)) = with_ui(|ui| (ui.bar.docked_height(), ui.opts.fullscreen)) else { return };
+    // Unless the user has done something with it meanwhile.
+    if !app.is_fullscreen() && unsafe { IsZoomed(hwnd) == 0 && IsIconic(hwnd) == 0 } {
+        fit_window(hwnd, w, h, top);
+        if fullscreen {
+            toggle_fullscreen(hwnd);
+        }
+    }
+    if !hook_keyboard(app) {
+        log!("warning: keyboard hook unavailable; system shortcuts stay local");
+    }
+}
+
+/// Ends the viewer: stops the session and closes the window.
+fn quit(hwnd: HWND) {
     let first = with_ui(|ui| {
         if ui.closing {
             return false;
         }
         ui.closing = true;
-        ui.exit_error = message.clone();
-        ui.reconnect = None;
         ui.drop_session();
         unsafe {
             KillTimer(hwnd, T_TICK);
             KillTimer(hwnd, T_RECONNECT);
+            KillTimer(hwnd, T_SHOW);
         }
         true
     })
     .unwrap_or(true);
-    if !first {
-        return;
+    if first {
+        unsafe { DestroyWindow(hwnd) };
     }
-    if let Some(m) = &message {
-        log!("{}", m.replace("\n\n", " "));
-        let (text, title) = (wide(m), wide("safe-rdp"));
-        unsafe { MessageBoxW(hwnd, text.as_ptr(), title.as_ptr(), MB_ICONWARNING | MB_OK) };
-    }
-    unsafe { DestroyWindow(hwnd) };
 }
 
 // ---------------------------------------------------------------------------------------
@@ -2868,6 +3113,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             WM_APP_FRAME => {
                 app.frame_posted.store(false, Ordering::SeqCst);
                 show_frame(hwnd);
+                if with_ui(|ui| ui.picture_shown()) == Some(true) {
+                    show_window(hwnd);
+                }
                 0
             }
             WM_SIZE => {
@@ -2913,6 +3161,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                         show_frame(hwnd);
                     }
                     T_REFINE => refine(hwnd),
+                    T_SHOW => show_window(hwnd),
                     _ => {}
                 }
                 0
@@ -2937,7 +3186,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 1
             }
             WM_CLOSE => {
-                quit(hwnd, None);
+                quit(hwnd);
                 0
             }
             WM_ACTIVATE => {
@@ -3048,6 +3297,11 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                     if on_key(app, sided_vk(wp as u16, scan, extended), scan, extended, up, false) {
                         return 0;
                     }
+                }
+                let pressed = msg == WM_KEYDOWN && (lp >> 30) & 1 == 0;
+                if let Some(cmd) = pressed.then(|| with_ui(|ui| ui.overlay_key(wp as u16)).flatten()).flatten() {
+                    PostMessageW(hwnd, WM_COMMAND, cmd as WPARAM, 0);
+                    return 0;
                 }
                 DefWindowProcW(hwnd, msg, wp, lp)
             }
@@ -3188,6 +3442,8 @@ mod tests {
             rx_bytes: AtomicU64::new(0),
             pulse: Arc::default(),
             last_notice_ms: AtomicU64::new(UNSET),
+            picture: AtomicBool::new(false),
+            blocked: AtomicBool::new(false),
             sound: AtomicBool::new(false),
             pull: Mutex::new(Pull::default()),
             clipboard: Mutex::new(None),
@@ -3228,6 +3484,39 @@ mod tests {
         assert_eq!(reason_text(EndKind::Network, "os error 10054"), "os error 10054");
         assert_eq!(short_error("cannot connect to 127.0.0.1:47300: refused (os error 10061)"), "refused (os error 10061)");
         assert_eq!(short_error("cannot resolve x: no such host"), "cannot resolve x: no such host");
+    }
+
+    #[test]
+    fn a_session_that_is_over_says_why_and_what_connecting_again_does() {
+        // Replaced by another viewer: only the user takes it back.
+        let s = Stopped::session("desk", EndKind::Closed, tr(Txt::HostClosed), Some(TAKEN_OVER));
+        assert_eq!((s.title, s.offer), (trf(Txt::TakenOver, &[&"desk"]), Some(Txt::TakeBack)));
+        assert_eq!(s.error, TAKEN_OVER);
+        let s = Stopped::attempt("desk", &Error::msg(format!("{}{IN_USE}", core::REFUSED)), true);
+        assert_eq!((s.title, s.offer), (trf(Txt::InUse, &[&"desk"]), Some(Txt::TakeBack)));
+        // The host announced the end, in its own words.
+        let s = Stopped::session("desk", EndKind::Closed, tr(Txt::HostClosed), Some("sharing was\nstopped"));
+        assert_eq!((s.text.as_str(), s.error.as_str()), ("sharing was\nstopped", "sharing was stopped"));
+        assert_eq!((s.title, s.offer), (trf(Txt::EndedByHost, &[&"desk"]), Some(Txt::Reconnect)));
+        // Closed again right after a reconnect; tampered with.
+        let s = Stopped::session("desk", EndKind::Closed, tr(Txt::HostClosed), None);
+        assert_eq!((s.title, s.offer), (trf(Txt::ClosedAgain, &[&"desk"]), Some(Txt::Reconnect)));
+        let s = Stopped::session("desk", EndKind::Fatal, "record authentication failed", Some("earlier"));
+        assert_eq!((s.title, s.text.as_str()), (trf(Txt::SessionFailed, &[&"desk"]), "record authentication failed"));
+        // Given up: what happened last, with the advice for it.
+        let e = Error::msg("cannot connect to 100.64.0.2:47300: refused (os error 10061)");
+        let (what, how) = toolbar::advice(core::Failure::NotSharing, "desk", false).unwrap();
+        let s = Stopped::attempt("desk", &e, true);
+        assert_eq!((s.title, s.text), (trf(Txt::GaveUp, &[&"desk"]), format!("{what}\n{how}")));
+        assert_eq!((s.offer, s.error), (Some(Txt::Reconnect), e.to_string()));
+        // By hand: the advice says it all. Where trying again cannot help, it is not offered.
+        let s = Stopped::attempt("desk", &e, false);
+        assert_eq!((s.title, s.text.as_str(), s.offer), (what, how, Some(Txt::TryAgain)));
+        let e = Error::msg("host failed authentication (wrong key, or someone is impersonating the host)");
+        assert_eq!(Stopped::attempt("desk", &e, false).offer, None);
+        let e = Error::msg("cannot connect to 100.64.0.2:47300: odd (os error 5)");
+        let s = Stopped::attempt("desk", &e, false);
+        assert_eq!((s.title, s.text.as_str()), (trf(Txt::CouldNotConnect, &[&"desk"]), "odd (os error 5)"));
     }
 
     #[test]
@@ -3993,31 +4282,49 @@ mod tests {
     ///
     /// `SRDP_FAKE_KEY_FILE=key.txt cargo test --release fake_host -- --ignored --nocapture`
     /// then `safe-rdp connect 127.0.0.1:47422 --key-file key.txt --view-only`.
-    /// `SRDP_FAKE_DROP_AFTER=<s>` drops the first session after that many seconds and stays
-    /// unreachable for `SRDP_FAKE_DOWN` seconds (default 6), to show the reconnect overlay.
+    /// `SRDP_FAKE_FLAGS=<n>` announces these features instead, `SRDP_FAKE_LATE=<ms>` holds back
+    /// the hello, and as long again the first picture. Lines appended to the file
+    /// `SRDP_FAKE_CONTROL` are carried out as they come (`Control`).
     #[test]
     #[ignore = "manual: serves a scripted fake host until killed"]
     fn fake_host() {
         let port = env_num("SRDP_FAKE_PORT").unwrap_or(47422) as u16;
         let key = crate::keys::load_key_file(&std::env::var("SRDP_FAKE_KEY_FILE").expect("SRDP_FAKE_KEY_FILE")).unwrap();
-        let mut drop_after = env_num("SRDP_FAKE_DROP_AFTER").map(Duration::from_secs);
+        let mut control = Control { file: std::env::var_os("SRDP_FAKE_CONTROL").map(PathBuf::from), done: 0 };
         loop {
             let listener = std::net::TcpListener::bind(("127.0.0.1", port)).unwrap();
             let (sock, peer) = listener.accept().unwrap();
             drop(listener);
             eprintln!("fake host: session from {peer}");
-            let dropped = serve_fake(sock, &key, drop_after.take());
+            let down = serve_fake(sock, &key, &mut control);
             eprintln!("fake host: session ended");
-            if dropped {
-                std::thread::sleep(Duration::from_secs(env_num("SRDP_FAKE_DOWN").unwrap_or(6)));
-            }
+            std::thread::sleep(Duration::from_secs(down));
         }
     }
 
-    /// Serves one fake session; returns true if it was dropped on purpose.
-    fn serve_fake(sock: TcpStream, key: &Secret<32>, drop_after: Option<Duration>) -> bool {
+    /// What a fake host is told while it runs: `notice <text>` (or `notice blocked`, `notice
+    /// taken` for the two hosts have), `state <key> <value>`, `still` and `move` for the picture,
+    /// `close` for the session, `drop <s>` to be unreachable that long as well, and `refuse` to
+    /// turn the next viewer away as one in use.
+    struct Control {
+        file: Option<PathBuf>,
+        done: usize,
+    }
+
+    impl Control {
+        fn next(&mut self) -> Vec<String> {
+            let text = self.file.as_ref().and_then(|f| std::fs::read_to_string(f).ok()).unwrap_or_default();
+            let new: Vec<String> = text.lines().skip(self.done).map(str::to_string).collect();
+            self.done += new.len();
+            new
+        }
+    }
+
+    /// Serves one fake session; returns for how long the host is then unreachable, in seconds.
+    fn serve_fake(sock: TcpStream, key: &Secret<32>, control: &mut Control) -> u64 {
         use crate::channel;
-        let Ok(keys) = channel::server_handshake(&mut &sock, &key.0) else { return false };
+        let late = Duration::from_millis(env_num("SRDP_FAKE_LATE").unwrap_or(0));
+        let Ok(keys) = channel::server_handshake(&mut &sock, &key.0) else { return 0 };
         let mut reader = RecordReader::new(sock.try_clone().unwrap(), keys.recv);
         let writer = Arc::new(Mutex::new(RecordWriter::new(sock.try_clone().unwrap(), keys.send)));
         let send = {
@@ -4028,14 +4335,25 @@ mod tests {
                 lock(&writer).send(&b).is_ok()
             }
         };
-        if reader.recv().is_err() {
-            return false;
+        let Ok(hello) = reader.recv().and_then(ClientMsg::decode) else { return 0 };
+        eprintln!("fake host: {hello:?}");
+        std::thread::sleep(late);
+        if control.next().iter().any(|c| c == "refuse") {
+            send(&ServerMsg::Notice(IN_USE.into()));
+            return 0;
         }
         let (w, h) = (800usize, 450usize);
         let monitors =
             vec![MonitorInfo { left: 0, top: 0, width: 2560, height: 1440 }, MonitorInfo { left: 2560, top: 0, width: 1920, height: 1080 }];
-        let flags = F_CLIPBOARD | F_SAS | F_AUDIO | F_FILES | F_PRIVACY;
+        let flags = env_num("SRDP_FAKE_FLAGS").map_or(F_CLIPBOARD | F_SAS | F_AUDIO | F_FILES | F_PRIVACY, |f| f as u32);
         send(&ServerMsg::Hello { width: w as u16, height: h as u16, flags, monitor: 0, monitors, name: "fake-host".into() });
+        if let ClientMsg::Hello { flags: wishes, .. } = hello {
+            for (wish, key, value) in [(HELLO_AUDIO, SET_AUDIO, 1), (HELLO_PRIVACY, SET_PRIVACY, STATE_UNAVAILABLE)] {
+                if wishes & wish != 0 {
+                    send(&ServerMsg::State { key, value });
+                }
+            }
+        }
 
         let stop = Arc::new(AtomicBool::new(false));
         let audio = Arc::new(AtomicBool::new(false));
@@ -4086,6 +4404,9 @@ mod tests {
                                 });
                             }
                         }
+                        ClientMsg::Key { .. } | ClientMsg::Text(_) | ClientMsg::MouseButton { .. } | ClientMsg::Instance(_) => {
+                            eprintln!("fake host: {m:?}");
+                        }
                         _ => {}
                     }
                 }
@@ -4093,13 +4414,35 @@ mod tests {
             })
         };
 
+        std::thread::sleep(late);
         let mut enc = crate::codec::Encoder::new().unwrap();
         let mut img = vec![0u8; w * h * 4];
         let start = Instant::now();
         let mut noticed = false;
         let mut frame = 0u32;
-        let mut dropped = false;
+        let (mut still, mut down) = (false, 0);
         while !stop.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(80));
+            for c in control.next() {
+                eprintln!("fake host: told to {c}");
+                match *c.splitn(3, ' ').collect::<Vec<_>>() {
+                    ["notice", "blocked"] => _ = send(&ServerMsg::Notice(SCREEN_BLOCKED.into())),
+                    ["notice", "taken"] => _ = send(&ServerMsg::Notice(TAKEN_OVER.into())),
+                    ["notice", ..] => _ = send(&ServerMsg::Notice(c["notice ".len()..].into())),
+                    ["state", k, v] => _ = send(&ServerMsg::State { key: k.parse().unwrap(), value: v.parse().unwrap() }),
+                    ["still"] => still = true,
+                    ["move"] => still = false,
+                    ["close"] => stop.store(true, Ordering::SeqCst),
+                    ["drop", s] => {
+                        down = s.parse().unwrap();
+                        stop.store(true, Ordering::SeqCst);
+                    }
+                    _ => {}
+                }
+            }
+            if still {
+                continue;
+            }
             let t = start.elapsed().as_millis() as usize;
             for y in 0..h {
                 for x in 0..w {
@@ -4125,14 +4468,9 @@ mod tests {
                 noticed = true;
                 send(&ServerMsg::Notice("Fake host: everything is set up.".into()));
             }
-            if drop_after.is_some_and(|d| start.elapsed() > d) {
-                dropped = true;
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(80));
         }
         let _ = sock.shutdown(Shutdown::Both);
         let _ = input.join();
-        dropped
+        down
     }
 }

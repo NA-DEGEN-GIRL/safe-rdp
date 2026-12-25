@@ -828,7 +828,7 @@ fn serve_session(host: &Arc<Host>, stream: TcpStream, peer: SocketAddr, keys: ch
         if !takes_over(hello.flags, hello.instance, live) {
             drop(cur);
             log!("refused {peer}: an automatic reconnect does not replace another viewer's session");
-            refuse(&out, &ctl.sock, "another viewer is using this host");
+            refuse(&out, &ctl.sock, IN_USE);
             return;
         }
         lock(&host.sessions).push(ctl.clone());
@@ -837,7 +837,7 @@ fn serve_session(host: &Arc<Host>, stream: TcpStream, peer: SocketAddr, keys: ch
     let _listed = Listed(host, ctl.clone());
     if let Some(old) = old {
         log!("replacing the existing session");
-        old.kick_with_notice("another viewer connected to this host", &host.drains);
+        old.kick_with_notice(TAKEN_OVER, &host.drains);
     }
     // Let earlier sessions release the screen, keys and privacy mode first; meanwhile this one
     // still counts as pending, so that a peer connecting again and again cannot pile them up.

@@ -39,8 +39,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Storage::FileSystem::{FILE_TYPE_UNKNOWN, GetFileType};
 use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
-use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList, GetStdHandle, STD_ERROR_HANDLE};
 use windows_sys::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber};
 use windows_sys::Win32::System::JobObjects::*;
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -2449,11 +2450,17 @@ fn load_icon(dpi: u32, metric: SYSTEM_METRICS_INDEX) -> HICON {
 // ---------------------------------------------------------------------------------------
 // Entry point
 
-/// True when this process owns its console, i.e. it was started from Explorer or a shortcut
-/// rather than from a terminal (then `safe-rdp` without arguments should open the launcher).
+/// True when nobody reads what this process prints: it was started from Explorer or a shortcut
+/// rather than from a terminal or by a program (then `safe-rdp` without arguments should open
+/// the launcher). Windows gave it a console of its own then, or none (see app.manifest).
 pub fn started_from_explorer() -> bool {
     let mut pids = [0u32; 4];
-    unsafe { GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) == 1 }
+    unsafe {
+        match GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32) {
+            0 => GetFileType(GetStdHandle(STD_ERROR_HANDLE)) == FILE_TYPE_UNKNOWN,
+            n => n == 1,
+        }
+    }
 }
 
 /// Runs the launcher window until it is closed.
@@ -3803,7 +3810,9 @@ impl App {
                     st.viewers.remove(i)
                 };
                 match error {
-                    None => self.say(self.c.c_msg, &(t.ended)(&v.label), Tone::Muted),
+                    None if v.connected => self.say(self.c.c_msg, &(t.ended)(&v.label), Tone::Muted),
+                    // Given up by the user.
+                    None => self.say(self.c.c_msg, "", Tone::Muted),
                     Some(e) if v.connected => {
                         let reason = if e.is_empty() { t.viewer_crashed } else { &e };
                         self.say(self.c.c_msg, &(t.lost)(&v.label, reason), Tone::Warn);

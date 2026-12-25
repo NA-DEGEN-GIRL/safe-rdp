@@ -147,6 +147,15 @@ fn dispatch(args: &[String]) -> Result<()> {
         return Ok(());
     };
     let rest = &args[1..];
+    // Started from a shortcut, this program gets no console window by itself (app.manifest):
+    // the launcher and the viewer have windows of their own, and what else talks to somebody (a
+    // running `host` above all) opens one. A console that is there already stays.
+    #[cfg(windows)]
+    if !matches!((cmd.as_str(), rest.first().map(String::as_str)), ("gui" | "connect" | "agent", _) | ("service", Some("run")))
+        && platform::launcher::started_from_explorer()
+    {
+        unsafe { windows_sys::Win32::System::Console::AllocConsole() };
+    }
     match cmd.as_str() {
         #[cfg(windows)]
         "gui" => no_args(rest).and_then(|()| platform::launcher::run()),

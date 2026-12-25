@@ -89,6 +89,10 @@ pub const HELLO_FILE_FLOW: u8 = 16;
 /// The notice of a host that has been unable to capture its screen for a while; the viewers
 /// know it and show it in the user's language until there is a picture again.
 pub const SCREEN_BLOCKED: &str = "the host cannot show its screen right now: it is locked or asks for an administrator (the service shows those too)";
+/// What a host says as it ends a session because another viewer connected, and as it turns an
+/// automatic reconnect away while another viewer's session is live. Viewers know these too.
+pub const TAKEN_OVER: &str = "another viewer connected to this host";
+pub const IN_USE: &str = "another viewer is using this host";
 
 /// Settings the viewer can change during a session (`ClientMsg::Set`); the host confirms
 /// the value actually in effect with `ServerMsg::State` using the same key.
