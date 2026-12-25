@@ -1,5 +1,5 @@
-//! Flow control: how many frames may be on their way to the viewer (`Flow`), and how much file
-//! data either way (`Bulk`).
+//! Flow control: how many frames may be on their way to the viewer (`Flow`), how much file data
+//! either way (`Bulk`), and how much of it may wait for the disk (`Backlog`).
 //!
 //! The viewer acknowledges a frame once it has decoded it. `MIN_FRAMES` may always be on their
 //! way: one can then follow while the one before it is still being decoded. Where the way is
@@ -8,6 +8,7 @@
 //! way. More than that would only queue up somewhere, and every later picture behind them.
 
 use std::collections::VecDeque;
+use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 
 /// Frames that may be unacknowledged on any link.
@@ -270,6 +271,79 @@ impl Bulk {
     }
 }
 
+/// Bytes of messages about files that may wait for the disk (`Backlog`): a peer that counts what
+/// is on its way (`Bulk`) never has more there. The data of any other waits in the network.
+const MAX_BACKLOG: usize = 2 * MAX_BULK;
+/// What a message counts besides its data: with small files most of it is that.
+const PER_MESSAGE: usize = 512;
+
+/// Messages about files between the thread that reads them off the network and the one that sees
+/// to the files: a disk that takes its time, above all to have a finished file on it for good,
+/// must not hold up what comes behind.
+pub struct Backlog<T> {
+    waiting: Mutex<Waiting<T>>,
+    /// A message came or went, or it is over.
+    changed: Condvar,
+}
+
+struct Waiting<T> {
+    messages: VecDeque<(T, usize)>,
+    bytes: usize,
+    closed: bool,
+}
+
+impl<T> Default for Backlog<T> {
+    fn default() -> Self {
+        Backlog { waiting: Mutex::new(Waiting { messages: VecDeque::new(), bytes: 0, closed: false }), changed: Condvar::new() }
+    }
+}
+
+impl<T> Backlog<T> {
+    /// Once `until` holds.
+    fn wait(&self, until: impl Fn(&Waiting<T>) -> bool) -> MutexGuard<'_, Waiting<T>> {
+        let w = self.waiting.lock().unwrap_or_else(PoisonError::into_inner);
+        self.changed.wait_while(w, |w| !until(w)).unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Adds a message with `data` bytes of data as soon as there is room for it. False: nobody
+    /// takes them any more.
+    pub fn put(&self, m: T, data: usize) -> bool {
+        let bytes = data + PER_MESSAGE;
+        let mut w = self.wait(|w| w.closed || w.messages.is_empty() || w.bytes + bytes <= MAX_BACKLOG);
+        if !w.closed {
+            w.messages.push_back((m, bytes));
+            w.bytes += bytes;
+            self.changed.notify_all();
+        }
+        !w.closed
+    }
+
+    /// The next message, as soon as there is one. `None`: that was the last.
+    pub fn take(&self) -> Option<T> {
+        let mut w = self.wait(|w| w.closed || !w.messages.is_empty());
+        let (m, bytes) = w.messages.pop_front()?;
+        w.bytes -= bytes;
+        self.changed.notify_all();
+        Some(m)
+    }
+
+    /// No more is added. What is there can still be taken.
+    pub fn close(&self) {
+        self.wait(|_| true).closed = true;
+        self.changed.notify_all();
+    }
+}
+
+/// Closes a backlog with whatever ends on one side of it, a panic included: the other side does
+/// not wait for ever.
+pub struct Closes<'a, T>(pub &'a Backlog<T>);
+
+impl<T> Drop for Closes<'_, T> {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,6 +575,30 @@ mod tests {
         // A shorter one leaves no queue behind for long either.
         let r = bulk(50, 30, |ms, _| if ms < 10_000 { 120 } else { 20 });
         assert!(r.0 > 0.95 && r.1 <= 45, "{r:?}");
+    }
+
+    #[test]
+    fn a_backlog_takes_all_a_peer_has_on_its_way() {
+        // Even if that is many small files: a message about each before and after its data.
+        let (b, small) = (Backlog::default(), 2048);
+        for _ in 0..MAX_BULK / small {
+            assert!([0, small, 0].into_iter().all(|data| b.put(data, data)));
+        }
+        std::thread::scope(|s| {
+            let more = s.spawn(|| b.put(MAX_BACKLOG, MAX_BACKLOG) && b.put(1, 1));
+            // Beyond that there has to be room, or nothing else waiting.
+            for _ in 0..MAX_BULK / small {
+                assert_eq!([b.take(), b.take(), b.take()], [Some(0), Some(small), Some(0)]);
+            }
+            assert_eq!((b.take(), b.take()), (Some(MAX_BACKLOG), Some(1)));
+            assert!(more.join().unwrap());
+        });
+        assert_eq!(b.waiting.lock().unwrap().bytes, 0);
+        // What came before the end is not lost, and nobody waits any more after it.
+        assert!(b.put(2, 0));
+        drop(Closes(&b));
+        assert!(!b.put(3, 0));
+        assert_eq!((b.take(), b.take()), (Some(2), None));
     }
 
     #[test]

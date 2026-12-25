@@ -16,7 +16,7 @@
 use crate::channel::{self, Deadline, RecordReader, RecordWriter};
 use crate::codec::{self, EncodedRect, Encoder};
 use crate::files::{self, Incoming, Outgoing};
-use crate::flow::{Bulk, Flow, PLAIN_CHUNK};
+use crate::flow::{Backlog, Bulk, Closes, Flow, PLAIN_CHUNK};
 use crate::net::{self, PeerPolicy};
 use crate::platform::audio::AudioCapture;
 use crate::platform::capture::{self, Capturer, CursorTracker};
@@ -128,6 +128,8 @@ const IDLE_POLL: Duration = Duration::from_millis(100);
 const TELL_AFTER: Duration = Duration::from_secs(3);
 /// How often the accept loop looks at its stop flag.
 const ACCEPT_POLL: Duration = Duration::from_millis(50);
+/// How often a session says something at least, for the viewer to hear that it is still there.
+const PING_EVERY: Duration = Duration::from_secs(5);
 /// How often `bind` looks for a Tailscale address.
 const TAILSCALE_POLL: Duration = Duration::from_secs(2);
 /// How often a host looks whether this computer still has the address it listens on, and tries to
@@ -160,8 +162,6 @@ const RECEIVED_QUEUE: usize = 4;
 const STOP_POLL: Duration = Duration::from_millis(50);
 /// Uploads a viewer may have open at once.
 const MAX_UPLOADS: usize = 4;
-/// Messages for the upload thread; input waits only once it is this far behind the network.
-const UPLOAD_QUEUE: usize = 32;
 /// How long the end of a session waits for the upload thread to remove what was not finished.
 const UPLOADS_END: Duration = Duration::from_secs(2);
 /// Replies of the input thread that wait to be sent before it waits for them.
@@ -1538,8 +1538,9 @@ impl Input {
             }
             self.uploads = Some(UploadThread::start(&self.host, &self.out, &self.shared, &self.ctl)?);
         }
-        // Waits while the disk is `UPLOAD_QUEUE` messages behind, and so slows down the viewer.
-        let taken = self.uploads.as_ref().is_some_and(|u| u.queue.as_ref().is_some_and(|q| q.send(m).is_ok()));
+        // This waits only if the viewer sends on however far behind the disk is.
+        let data = if let ClientMsg::FileData { data, .. } = &m { data.len() } else { 0 };
+        let taken = self.uploads.as_ref().is_some_and(|u| u.queue.put(m, data));
         if taken { Ok(()) } else { Err("the upload thread ended".into()) }
     }
 
@@ -1569,17 +1570,19 @@ impl Input {
 /// The thread that saves a session's uploads: a disk that takes its time, above all to have a
 /// finished file on it for good, must not hold up the input that comes behind.
 struct UploadThread {
-    queue: Option<mpsc::SyncSender<ClientMsg>>,
+    queue: Arc<Backlog<ClientMsg>>,
     thread: JoinHandle<()>,
 }
 
 impl UploadThread {
     fn start(host: &Arc<Host>, out: &Arc<Out>, shared: &Arc<Shared>, ctl: &Arc<SessionCtl>) -> Result<UploadThread> {
-        let (queue, messages) = mpsc::sync_channel(UPLOAD_QUEUE);
+        let queue = Arc::new(Backlog::default());
+        let messages = queue.clone();
         let (host, out, shared, ctl) = (host.clone(), out.clone(), shared.clone(), ctl.clone());
         let thread = std::thread::Builder::new().name("uploads".into()).spawn(move || {
+            let _end = Closes(&messages);
             let mut uploads = Uploads { host, out, uploads: HashMap::new(), dir: None, refusals: LogBudget(SESSION_LOG_LINES) };
-            for m in messages {
+            while let Some(m) = messages.take() {
                 let data = matches!(m, ClientMsg::FileData { .. });
                 // What a session that ended left behind is not worth saving.
                 let mut r = if ctl.stopped() { Err(channel::CLOSED.into()) } else { uploads.handle(m) };
@@ -1592,7 +1595,7 @@ impl UploadThread {
                 }
             }
         })?;
-        Ok(UploadThread { queue: Some(queue), thread })
+        Ok(UploadThread { queue, thread })
     }
 }
 
@@ -1600,7 +1603,7 @@ impl Drop for UploadThread {
     /// Lets the thread remove the partial files; one that is still busy with the disk does so
     /// later, without holding up the next session.
     fn drop(&mut self) {
-        self.queue = None;
+        self.queue.close();
         let t = Instant::now();
         while !self.thread.is_finished() && t.elapsed() < UPLOADS_END {
             std::thread::sleep(Duration::from_millis(5));
@@ -2125,7 +2128,8 @@ fn capture_loop(
     let mut frame: u32 = 0;
     let mut last_geometry_check = Instant::now();
     let mut last_change = Instant::now();
-    let mut last_send = Instant::now();
+    // The latest frame, and the latest that was sent at all.
+    let (mut last_frame, mut last_send) = (Instant::now(), Instant::now());
     let mut capture_failures = 0u32;
     let mut scaled = LockedBuf::new(0);
     let mut last_upgrade_try = Instant::now();
@@ -2173,8 +2177,15 @@ fn capture_loop(
             out.send(&ServerMsg::State { key, value: state })?;
         }
 
+        // Whatever it waits for below: frames the viewer has yet to acknowledge, a monitor that is
+        // gone. (Pings are answered by the input thread, which has waits of its own.)
+        if last_send.elapsed() > PING_EVERY {
+            out.send(&ServerMsg::Ping)?;
+            last_send = Instant::now();
+        }
+
         if !lock(&shared.flow).clear() {
-            if last_send.elapsed() > AWAY_FOR {
+            if last_frame.elapsed() > AWAY_FOR {
                 bail!("viewer stopped acknowledging frames");
             }
             // Until an acknowledgement comes in.
@@ -2297,7 +2308,8 @@ fn capture_loop(
                 }
                 if !rects.is_empty() {
                     send_frame(out, &shared.flow, &mut frame, w, h, &rects)?;
-                    last_send = Instant::now();
+                    last_frame = Instant::now();
+                    last_send = last_frame;
                 }
             }
             Err(e) => {
@@ -2313,11 +2325,6 @@ fn capture_loop(
                 std::thread::sleep(Duration::from_millis(if capture_failures < 3 { 20 } else { 250 }));
                 continue;
             }
-        }
-
-        if last_send.elapsed() > Duration::from_secs(5) {
-            out.send(&ServerMsg::Ping)?;
-            last_send = Instant::now();
         }
 
         // Cap the frame rate, which input meanwhile may raise.

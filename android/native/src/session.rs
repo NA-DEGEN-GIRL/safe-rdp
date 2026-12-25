@@ -13,6 +13,7 @@ use crate::audio::AudioReceiver;
 use crate::channel::{self, Psk};
 use crate::codec;
 use crate::files;
+use crate::flow::Backlog;
 use crate::keymap;
 use crate::log;
 use crate::proto::*;
@@ -20,7 +21,7 @@ use crate::render::{Pointer, Renderer, Screen};
 use crate::touch::{Action, FOLLOW_MARGIN_DP, Mode, Touch};
 use crate::util::{Error, Result, native_lines};
 use crate::view::View;
-use crate::viewer::{self, Connection, EndKind, Next, OutQueue, Pull, Pulse, RateMeter, TileDecoder, ViewerOptions};
+use crate::viewer::{self, Arrived, Connection, EndKind, Next, OutQueue, Pull, Pulse, RateMeter, TileDecoder, ViewerOptions};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::net::{Shutdown, TcpStream};
@@ -654,7 +655,7 @@ impl Session {
                     self.quiet.store(q.is_some(), Ordering::SeqCst);
                     self.emit(Event::Quiet(q.unwrap_or(0) as u32));
                 };
-                if viewer::watch(&out, &pulse, quiet) {
+                if viewer::watch(&out, &pulse, flags, quiet) {
                     silent.store(true, Ordering::SeqCst);
                     if let Ok(s) = &ender {
                         let _ = s.shutdown(Shutdown::Both);
@@ -662,10 +663,20 @@ impl Session {
                 }
             });
             let r = match (writer_thread, watching) {
-                (Ok(_), Ok(_)) => self.read(&mut reader, &out, (width, height), &pulse, &mut max_tex),
+                (Ok(_), Ok(_)) => viewer::saving(
+                    |files| self.save(&out, files),
+                    |files| {
+                        let r = self.read(&mut reader, &out, (width, height), &pulse, &mut max_tex, files);
+                        // The writer and the watch end now. The session's end is told once the
+                        // files that arrived are saved.
+                        out.close();
+                        r
+                    },
+                )
+                .unwrap_or_else(|e| Err(fatal(e.into()))),
                 (Err(e), _) | (_, Err(e)) => Err(fatal(e.into())),
             };
-            // The watch ends with it.
+            // Also without a reader.
             out.close();
             r
         });
@@ -714,6 +725,27 @@ impl Session {
         max_tex
     }
 
+    /// The thread that saves the files the host sends. Those still arriving when the user ends
+    /// the session are not waited for.
+    fn save(&self, out: &OutQueue, files: &Backlog<Arrived>) {
+        // What is not complete is deleted when dropped.
+        let mut downloads: HashMap<u32, files::Incoming> = HashMap::new();
+        while let Some(m) = files.take().filter(|_| !self.stopped()) {
+            match m {
+                Arrived::Begin { id, size, name } => self.download_begin(&mut downloads, id, size, &name),
+                Arrived::Data { id, data } => {
+                    self.download_data(&mut downloads, id, &data);
+                    out.data_done();
+                }
+                Arrived::End { id, sha256 } => self.download_end(&mut downloads, id, &sha256),
+            }
+        }
+        if !downloads.is_empty() {
+            drop(downloads);
+            self.emit(Event::Transfer { up: false, done: 0, total: 0, name: String::new() });
+        }
+    }
+
     /// Reads the host's messages until the connection ends.
     fn read(
         &self,
@@ -722,6 +754,7 @@ impl Session {
         mut size: (usize, usize),
         pulse: &Pulse,
         max_tex: &mut usize,
+        files: &Backlog<Arrived>,
     ) -> std::result::Result<(), ReadEnd> {
         let mut dec = TileDecoder::new().map_err(fatal)?;
         let mut sound = lock(&self.opts).audio.then(AudioReceiver::default);
@@ -730,8 +763,6 @@ impl Session {
         let (mut pictured, mut blocked) = (false, false);
         let (mut frames, mut bytes) = (0u64, 0u64);
         let mut meter = RateMeter::new(Instant::now());
-        // Dropped with the connection: what was not complete is deleted.
-        let mut downloads: HashMap<u32, files::Incoming> = HashMap::new();
         let r = (|| -> std::result::Result<(), ReadEnd> {
             loop {
                 let rec = reader.recv().map_err(|e| (viewer::classify_link_error(&e), e))?;
@@ -846,35 +877,10 @@ impl Session {
                         self.emit(Event::State(key, value));
                     }
                     ServerMsg::Pong(t) => pulse.pong(t),
-                    ServerMsg::FileBegin { id, size, name } => self.download_begin(&mut downloads, id, size, &name),
-                    ServerMsg::FileData { id, data } => {
-                        if let Some(inc) = downloads.get_mut(&id) {
-                            lock(&self.pull).progress(self.ms());
-                            if let Err(e) = inc.write(data) {
-                                let name = inc.name.clone();
-                                downloads.remove(&id);
-                                self.emit(Event::FileDone { kind: FILE_RECEIVED, ok: false, name, detail: e.to_string() });
-                            }
-                            self.download_progress(&downloads);
-                        }
-                        out.data_done();
+                    m @ (ServerMsg::FileBegin { .. } | ServerMsg::FileData { .. } | ServerMsg::FileEnd { .. }) => {
+                        files.leave(m).map_err(fatal)?
                     }
                     ServerMsg::FileTaken(count) => out.taken(count),
-                    ServerMsg::FileEnd { id, sha256 } => {
-                        if let Some(inc) = downloads.remove(&id) {
-                            lock(&self.pull).progress(self.ms());
-                            let name = inc.name.clone();
-                            let done = match inc.finish(&sha256) {
-                                Ok(path) => {
-                                    let saved = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name);
-                                    Event::FileDone { kind: FILE_RECEIVED, ok: true, name: saved, detail: path.to_string_lossy().into_owned() }
-                                }
-                                Err(e) => Event::FileDone { kind: FILE_RECEIVED, ok: false, name, detail: e.to_string() },
-                            };
-                            self.emit(done);
-                            self.download_progress(&downloads);
-                        }
-                    }
                     ServerMsg::FileResult { id, ok, message } => {
                         if let Some(name) = lock(&self.uploads).sent.remove(&id) {
                             self.emit(Event::FileDone { kind: FILE_SENT, ok, name, detail: printable(&message) });
@@ -894,10 +900,6 @@ impl Session {
                 }
             }
         })();
-        if !downloads.is_empty() {
-            drop(downloads);
-            self.emit(Event::Transfer { up: false, done: 0, total: 0, name: String::new() });
-        }
         if blocked {
             self.emit(Event::Blocked(false));
         }
@@ -928,6 +930,33 @@ impl Session {
             }
             Err(e) => self.emit(Event::FileDone { kind: FILE_RECEIVED, ok: false, name: name.to_string(), detail: e.to_string() }),
         }
+    }
+
+    fn download_data(&self, downloads: &mut HashMap<u32, files::Incoming>, id: u32, data: &[u8]) {
+        let Some(inc) = downloads.get_mut(&id) else { return };
+        lock(&self.pull).progress(self.ms());
+        if let Err(e) = inc.write(data) {
+            let name = inc.name.clone();
+            downloads.remove(&id);
+            self.emit(Event::FileDone { kind: FILE_RECEIVED, ok: false, name, detail: e.to_string() });
+        }
+        self.download_progress(downloads);
+    }
+
+    fn download_end(&self, downloads: &mut HashMap<u32, files::Incoming>, id: u32, sha256: &[u8; 32]) {
+        let Some(inc) = downloads.remove(&id) else { return };
+        let name = inc.name.clone();
+        let done = match inc.finish(sha256) {
+            Ok(path) => {
+                let saved = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name);
+                Event::FileDone { kind: FILE_RECEIVED, ok: true, name: saved, detail: path.to_string_lossy().into_owned() }
+            }
+            Err(e) => Event::FileDone { kind: FILE_RECEIVED, ok: false, name, detail: e.to_string() },
+        };
+        // Counted from here: the storage may have taken long to have it for good.
+        lock(&self.pull).progress(self.ms());
+        self.emit(done);
+        self.download_progress(downloads);
     }
 
     fn download_progress(&self, downloads: &HashMap<u32, files::Incoming>) {

@@ -25,9 +25,10 @@ use super::toolbar::{self, Bar, BarModel, Feature, Overlay, PanelAction, Status,
 use crate::channel::{RecordReader, RecordWriter};
 use crate::codec::Rect;
 use crate::files;
+use crate::flow::Backlog;
 use crate::proto::*;
 use crate::util::{Error, Result, Secret, wide};
-use crate::viewer::{self as core, Connection, EndKind, Framebuffer, Next, OutQueue, Pull, ViewerOptions};
+use crate::viewer::{self as core, Arrived, Connection, EndKind, Framebuffer, Next, OutQueue, Pull, ViewerOptions};
 use crate::{bail, log};
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -947,10 +948,36 @@ impl Drop for EndOnPanic<'_> {
 fn reader_loop(s: &Session, mut reader: RecordReader<core::Heard>) {
     let _end = EndOnPanic(s);
     let mut audio = AudioSink::default();
+    let r = core::saving(
+        |files| save_files(s, files),
+        |files| {
+            let r = read_session(s, &mut reader, &mut audio, files);
+            // The writer and the watch end now: what they would make of a connection that is over
+            // is not what ended it. That is told once the files that arrived are saved.
+            s.out.close();
+            r
+        },
+    );
+    match r {
+        Ok(Ok(())) => {}
+        Ok(Err((kind, e))) => s.end(kind, e.to_string()),
+        Err(e) => s.end(EndKind::Network, format!("cannot start the session threads: {e}")),
+    }
+}
+
+/// The thread that saves the files the host sends. Those still arriving when the user ends the
+/// session are not waited for.
+fn save_files(s: &Session, files: &Backlog<Arrived>) {
     let mut downloads = Downloads::default();
-    let r = read_session(s, &mut reader, &mut audio, &mut downloads);
-    if let Err((kind, e)) = r {
-        s.end(kind, e.to_string());
+    while let Some(m) = files.take().filter(|_| !s.is_ended()) {
+        match m {
+            Arrived::Begin { id, size, name } => downloads.begin(s, id, size, &name),
+            Arrived::Data { id, data } => {
+                downloads.data(s, id, &data);
+                s.out.data_done();
+            }
+            Arrived::End { id, sha256 } => downloads.end(s, id, &sha256),
+        }
     }
 }
 
@@ -960,7 +987,7 @@ fn read_session(
     s: &Session,
     reader: &mut RecordReader<core::Heard>,
     audio: &mut AudioSink,
-    downloads: &mut Downloads,
+    files: &Backlog<Arrived>,
 ) -> std::result::Result<(), Ending> {
     let app = APP.get().unwrap();
     let fatal = |e: Error| (EndKind::Fatal, e);
@@ -1001,13 +1028,8 @@ fn read_session(
                 app.post(Event::Notice { generation: s.generation, text });
             }
             ServerMsg::Audio { rate, channels, codec, data, .. } => audio.play(s, rate, channels, codec, data),
-            ServerMsg::FileBegin { id, size, name } => downloads.begin(s, id, size, &name),
-            ServerMsg::FileData { id, data } => {
-                downloads.data(s, id, data);
-                s.out.data_done();
-            }
+            m @ (ServerMsg::FileBegin { .. } | ServerMsg::FileData { .. } | ServerMsg::FileEnd { .. }) => files.leave(m).map_err(fatal)?,
             ServerMsg::FileTaken(count) => s.out.taken(count),
-            ServerMsg::FileEnd { id, sha256 } => downloads.end(s, id, &sha256),
             ServerMsg::FileResult { id, ok, message } => file_result(s, id, ok, message),
             ServerMsg::State { key, value } => app.post(Event::State { generation: s.generation, key, value, states: 1 }),
             ServerMsg::Ping | ServerMsg::Hello { .. } => {}
@@ -1109,7 +1131,6 @@ impl Downloads {
 
     fn end(&mut self, s: &Session, id: u32, sha256: &[u8; 32]) {
         let Some((inc, _)) = self.active.remove(&id) else { return };
-        lock(&s.pull).progress(s.ms());
         let name = inc.name.clone();
         match inc.finish(sha256) {
             Ok(path) => {
@@ -1118,6 +1139,8 @@ impl Downloads {
             }
             Err(e) => lock(&s.xfer).downloads.failed(name, e.to_string()),
         }
+        // Counted from here: the disk may have taken long to have it for good.
+        lock(&s.pull).progress(s.ms());
         self.progress(s);
     }
 
@@ -1301,7 +1324,7 @@ impl Ui {
         let r = std::thread::Builder::new().name("receive".into()).spawn(move || reader_loop(&s, reader));
         let s = session.clone();
         let l = std::thread::Builder::new().name("link".into()).spawn(move || {
-            if core::watch(&s.out, &s.pulse, |_| {}) {
+            if core::watch(&s.out, &s.pulse, flags, |_| {}) {
                 s.end(EndKind::Network, core::SILENT.into());
             }
         });

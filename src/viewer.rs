@@ -8,7 +8,7 @@
 
 use crate::channel::{self, Deadline, Psk, RecordReader, RecordWriter};
 use crate::codec::{self, Decoder, Rect};
-use crate::flow::{Bulk, PLAIN_CHUNK};
+use crate::flow::{Backlog, Bulk, Closes, PLAIN_CHUNK};
 use crate::platform::mem::LockedBuf;
 use crate::proto::*;
 use crate::util::{Error, Result};
@@ -771,24 +771,29 @@ pub const PING_EVERY: Duration = Duration::from_secs(2);
 pub const QUIET_AFTER: Duration = Duration::from_secs(6);
 /// Silence after which the connection is given up, for a new one: when a network goes away
 /// (another Wi-Fi, a lift, a computer that was asleep), TCP alone would take minutes to notice.
+/// A host that does not announce `F_FILE_FLOW` has `IO_TIMEOUT`: it says nothing while it waits
+/// for its disk to have a file.
 const DEAD_AFTER: Duration = Duration::from_secs(15);
 /// How soon a host has to be heard after the viewer itself did not run for a while.
 const AWAKE_FOR: Duration = Duration::from_secs(4);
 /// Why a session ends when the host is not heard any more.
 pub const SILENT: &str = "the host does not answer any more";
 
-/// What a session's threads know of its link: when the host was heard, and how far away it is.
+/// What a session's threads know of its link: whether the host is heard, and how far away it is.
 pub struct Pulse {
     start: Instant,
-    /// When something last came from the host, in microseconds since `start`.
-    heard: AtomicU64,
+    /// Since when the reader has been waiting for something to come from the host, in
+    /// microseconds since `start` (`BUSY`: it is not, but works on what came).
+    waiting: AtomicU64,
     /// The latest round trip in microseconds (`u64::MAX`: none yet).
     rtt: AtomicU64,
 }
 
+const BUSY: u64 = u64::MAX;
+
 impl Default for Pulse {
     fn default() -> Self {
-        Pulse { start: Instant::now(), heard: AtomicU64::new(0), rtt: AtomicU64::new(u64::MAX) }
+        Pulse { start: Instant::now(), waiting: AtomicU64::new(0), rtt: AtomicU64::new(u64::MAX) }
     }
 }
 
@@ -800,11 +805,6 @@ impl Pulse {
     /// A ping to send now.
     fn ping(&self) -> ClientMsg {
         ClientMsg::Ping(self.us())
-    }
-
-    /// Something came from the host.
-    fn heard(&self) {
-        self.heard.store(self.us(), Ordering::Relaxed);
     }
 
     /// The host answered the ping that carried `t`.
@@ -819,9 +819,9 @@ impl Pulse {
         Some(self.rtt.load(Ordering::Relaxed)).filter(|r| *r != u64::MAX).map(|r| r / 1000)
     }
 
-    /// How long the host has not been heard.
+    /// How long the viewer has listened and not heard the host.
     pub fn silence(&self) -> Duration {
-        Duration::from_micros(self.us().saturating_sub(self.heard.load(Ordering::Relaxed)))
+        Duration::from_micros(self.us().saturating_sub(self.waiting.load(Ordering::Relaxed)))
     }
 
     /// Seconds of silence to tell the user about, if any.
@@ -831,7 +831,8 @@ impl Pulse {
 }
 
 /// A session's incoming stream. Every byte is a sign of life: a slow link can take longer than
-/// `DEAD_AFTER` for a single message.
+/// `DEAD_AFTER` for a single message. And while nobody reads, nobody can tell that the host is
+/// silent.
 pub struct Heard {
     s: TcpStream,
     pulse: Arc<Pulse>,
@@ -839,16 +840,17 @@ pub struct Heard {
 
 impl Read for Heard {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.s.read(buf)?;
-        if n > 0 {
-            self.pulse.heard();
-        }
-        Ok(n)
+        self.pulse.waiting.store(self.pulse.us(), Ordering::Relaxed);
+        let r = self.s.read(buf);
+        self.pulse.waiting.store(BUSY, Ordering::Relaxed);
+        r
     }
 }
 
 /// When a silent link is given up (`watch`).
 struct Patience {
+    /// The silence that is too long.
+    end: Duration,
     /// The latest look, by a clock that also runs while the computer sleeps.
     looked: SystemTime,
     /// The viewer was found not to have run for a while, and has since this long ago.
@@ -871,16 +873,18 @@ impl Patience {
                 self.awake = None;
                 false
             }
-            None => silence >= DEAD_AFTER,
+            None => silence >= self.end,
         }
     }
 }
 
-/// Watches a session's link on a thread of its own, sending the pings: returns true once the
-/// host has not been heard for too long, and false once `out` is closed (the session ended).
-/// `quiet` is called whenever what to tell the user of the silence changes (`Pulse::quiet`).
-pub fn watch(out: &OutQueue, pulse: &Pulse, mut quiet: impl FnMut(Option<u64>)) -> bool {
-    let mut patience = Patience { looked: SystemTime::now(), awake: None };
+/// Watches the link of a session with a host that announced `flags` (`proto::F_*`) on a thread
+/// of its own, sending the pings: returns true once the host has not been heard for too long,
+/// and false once `out` is closed (the session ended). `quiet` is called whenever what to tell
+/// the user of the silence changes (`Pulse::quiet`).
+pub fn watch(out: &OutQueue, pulse: &Pulse, flags: u32, mut quiet: impl FnMut(Option<u64>)) -> bool {
+    let end = if flags & F_FILE_FLOW != 0 { DEAD_AFTER } else { IO_TIMEOUT };
+    let mut patience = Patience { end, looked: SystemTime::now(), awake: None };
     let (mut pinged, mut told) = (None::<Instant>, None);
     loop {
         if pinged.is_none_or(|t| t.elapsed() >= PING_EVERY) {
@@ -1067,6 +1071,44 @@ pub fn percent(done: u64, total: u64) -> u32 {
 pub const PULL_WINDOW_MS: u64 = 30_000;
 /// Most files one request accepts (the host sends at most this many).
 pub const PULL_MAX_FILES: u32 = 1000;
+
+/// What the host sends of its files, on its way to the thread that saves them.
+pub enum Arrived {
+    Begin { id: u32, size: u64, name: String },
+    Data { id: u32, data: Vec<u8> },
+    End { id: u32, sha256: [u8; 32] },
+}
+
+impl Backlog<Arrived> {
+    /// Leaves `m`, a message about a file, to the thread that saves them.
+    pub fn leave(&self, m: ServerMsg) -> Result<()> {
+        let left = match m {
+            ServerMsg::FileBegin { id, size, name } => self.put(Arrived::Begin { id, size, name }, 0),
+            ServerMsg::FileData { id, data } => self.put(Arrived::Data { id, data: data.to_vec() }, data.len()),
+            ServerMsg::FileEnd { id, sha256 } => self.put(Arrived::End { id, sha256 }, 0),
+            _ => true,
+        };
+        if left { Ok(()) } else { Err("files cannot be saved any more".into()) }
+    }
+}
+
+/// Runs a session's reader, `read`, which leaves files that arrive to `save`, on a thread of its
+/// own: nothing else waits for a disk that takes its time, neither the picture nor the host's
+/// signs of life (`Pulse`). Returns when both are done: `save` has all that came by then, and
+/// whatever arrived whole is there before the session's end is told.
+pub fn saving<R>(save: impl FnOnce(&Backlog<Arrived>) + Send, read: impl FnOnce(&Backlog<Arrived>) -> R) -> std::io::Result<R> {
+    let files = Backlog::default();
+    std::thread::scope(|s| {
+        let end = Closes(&files);
+        std::thread::Builder::new().name("save".into()).spawn_scoped(s, || {
+            let _end = Closes(&files);
+            save(&files);
+        })?;
+        let r = read(&files);
+        drop(end);
+        Ok(r)
+    })
+}
 
 /// Which files from the host the user asked for. A request ("Get copied files") lets the first
 /// file start within `PULL_WINDOW_MS`; after that only progress on files already accepted keeps
@@ -1603,7 +1645,7 @@ mod tests {
         let given_up = |p: &mut Patience, from: u64, to: u64, silence: &dyn Fn(Duration) -> Duration| {
             (from * 2..to * 2).map(|i| Duration::from_millis(i * 500)).find(|&d| p.over(t0 + d, w0 + d, silence(d)))
         };
-        let patience = || Patience { looked: w0, awake: None };
+        let patience = || Patience { end: DEAD_AFTER, looked: w0, awake: None };
         assert_eq!(given_up(&mut patience(), 0, 60, &|d| d), Some(DEAD_AFTER));
         assert_eq!(given_up(&mut patience(), 0, 60, &|d| secs(d.as_secs() % 14)), None);
         // The computer slept for an hour. The host has `AWAKE_FOR` to be heard...
@@ -1630,17 +1672,66 @@ mod tests {
         let mut host = l.accept().unwrap().0;
         let pulse = Arc::new(Pulse::default());
         let mut stream = Heard { s, pulse: pulse.clone() };
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(pulse.silence() >= Duration::from_millis(50));
-        std::io::Write::write_all(&mut host, &[7]).unwrap();
-        let before = pulse.us();
-        assert_eq!(stream.read(&mut [0; 16]).unwrap(), 1);
-        assert!(pulse.heard.load(Ordering::Relaxed) >= before);
-        // Its end is none.
-        let heard = pulse.heard.load(Ordering::Relaxed);
-        drop(host);
-        assert!(!stream.read(&mut [0; 16]).is_ok_and(|n| n > 0));
-        assert_eq!(pulse.heard.load(Ordering::Relaxed), heard);
+        // One byte, 100 ms after the reader began to wait for it: how long the silence was then.
+        let mut one = || {
+            std::thread::scope(|s| {
+                let reading = s.spawn(|| stream.read(&mut [0; 16]).unwrap());
+                std::thread::sleep(Duration::from_millis(100));
+                let silence = pulse.silence();
+                std::io::Write::write_all(&mut host, &[7]).unwrap();
+                assert_eq!(reading.join().unwrap(), 1);
+                silence
+            })
+        };
+        assert!(one() >= Duration::from_millis(50));
+        // What the reader does with it says nothing of the host, however long it takes...
+        std::thread::sleep(Duration::from_millis(100));
+        assert_eq!(pulse.silence(), Duration::ZERO);
+        // ...and none of that counts once it waits again.
+        let t = Instant::now();
+        let silence = one();
+        assert!(silence >= Duration::from_millis(50) && silence <= t.elapsed(), "{silence:?}");
+    }
+
+    #[test]
+    fn files_are_saved_while_the_session_goes_on() {
+        let saved = &Mutex::new(Vec::new());
+        let (disk, ready) = std::sync::mpsc::channel();
+        let end = saving(
+            move |files| {
+                while let Some(m) = files.take() {
+                    ready.recv().unwrap();
+                    lock(saved).push(match m {
+                        Arrived::Begin { id, size, name } => format!("{id}: {name}, {size} bytes"),
+                        Arrived::Data { id, data } => format!("{id}: {data:?}"),
+                        Arrived::End { id, sha256 } => format!("{id}: {}", sha256[0]),
+                    });
+                }
+            },
+            |files| {
+                files.leave(ServerMsg::FileBegin { id: 4, size: 2, name: "a".into() }).unwrap();
+                files.leave(ServerMsg::FileData { id: 4, data: &[1, 2] }).unwrap();
+                files.leave(ServerMsg::FileEnd { id: 4, sha256: [9; 32] }).unwrap();
+                // The disk has done nothing yet, and the reader goes on.
+                assert!(lock(saved).is_empty());
+                (0..3).for_each(|_| disk.send(()).unwrap());
+                "over"
+            },
+        );
+        // All that came is dealt with by the end.
+        assert_eq!(end.unwrap(), "over");
+        assert_eq!(*lock(saved), ["4: a, 2 bytes", "4: [1, 2]", "4: 9"]);
+        // A thread that saves nothing more says so, instead of having the reader wait for ever.
+        let r = saving(
+            |_| (),
+            |files| {
+                let t = Instant::now();
+                while files.leave(ServerMsg::FileEnd { id: 1, sha256: [0; 32] }).is_ok() {
+                    assert!(t.elapsed() < Duration::from_secs(20));
+                }
+            },
+        );
+        assert!(r.is_ok());
     }
 
     #[test]
@@ -1649,7 +1740,7 @@ mod tests {
         assert_eq!((pulse.rtt_ms(), pulse.quiet()), (None, None));
         let told = Mutex::new(Vec::new());
         std::thread::scope(|s| {
-            let watching = s.spawn(|| watch(&out, &pulse, |q| lock(&told).push(q)));
+            let watching = s.spawn(|| watch(&out, &pulse, F_FILE_FLOW, |q| lock(&told).push(q)));
             let Next::Msg(ClientMsg::Ping(t)) = out.next(Duration::from_secs(20)) else { panic!("no ping") };
             pulse.pong(t);
             assert!(pulse.rtt_ms().is_some_and(|ms| ms < 20_000));
@@ -1662,7 +1753,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(20));
             }
             assert!(lock(&told)[0].is_some_and(|q| q >= QUIET_AFTER.as_secs()));
-            pulse.heard();
+            pulse.waiting.store(BUSY, Ordering::Relaxed);
             while lock(&told).last() != Some(&None) {
                 assert!(t.elapsed() < Duration::from_secs(20), "the end of the silence went untold");
                 std::thread::sleep(Duration::from_millis(20));

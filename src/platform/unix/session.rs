@@ -7,11 +7,12 @@ use crate::audio::AudioReceiver;
 use crate::channel::RecordReader;
 use crate::codec;
 use crate::files;
+use crate::flow::Backlog;
 use crate::log;
 use crate::platform::clipboard::Clipboard;
 use crate::proto::*;
 use crate::util::{Error, Result, Secret};
-use crate::viewer::{self as core, Connection, EndKind, FrameLock, Framebuffer, Next, OutQueue, Pulse, TileDecoder, ViewerOptions};
+use crate::viewer::{self as core, Arrived, Connection, EndKind, FrameLock, Framebuffer, Next, OutQueue, Pulse, TileDecoder, ViewerOptions};
 use std::collections::{HashMap, VecDeque};
 use std::net::{Shutdown, TcpStream};
 use std::path::{Path, PathBuf};
@@ -454,12 +455,13 @@ impl Downloads {
 
     pub(crate) fn end(&mut self, shared: &Shared, id: u32, sha256: &[u8; 32]) {
         let Some(inc) = self.active.remove(&id) else { return };
-        shared.pull.lock().unwrap().progress(shared.ms());
         let name = printable(&inc.name);
         match inc.finish(sha256) {
             Ok(path) => shared.toast(format!("received {}", printable(&path.display().to_string()))),
             Err(e) => shared.toast(format!("cannot receive {name}: {e}")),
         }
+        // Counted from here: the disk may have taken long to have it for good.
+        shared.pull.lock().unwrap().progress(shared.ms());
         self.progress(shared);
     }
 
@@ -485,6 +487,22 @@ pub(crate) fn fatal(e: Error) -> ReadEnd {
     (EndKind::Fatal, e)
 }
 
+/// The thread that saves the files the host sends. Those still arriving when the user ends the
+/// session are not waited for.
+fn save_files(shared: &Shared, out: &OutQueue, files: &Backlog<Arrived>) {
+    let mut downloads = Downloads::default();
+    while let Some(m) = files.take().filter(|_| !shared.is_closed()) {
+        match m {
+            Arrived::Begin { id, size, name } => downloads.begin(shared, id, size, &name),
+            Arrived::Data { id, data } => {
+                downloads.data(shared, id, &data);
+                out.data_done();
+            }
+            Arrived::End { id, sha256 } => downloads.end(shared, id, &sha256),
+        }
+    }
+}
+
 /// Reads the host's messages until the connection ends.
 pub(crate) fn net_loop(
     reader: &mut RecordReader<core::Heard>,
@@ -492,10 +510,10 @@ pub(crate) fn net_loop(
     out: &OutQueue,
     pulse: &Pulse,
     clip: Option<&Clipboard>,
+    files: &Backlog<Arrived>,
 ) -> std::result::Result<(), ReadEnd> {
     let mut dec = TileDecoder::new().map_err(fatal)?;
     let mut sound: Option<Sound> = None;
-    let mut downloads = Downloads::default();
     loop {
         let rec = reader.recv().map_err(|e| (core::classify_link_error(&e), e))?;
         let msg = ServerMsg::decode(rec).map_err(fatal)?;
@@ -524,21 +542,12 @@ pub(crate) fn net_loop(
                 }
                 reply
             }
-            ServerMsg::FileBegin { id, size, name } => {
-                downloads.begin(shared, id, size, &name);
-                None
-            }
-            ServerMsg::FileData { id, data } => {
-                downloads.data(shared, id, data);
-                out.data_done();
+            m @ (ServerMsg::FileBegin { .. } | ServerMsg::FileData { .. } | ServerMsg::FileEnd { .. }) => {
+                files.leave(m).map_err(fatal)?;
                 None
             }
             ServerMsg::FileTaken(count) => {
                 out.taken(count);
-                None
-            }
-            ServerMsg::FileEnd { id, sha256 } => {
-                downloads.end(shared, id, &sha256);
                 None
             }
             ServerMsg::FileResult { id, ok, message } => {
@@ -716,16 +725,27 @@ pub(crate) fn connection(shared: &Shared, conn: Connection, clip: Option<&Clipbo
     let r = std::thread::scope(|s| {
         let watching = std::thread::Builder::new().name("link".into()).spawn_scoped(s, || {
             let quiet = |q: Option<u64>| shared.notes(|n| n.quiet = q.map(|q| format!("the host has not answered for {q} s")));
-            if core::watch(&out, &pulse, quiet) {
+            if core::watch(&out, &pulse, flags, quiet) {
                 failed.lock().unwrap().get_or_insert(Error::msg(core::SILENT));
                 let _ = stream.shutdown(Shutdown::Both);
             }
         });
         let r = match (&writer_thread, &watching) {
-            (Ok(_), Ok(_)) => net_loop(&mut reader, shared, &out, &pulse, clip),
+            (Ok(_), Ok(_)) => core::saving(
+                |files| save_files(shared, &out, files),
+                |files| {
+                    let r = net_loop(&mut reader, shared, &out, &pulse, clip, files);
+                    // The writer and the watch end now: what they would make of a connection that
+                    // is over is not what ended it. That is told once the files that arrived are
+                    // saved.
+                    out.close();
+                    r
+                },
+            )
+            .unwrap_or_else(|e| Err(fatal(e.into()))),
             (Err(e), _) | (_, Err(e)) => Err(fatal(Error::msg(e.to_string()))),
         };
-        // The watch ends with it.
+        // Also without a reader.
         out.close();
         r
     });
