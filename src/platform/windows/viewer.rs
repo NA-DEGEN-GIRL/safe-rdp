@@ -1467,6 +1467,7 @@ impl Ui {
         }
         self.notice_waiting = false;
         if let Some(text) = &self.last_notice {
+            let text = known_notice(text).map_or(text.as_str(), |t| tr(t));
             self.toasts.show(Tone::Info, tr(Txt::HostMessage), text, None);
             self.notice_shown = Some(Instant::now());
         }
@@ -2024,6 +2025,17 @@ fn feature_state(current: bool, reply: &Reply, value: u32) -> (bool, bool) {
 fn host_text(s: &str, multiline: bool) -> String {
     let s = toolbar::clean_text(s, multiline, MAX_HOST_TEXT);
     s.split('\n').map(printable).collect::<Vec<_>>().join("\n")
+}
+
+/// A notice that every host words alike, to be said in the user's language.
+fn known_notice(text: &str) -> Option<Txt> {
+    Some(match text {
+        NO_COPIED_FILES => Txt::NoCopiedFiles,
+        ALREADY_SENDING => Txt::AlreadySending,
+        MONITOR_GONE => Txt::MonitorGone,
+        OTHER_MONITOR => Txt::OtherMonitor,
+        _ => return None,
+    })
 }
 
 /// Text from the host on one line, for the log and one-line messages.
@@ -4728,6 +4740,11 @@ mod tests {
         // Line breaks stay in toasts; escapes, bidi and invisible characters do not.
         assert_eq!(host_text("a\u{2028}b\x1b[31m\nc\u{200b}\u{202e}d\te", true), "a?b[31m\nc?d e");
         assert_eq!(host_text("ok\r\nerror:\u{2029}forged", false), "ok error:?forged");
+        // Those the viewer knows are still known after that.
+        for t in [NO_COPIED_FILES, ALREADY_SENDING, MONITOR_GONE, OTHER_MONITOR] {
+            assert!(known_notice(&host_text(t, true)).is_some(), "{t}");
+        }
+        assert!(known_notice("something else").is_none());
         // One line in the log and in the final message, whatever the host sent.
         assert_eq!(host_line("x\nerror: forged"), "x error: forged");
         assert_eq!(host_line("\x1b]0;t\x07\r"), "?]0;t??");

@@ -95,6 +95,12 @@ pub const TAKEN_OVER: &str = "another viewer connected to this host";
 pub const IN_USE: &str = "another viewer is using this host";
 /// What a host without a monitor says as it turns a viewer away.
 pub const NO_SCREEN: &str = "there is no screen to show: no monitor is connected, or none is on";
+/// What hosts say now and then during a session. The viewers know these as well: whoever asked for
+/// files where none were copied reads that in the language of the viewer.
+pub const NO_COPIED_FILES: &str = "no files are copied on the host";
+pub const ALREADY_SENDING: &str = "files are already being sent";
+pub const MONITOR_GONE: &str = "the monitor shown is not available on the host right now";
+pub const OTHER_MONITOR: &str = "the monitor this host is set to share is not connected; showing the primary monitor";
 
 /// Settings the viewer can change during a session (`ClientMsg::Set`); the host confirms
 /// the value actually in effect with `ServerMsg::State` using the same key.

@@ -88,6 +88,12 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     private static final int EV_STATUS = 1, EV_HELLO = 2, EV_CURSOR = 3, EV_CLIPBOARD = 4, EV_NOTICE = 5, EV_STATE = 6, EV_STATS = 7, EV_HAPTIC = 8,
             EV_TRANSFER = 9, EV_FILE_DONE = 10, EV_QUIET = 11, EV_BLOCKED = 12;
     private static final int FILE_SENT = 0, FILE_RECEIVED = 1, FILE_TOO_LATE = 2;
+    /** What is said in place of a reason or notice, by its number (session.rs `known`); %1$s: the host, %2$s: its address. */
+    private static final int[] KNOWN = {
+        0, R.string.taken_over, R.string.closed_again, R.string.no_copied_files, R.string.already_sending, R.string.monitor_gone,
+        R.string.other_monitor, R.string.no_answer, R.string.not_sharing, R.string.not_found, R.string.wrong_key, R.string.other_version,
+        R.string.not_safe_rdp, R.string.turned_away, R.string.no_screen,
+    };
     // proto.rs host flags.
     private static final int F_CLIPBOARD = 1, F_VIEW_ONLY = 2, F_SAS = 4, F_AUDIO = 8, F_FILES = 16, F_PRIVACY = 32, F_TEXT = 256;
 
@@ -559,8 +565,8 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         switch (kind) {
             case EV_STATUS: {
                 int now = b.get() & 0xff;
-                String text = Ui.utf8(java.util.Arrays.copyOfRange(e, 2, e.length));
                 if (now == ENDED) {
+                    String text = known(e, 2);
                     SessionService.stop();
                     // Closed by `end`, which said why itself.
                     if (ended) break;
@@ -616,7 +622,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                 break;
             }
             case EV_NOTICE:
-                alert(getString(R.string.host_message), Ui.utf8(java.util.Arrays.copyOfRange(e, 1, e.length)));
+                alert(getString(R.string.host_message), known(e, 1));
                 break;
             case EV_STATE: {
                 int key = b.get() & 0xff;
@@ -712,14 +718,19 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         }
     }
 
+    /** The text of event `e`: at `at` the number of a known one, then the words themselves. */
+    private String known(byte[] e, int at) {
+        int n = e[at] & 0xff;
+        if (n > 0 && n < KNOWN.length) return getString(KNOWN[n], host.title(), host.address);
+        return Ui.utf8(java.util.Arrays.copyOfRange(e, at + 1, e.length));
+    }
+
     private void showEnded(String why) {
         ended = true;
         showStatus();
-        // The host's words for having been taken over, or not being let in again (host.rs).
-        boolean taken = why.contains("another viewer");
         show(new AlertDialog.Builder(this)
                 .setTitle(getString(R.string.session_ended, host.title()))
-                .setMessage(taken ? getString(R.string.taken_over, host.title()) : why)
+                .setMessage(why)
                 .setCancelable(false)
                 .setNegativeButton(R.string.close, (d, w) -> finish())
                 .setPositiveButton(R.string.try_again, (d, w) -> restart(host)));

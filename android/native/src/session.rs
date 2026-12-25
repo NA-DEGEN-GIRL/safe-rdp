@@ -69,6 +69,33 @@ pub const FILE_RECEIVED: u8 = 1;
 /// The host sent files after the request had run out (once per request).
 pub const FILE_TOO_LATE: u8 = 2;
 
+/// What the app says in the user's language in place of `text`, why a connection failed or ended
+/// or a notice of the host: a number of `SessionActivity.KNOWN`; 0: `text` is all there is.
+fn known(text: &str) -> u8 {
+    use viewer::Failure;
+    match text.strip_prefix(viewer::REFUSED).unwrap_or(text) {
+        TAKEN_OVER | IN_USE => return 1,
+        NO_COPIED_FILES => return 3,
+        ALREADY_SENDING => return 4,
+        MONITOR_GONE => return 5,
+        OTHER_MONITOR => return 6,
+        _ => {}
+    }
+    match viewer::failure(text) {
+        Failure::Other => 0,
+        Failure::NoAnswer => 7,
+        Failure::NotSharing => 8,
+        Failure::NotFound => 9,
+        Failure::WrongKey => 10,
+        Failure::Version => 11,
+        Failure::NotSafeRdp => 12,
+        Failure::TurnedAway => 13,
+        Failure::NoScreen => 14,
+    }
+}
+/// That the host closed the connection again, right after it was made again by itself.
+const CLOSED_AGAIN: u8 = 2;
+
 /// Files from the host received at once at most.
 const MAX_DOWNLOADS: usize = 8;
 
@@ -76,10 +103,13 @@ const MAX_DOWNLOADS: usize = 8;
 pub enum Event {
     /// `CONNECTED` once there is a picture; `Hello` comes before it, with the connection.
     Status(u8, String),
+    /// The session is over: why, as `known` and as it is (empty: at the user's request).
+    Ended(u8, String),
     Hello { flags: u32, width: u16, height: u16, monitor: u8, monitors: u8, name: String },
     Cursor(Cursor),
     Clipboard(String),
-    Notice(String),
+    /// Something the host says, as `known` and as it is.
+    Notice(u8, String),
     State(u8, u32),
     Stats(String),
     Haptic,
@@ -101,6 +131,10 @@ impl Event {
                 b.extend([1, *s]);
                 b.extend(text.as_bytes());
             }
+            Event::Ended(known, text) => {
+                b.extend([1, ENDED, *known]);
+                b.extend(text.as_bytes());
+            }
             Event::Hello { flags, width, height, monitor, monitors, name } => {
                 b.push(2);
                 b.extend(flags.to_le_bytes());
@@ -114,8 +148,8 @@ impl Event {
                 b.push(4);
                 b.extend(t.as_bytes());
             }
-            Event::Notice(t) => {
-                b.push(5);
+            Event::Notice(known, t) => {
+                b.extend([5, *known]);
                 b.extend(t.as_bytes());
             }
             Event::State(k, v) => {
@@ -289,7 +323,7 @@ impl Session {
         let spawned = std::thread::Builder::new().name("session".into()).spawn(move || {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| me.control()));
             if r.is_err() {
-                me.end("the viewer failed while handling the host's data (out of memory?)".into());
+                me.end(0, "the viewer failed while handling the host's data (out of memory?)".into());
             }
             // A tiles message decoding when the session was closed may have drawn after the
             // first wipe.
@@ -327,7 +361,7 @@ impl Session {
         }
         let same = |old: &Event| match (old, &e) {
             (Event::Clipboard(_), Event::Clipboard(_))
-            | (Event::Notice(_), Event::Notice(_))
+            | (Event::Notice(..), Event::Notice(..))
             | (Event::Cursor(_), Event::Cursor(_))
             | (Event::Stats(_), Event::Stats(_))
             | (Event::Quiet(_), Event::Quiet(_))
@@ -362,15 +396,16 @@ impl Session {
         }
     }
 
-    /// The session is over (with `reason`); everything it showed is wiped.
-    fn end(&self, reason: String) {
+    /// The session is over (with `reason`, and what the app says of it: `known`); everything it
+    /// showed is wiped.
+    fn end(&self, known: u8, reason: String) {
         {
             // Under the queue's lock: `next_event` sees the end only with its event queued.
             let mut q = lock(&self.events);
             if self.ended.load(Ordering::SeqCst) {
                 return;
             }
-            q.push_back(Event::Status(ENDED, reason.clone()));
+            q.push_back(Event::Ended(known, reason.clone()));
             self.ended.store(true, Ordering::SeqCst);
         }
         self.events_cv.notify_all();
@@ -389,7 +424,7 @@ impl Session {
         }
         self.disconnect();
         self.wake();
-        self.end(String::new());
+        self.end(0, String::new());
     }
 
     /// Closes the connection, if there is one, once what is held down was let go.
@@ -491,13 +526,13 @@ impl Session {
         loop {
             let c = match conn {
                 Ok(c) => c,
-                Err(e) => return self.end(e.to_string()),
+                Err(e) => return self.end(known(&e.to_string()), e.to_string()),
             };
             let announced = c.flags & F_INSTANCE != 0;
             let started = Instant::now();
             let (kind, reason) = self.run(c);
             if self.stopped() {
-                return self.end(String::new());
+                return self.end(0, String::new());
             }
             // Closed by `CMD_LOCK` (whether or not `CMD_RETRY` followed already), it is not over.
             if !self.locked() {
@@ -505,8 +540,11 @@ impl Session {
                 let since_notice = notice.as_ref().map(|n| n.0);
                 if !self.retry.load(Ordering::SeqCst) && !viewer::should_reconnect(kind, started.elapsed(), reconnected, since_notice) {
                     // The host's last words say more than that it closed the connection.
-                    let said = notice.filter(|n| n.0 < viewer::NOTICE_GRACE).map(|n| n.1);
-                    return self.end(said.unwrap_or(reason));
+                    return match notice.filter(|n| n.0 < viewer::NOTICE_GRACE) {
+                        Some((_, said)) => self.end(known(&said), said),
+                        None if reason == channel::CLOSED => self.end(CLOSED_AGAIN, reason),
+                        None => self.end(known(&reason), reason),
+                    };
                 }
                 log!("connection lost: {reason}");
                 self.emit(Event::Status(RECONNECTING, reason));
@@ -761,7 +799,7 @@ impl Session {
                             // It may announce the end of the session.
                             let text = printable(&t);
                             *lock(&self.last_notice) = Some((Instant::now(), text.clone()));
-                            self.emit(Event::Notice(text));
+                            self.emit(Event::Notice(known(&text), text));
                         }
                     }
                     ServerMsg::Audio { rate, channels, codec, data, .. } => {

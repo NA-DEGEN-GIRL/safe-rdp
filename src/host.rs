@@ -1235,7 +1235,7 @@ fn run_session(host: &Arc<Host>, out: Arc<Out>, reader: RecordReader<TcpStream>,
     }
     if start.monitor_missing {
         log!("the configured monitor is not connected; sharing the primary monitor");
-        out.notice("the monitor this host is set to share is not connected; showing the primary monitor".into())?;
+        out.notice(OTHER_MONITOR.into())?;
     }
 
     let clip = if opts.clipboard {
@@ -1549,7 +1549,7 @@ impl Input {
             return self.notice(self.refusal());
         }
         if self.pulling.swap(true, Ordering::SeqCst) {
-            return self.notice("files are already being sent".into());
+            return self.notice(ALREADY_SENDING.into());
         }
         let (out, shared, ctl) = (self.out.clone(), self.shared.clone(), self.ctl.clone());
         let (busy, ids) = (self.pulling.clone(), self.pull_ids.clone());
@@ -1792,7 +1792,7 @@ fn pull_files(copied: fn() -> Vec<PathBuf>, ids: &AtomicU32, out: &Out, shared: 
     };
     let paths = copied();
     if paths.is_empty() {
-        if out.notice("no files are copied on the host".into()).is_err() {
+        if out.notice(NO_COPIED_FILES.into()).is_err() {
             ctl.kick();
         }
         return;
@@ -2232,7 +2232,7 @@ fn capture_loop(
                         log!("monitor not available");
                     }
                     if gone.seen(Instant::now()) {
-                        out.notice("the monitor shown is not available on the host right now".into())?;
+                        out.notice(MONITOR_GONE.into())?;
                     }
                 }
                 None => {}

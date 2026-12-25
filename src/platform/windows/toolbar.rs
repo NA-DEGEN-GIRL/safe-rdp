@@ -128,6 +128,13 @@ texts! {
     NeedsConnection => "Available once connected.", "연결되어 있을 때만 사용할 수 있습니다.";
     OpenFolder => "Open folder", "폴더 열기";
     HostMessage => "Message from the host", "호스트 메시지";
+    // What hosts say in words of their own (`known_notice`).
+    NoCopiedFiles => "No files are copied on that computer. Copy them there first, then get them here.",
+        "그 PC에 복사해 둔 파일이 없습니다. 그 PC에서 먼저 파일을 복사한 다음 받으세요.";
+    AlreadySending => "The files you asked for before are still on their way.", "먼저 요청한 파일을 아직 받는 중입니다.";
+    MonitorGone => "The monitor shown is not available on that computer right now.", "표시하던 모니터를 지금 그 PC에서 사용할 수 없습니다.";
+    OtherMonitor => "The monitor that computer is set to share is not connected. This is its primary monitor.",
+        "그 PC에서 공유하도록 설정한 모니터가 연결되어 있지 않아 주 모니터를 표시합니다.";
     ConnectingTo => "Connecting to {}…", "{}에 연결하는 중…";
     Cancel => "Cancel", "취소";
     WaitingForPicture => "Waiting for the picture…", "화면을 기다리는 중…";
