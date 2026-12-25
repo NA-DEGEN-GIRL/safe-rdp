@@ -6,6 +6,7 @@ pub mod clipboard;
 pub mod desktop;
 pub mod input;
 pub mod privacy;
+mod scale;
 pub mod viewer;
 mod x11;
 pub mod xvfb;

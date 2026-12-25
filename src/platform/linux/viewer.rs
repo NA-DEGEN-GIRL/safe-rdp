@@ -22,12 +22,13 @@ use super::keymap::{
     X_KEYCODE_OFFSET,
 };
 use super::mem::LockedBuf;
+use super::scale::{Scaler, shows};
 use super::x11::{self, Conn, Event, Ext, ShmSegment, Target, Wake, Waker};
 use crate::log;
 use crate::platform::unix::session::*;
 use crate::proto::*;
 use crate::util::{Result, Secret};
-use crate::viewer::{self as core, Framebuffer, ViewerOptions};
+use crate::viewer::{self as core, ViewerOptions};
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -162,50 +163,6 @@ fn cursor_glyph(c: Cursor) -> Option<u16> {
     })
 }
 
-/// Source span `[a, b)` that destination index `i` covers when `s` pixels are scaled to `d`.
-fn span(i: usize, s: usize, d: usize) -> (usize, usize) {
-    let a = (i * s / d).min(s - 1);
-    let b = ((i + 1) * s / d).clamp(a + 1, s);
-    (a, b)
-}
-
-/// Scales the destination rows/columns `[x0, x1) x [y0, y1)` of `src` (`sw*sh` BGRA) into `dst`
-/// (`dw*dh` BGRA): box-filtered when shrinking, nearest neighbour when enlarging.
-#[allow(clippy::too_many_arguments)]
-fn scale_region(src: &[u8], sw: usize, sh: usize, dst: &mut [u8], dw: usize, dh: usize, (x0, y0, x1, y1): (usize, usize, usize, usize)) {
-    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || x0 >= x1 || y0 >= y1 || x1 > dw || y1 > dh {
-        return;
-    }
-    if (sw, sh) == (dw, dh) {
-        for y in y0..y1 {
-            dst[(y * dw + x0) * 4..(y * dw + x1) * 4].copy_from_slice(&src[(y * sw + x0) * 4..(y * sw + x1) * 4]);
-        }
-        return;
-    }
-    let cols: Vec<(usize, usize)> = (x0..x1).map(|x| span(x, sw, dw)).collect();
-    for y in y0..y1 {
-        let (sy0, sy1) = span(y, sh, dh);
-        let out = &mut dst[(y * dw + x0) * 4..(y * dw + x1) * 4];
-        for (o, &(sx0, sx1)) in out.as_chunks_mut::<4>().0.iter_mut().zip(&cols) {
-            if sy1 - sy0 == 1 && sx1 - sx0 == 1 {
-                let p = (sy0 * sw + sx0) * 4;
-                o.copy_from_slice(&[src[p], src[p + 1], src[p + 2], 255]);
-                continue;
-            }
-            let mut acc = [0u32; 3];
-            for sy in sy0..sy1 {
-                for px in src[(sy * sw + sx0) * 4..(sy * sw + sx1) * 4].as_chunks::<4>().0 {
-                    acc[0] += px[0] as u32;
-                    acc[1] += px[1] as u32;
-                    acc[2] += px[2] as u32;
-                }
-            }
-            let n = ((sy1 - sy0) * (sx1 - sx0)) as u32;
-            o.copy_from_slice(&[((acc[0] + n / 2) / n) as u8, ((acc[1] + n / 2) / n) as u8, ((acc[2] + n / 2) / n) as u8, 255]);
-        }
-    }
-}
-
 /// Letterboxed position `(x, y, w, h)` of an `fw*fh` image inside a `cw*ch` window.
 fn dest_rect(cw: usize, ch: usize, fw: usize, fh: usize) -> (usize, usize, usize, usize) {
     if cw == 0 || ch == 0 || fw == 0 || fh == 0 {
@@ -223,7 +180,6 @@ fn to_remote(px: i32, py: i32, dest: (usize, usize, usize, usize), fw: usize, fh
     let ry = ((py as i64 - dy) * fh / dh).clamp(0, fh - 1);
     (rx.min(u16::MAX as i64) as u16, ry.min(u16::MAX as i64) as u16)
 }
-
 
 /// Where the scaled image lives: an MIT-SHM segment the server reads directly, or our memory
 /// uploaded with PutImage.
@@ -306,6 +262,7 @@ struct View {
     /// Remote size the canvas was scaled from, and the letterboxed destination.
     remote: (usize, usize),
     dest: (usize, usize, usize, usize),
+    scaler: Scaler,
     shm: Option<Ext>,
     canvas: Option<Canvas>,
     /// A ShmPutImage may still be reading the canvas.
@@ -394,6 +351,7 @@ impl View {
             size: (cw as usize, ch as usize),
             remote: (0, 0),
             dest: (0, 0, 0, 0),
+            scaler: Scaler::new(),
             shm,
             canvas: None,
             put_pending: false,
@@ -476,18 +434,6 @@ impl View {
         Ok(())
     }
 
-    /// Rescales the canvas region `r` (canvas coordinates) from the framebuffer.
-    fn rescale(&mut self, fb: &Framebuffer, r: (usize, usize, usize, usize)) -> Result<()> {
-        self.wait_put()?;
-        let (dw, dh) = (self.dest.2, self.dest.3);
-        if let Some(c) = &mut self.canvas
-            && fb.px.len() == fb.w * fb.h * 4
-        {
-            scale_region(fb.px.as_slice(), fb.w, fb.h, c.pixels(), dw, dh, r);
-        }
-        Ok(())
-    }
-
     /// Sends the canvas region `r` (canvas coordinates) to the window.
     fn put(&mut self, (x0, y0, x1, y1): (usize, usize, usize, usize)) -> Result<()> {
         let (dx, dy, dw, dh) = self.dest;
@@ -539,26 +485,38 @@ impl View {
 
     /// Brings the window up to date with the framebuffer.
     fn present(&mut self, shared: &Shared) -> Result<()> {
-        let mut fb = shared.ui_fb();
-        let resized = std::mem::take(&mut fb.resized);
-        let full = self.layout(fb.w, fb.h)? || resized;
-        let dirty = fb.dirty.take();
-        let (_, _, dw, dh) = self.dest;
-        let region = if full {
-            Some((0, 0, dw, dh))
-        } else {
-            dirty.map(|r| {
-                // Canvas pixels whose source spans touch the dirty rectangle, plus one for rounding.
-                let x0 = (r.x * dw / fb.w).saturating_sub(1);
-                let y0 = (r.y * dh / fb.h).saturating_sub(1);
-                let x1 = ((r.x + r.w) * dw).div_ceil(fb.w) + 1;
-                let y1 = ((r.y + r.h) * dh).div_ceil(fb.h) + 1;
-                (x0, y0, x1.min(dw), y1.min(dh))
-            })
+        let mut full = false;
+        let region = loop {
+            let (w, h, news) = {
+                let fb = shared.ui_fb();
+                (fb.w, fb.h, fb.resized || fb.dirty.is_some())
+            };
+            full |= self.layout(w, h)?;
+            if !full && !news {
+                return Ok(());
+            }
+            // Not with the framebuffer locked: the thread that reads from the host waits for it.
+            self.wait_put()?;
+            let mut fb = shared.ui_fb();
+            if (fb.w, fb.h) != (w, h) {
+                continue; // Another size came in between.
+            }
+            full |= std::mem::take(&mut fb.resized);
+            let (_, _, dw, dh) = self.dest;
+            let region = match fb.dirty.take() {
+                Some(r) if !full => {
+                    let (x, y) = (shows(r.x..r.x + r.w, w, dw), shows(r.y..r.y + r.h, h, dh));
+                    (x.start, y.start, x.end, y.end)
+                }
+                _ => (0, 0, dw, dh),
+            };
+            if let Some(c) = &mut self.canvas
+                && fb.px.len() == w * h * 4
+            {
+                self.scaler.scale(fb.px.as_slice(), (w, h), c.pixels(), (dw, dh), region);
+            }
+            break region;
         };
-        let Some(region) = region else { return Ok(()) };
-        self.rescale(&fb, region)?;
-        drop(fb);
         if full {
             self.clear_borders()?;
         }
@@ -1685,41 +1643,9 @@ mod tests {
     }
 
     #[test]
-    fn scaling() {
-        // Identity copies the region only.
-        let src: Vec<u8> = (0..4 * 4 * 4).map(|i| i as u8).collect();
-        let mut dst = vec![0u8; 64];
-        scale_region(&src, 4, 4, &mut dst, 4, 4, (1, 1, 3, 3));
-        assert_eq!(dst[(4 + 1) * 4..(4 + 3) * 4], src[(4 + 1) * 4..(4 + 3) * 4]);
-        assert_eq!(dst[..16], [0; 16]);
-
-        // 2x shrink averages 2x2 blocks.
-        let mut src = vec![0u8; 4 * 2 * 4];
-        for (i, px) in src.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let v = if i % 4 < 2 { [0, 100, 200, 0] } else { [10, 20, 30, 0] };
-            px.copy_from_slice(&v);
-        }
-        src[0] = 4; // one sample differs: (4+0+0+0)/4 = 1
-        let mut dst = vec![0u8; 2 * 4];
-        scale_region(&src, 4, 2, &mut dst, 2, 1, (0, 0, 2, 1));
-        assert_eq!(dst, [1, 100, 200, 255, 10, 20, 30, 255]);
-
-        // Enlarging repeats pixels.
-        let src = [1, 2, 3, 0, 4, 5, 6, 0];
-        let mut dst = vec![0u8; 4 * 4];
-        scale_region(&src, 2, 1, &mut dst, 4, 1, (0, 0, 4, 1));
-        assert_eq!(dst, [1, 2, 3, 255, 1, 2, 3, 255, 4, 5, 6, 255, 4, 5, 6, 255]);
-
+    fn screen_sizes() {
         assert!(check_size(7680, 4320).is_ok());
         assert!(check_size(65535, 65535).is_err());
-
-        // Out-of-range regions are ignored rather than panicking.
-        scale_region(&src, 2, 1, &mut dst, 4, 1, (0, 0, 5, 1));
-        scale_region(&src, 2, 1, &mut dst, 4, 1, (3, 0, 2, 1));
-        for (i, s, d) in [(0, 3, 7), (6, 3, 7), (0, 1920, 1), (99, 100, 100)] {
-            let (a, b) = span(i, s, d);
-            assert!(a < b && b <= s);
-        }
     }
 
     #[test]

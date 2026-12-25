@@ -287,12 +287,12 @@ fn encode_rect(w: &mut Worker, src: &[u8], stride: usize, Job { rect, kind }: Jo
 }
 
 /// Threads there are for coding tiles.
-fn max_threads() -> usize {
+pub fn max_threads() -> usize {
     std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, MAX_THREADS)
 }
 
 /// How many of `workers` to use for `pixels` of work that is worth sharing from `least` on.
-fn enough<W>(workers: &mut [W], pixels: usize, least: usize) -> &mut [W] {
+pub fn enough<W>(workers: &mut [W], pixels: usize, least: usize) -> &mut [W] {
     let n = if pixels < least { 1 } else { workers.len() };
     &mut workers[..n]
 }
@@ -328,7 +328,7 @@ fn parallel<W: Send, T: Send>(workers: &mut [W], n: usize, f: impl Fn(&mut W, us
 /// one row of tiles: `band` is that row of `fb` (BGRA, `w` pixels wide), which starts at pixel row
 /// `top`. The rows are shared out among the workers (`parallel`), each row's items in order; the
 /// results come back by row, in the order of the items.
-fn by_rows<W: Send, T: Sync, R: Send>(
+pub fn by_rows<W: Send, T: Sync, R: Send>(
     workers: &mut [W],
     fb: &mut [u8],
     w: usize,
