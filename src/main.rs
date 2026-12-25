@@ -85,7 +85,7 @@ HOST OPTIONS:
   --key-file <path>        Read the key from a text file instead of the user key store
 
 VIEWER OPTIONS:
-  --fullscreen             Start in full screen (toggle: Ctrl+Alt+Enter)
+  --fullscreen             Start in full screen (toggle: Ctrl+Alt+Enter; macOS: Command+Option+Return)
   --clipboard              Share text clipboard (host must allow it)
   --view-only              Do not send input, clipboard text or files, nor ask for the privacy
                            screen (the host's clipboard still arrives)
@@ -102,8 +102,10 @@ In the viewer: the connection bar (top edge in full screen; Windows) switches mo
 scale (also fit or actual size), sound, clipboard and privacy; drop files on the window to send
 them; received files go to Downloads/safe-rdp. A lost connection is taken up again by itself.
 Hotkeys: Ctrl+Alt+Enter full screen, Ctrl+Alt+End sends Ctrl+Alt+Del, Ctrl+Alt+1..9 / 0 shows
-monitor n / all monitors (a host with several); on Linux also Ctrl+Alt+P gets the files copied
-on the host, Ctrl+Alt+S sound, Ctrl+Alt+Q quality, Ctrl+Alt+B privacy.
+monitor n / all monitors (a host with several). On Windows Ctrl+Alt+Home opens the bar as a
+menu; Linux and macOS have Ctrl+Alt+P to get the files copied on the host, Ctrl+Alt+S for sound,
+Ctrl+Alt+Q for quality and Ctrl+Alt+B for privacy instead. On a Mac hold Command+Option in place
+of Ctrl+Alt.
 ";
 
 /// Set when the host should stop (launcher closed our stdin).

@@ -1159,7 +1159,13 @@ fn run_session(host: &Arc<Host>, out: Arc<Out>, reader: RecordReader<TcpStream>,
     let opts = &host.opts;
     let start = negotiate(opts, hello.downscale, hello.quality, hello.monitor, hello.flags, |s| capture::resolve(s).is_some());
 
-    let area = capture::resolve(start.sel).ok_or("selected monitor not found")?;
+    let Some(area) = capture::resolve(start.sel) else {
+        // A viewer connecting again by itself goes on trying, which a notice would end.
+        if hello.flags & HELLO_RECONNECT == 0 {
+            refuse(&out, &ctl.sock, "there is no screen to show: no monitor is connected, or none is on");
+        }
+        bail!("there is no monitor to share");
+    };
     let flags = host_flags(opts, AudioCapture::available(), Privacy::available());
     let d = effective_downscale(area, start.downscale);
     let monitors = capture::monitors()
@@ -2203,7 +2209,7 @@ fn capture_loop(
             last_cursor = Some(cursor);
         }
 
-        // DXGI blocks until something changes; GDI is polled at the pace computed below.
+        // Some sources wait for a change; the others are polled at the pace computed below.
         let wait_ms = if cap.waits_for_changes() { 50 } else { 0 };
         match cap.next_frame(wait_ms) {
             Ok(changed) => {
