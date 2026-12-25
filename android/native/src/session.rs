@@ -754,12 +754,13 @@ impl Session {
                         }
                     }
                     ServerMsg::Notice(t) => {
-                        let text = printable(&t);
-                        *lock(&self.last_notice) = Some((Instant::now(), text.clone()));
                         if t == SCREEN_BLOCKED {
                             blocked = true;
                             self.emit(Event::Blocked(true));
                         } else {
+                            // It may announce the end of the session.
+                            let text = printable(&t);
+                            *lock(&self.last_notice) = Some((Instant::now(), text.clone()));
                             self.emit(Event::Notice(text));
                         }
                     }

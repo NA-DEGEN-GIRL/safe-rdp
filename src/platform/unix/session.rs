@@ -501,9 +501,11 @@ pub(crate) fn net_loop(
         let msg = ServerMsg::decode(rec).map_err(fatal)?;
         let reply = match msg {
             ServerMsg::Notice(t) => {
-                *shared.last_notice.lock().unwrap() = Some(Instant::now());
                 if t == SCREEN_BLOCKED {
                     shared.notes(|n| n.blocked = true);
+                } else {
+                    // Any other may announce the end of the session.
+                    *shared.last_notice.lock().unwrap() = Some(Instant::now());
                 }
                 shared.toast(format!("host: {}", printable(&t)));
                 None
