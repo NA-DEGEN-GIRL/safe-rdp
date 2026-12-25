@@ -16,6 +16,7 @@
     <string name="save">Save</string>
     <string name="choose_key_first">Choose a key for this host first (Edit).</string>
     <string name="address_hint">Host (MagicDNS name or 100.x.y.z)</string>
+    <string name="address_needed">Enter the host\'s name or address.</string>
     <string name="name_hint">Name (optional)</string>
     <string name="no_keys_short">No keys: import one under Keys</string>
     <string name="key">Key</string>

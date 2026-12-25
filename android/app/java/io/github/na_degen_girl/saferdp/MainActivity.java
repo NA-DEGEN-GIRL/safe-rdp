@@ -8,6 +8,7 @@ import android.text.InputType;
 import android.view.Menu;
 import android.view.MenuItem;
 import android.view.View;
+import android.view.WindowManager;
 import android.widget.ArrayAdapter;
 import android.widget.Button;
 import android.widget.CheckBox;
@@ -290,15 +291,26 @@ public final class MainActivity extends Activity {
                 .setTitle(index == null ? R.string.add_host : R.string.edit)
                 .setView(scroll)
                 .setNegativeButton(android.R.string.cancel, null)
-                .setPositiveButton(R.string.save, (d, w) -> {
-                    read.run();
-                    if (h.address.isEmpty()) return;
-                    if (index == null) hosts.add(h);
-                    else hosts.set(index, h);
-                    Host.save(this, hosts);
-                    refresh();
-                })
-                .show();
+                .setPositiveButton(R.string.save, null)
+                .create();
+        // Smaller while a keyboard is open: the buttons stay in sight above it.
+        dialog.getWindow().setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
+        // What was entered is not lost to a tap beside the form, nor to a missing address.
+        dialog.setCanceledOnTouchOutside(false);
+        dialog.show();
+        dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            read.run();
+            if (h.address.isEmpty()) {
+                address.setError(getString(R.string.address_needed));
+                address.requestFocus();
+                return;
+            }
+            if (index == null) hosts.add(h);
+            else hosts.set(index, h);
+            Host.save(this, hosts);
+            refresh();
+            dialog.dismiss();
+        });
         importKey.setOnClickListener(v -> {
             // Back to this form, with the key chosen, once one is stored.
             read.run();

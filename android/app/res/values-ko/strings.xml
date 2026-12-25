@@ -13,6 +13,7 @@
     <string name="save">저장</string>
     <string name="choose_key_first">먼저 이 호스트에 쓸 키를 고르세요(편집).</string>
     <string name="address_hint">호스트 (MagicDNS 이름 또는 100.x.y.z)</string>
+    <string name="address_needed">호스트의 이름이나 주소를 입력하세요.</string>
     <string name="name_hint">이름 (선택)</string>
     <string name="no_keys_short">키 없음: 키 화면에서 가져오세요</string>
     <string name="key">키</string>
