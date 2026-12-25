@@ -316,12 +316,13 @@ impl OutQueue {
 
     /// Queues a control message; false once the queue is closed. A mouse move replaces a
     /// mouse move still waiting at the end of the queue, so a slow link does not replay a
-    /// backlog of stale positions, and an ack replaces any waiting ack. A clipboard text
-    /// replaces a waiting one in its place (`waiting_text`), so copying again and again over a
-    /// slow link sends only the latest. Typed text joins text waiting at the end of the queue:
-    /// a program types faster than a message per character leaves. With `CONTROL_DEPTH`
-    /// messages or `CONTROL_BYTES` of text waiting the queue closes as `stalled`: the caller
-    /// should end the session. (One message is always taken while nothing waits.)
+    /// backlog of stale positions; wheel movement is added to that waiting there, and an ack
+    /// replaces any waiting ack. A clipboard text replaces a waiting one in its place
+    /// (`waiting_text`), so copying again and again over a slow link sends only the latest.
+    /// Typed text joins text waiting at the end of the queue: a program types faster than a
+    /// message per character leaves. With `CONTROL_DEPTH` messages or `CONTROL_BYTES` of text
+    /// waiting the queue closes as `stalled`: the caller should end the session. (One message
+    /// is always taken while nothing waits.)
     pub fn send(&self, m: ClientMsg) -> bool {
         let mut s = lock(&self.state);
         if s.closed {
@@ -334,6 +335,11 @@ impl OutQueue {
             (Some(ClientMsg::Text(last)), ClientMsg::Text(t)) if last.len() + t.len() <= MAX_TEXT => {
                 last.push_str(t);
                 s.control_bytes += t.len();
+            }
+            (Some(ClientMsg::Wheel { delta: waiting, horizontal: axis }), &ClientMsg::Wheel { delta, horizontal })
+                if *axis == horizontal && waiting.checked_add(delta).is_some() =>
+            {
+                *waiting += delta
             }
             _ => {
                 let freed = replaces.map_or(0, |i| held_bytes(&s.control[i]));
@@ -1259,6 +1265,26 @@ mod tests {
         assert!(!blocked.join().unwrap());
         assert!(!q.send(ClientMsg::Refresh));
         assert_eq!(q.next(Duration::from_secs(5)), Next::Closed);
+    }
+
+    #[test]
+    fn waiting_wheel_movement_adds_up() {
+        let q = OutQueue::default();
+        let wheel = |delta, horizontal| ClientMsg::Wheel { delta, horizontal };
+        for m in [wheel(120, false), wheel(-30, false), wheel(7, true), wheel(8, true), wheel(5, false)] {
+            q.send(m);
+        }
+        // What was scrolled at another place, or would not fit in one message, stays apart.
+        q.send(ClientMsg::MouseMove { x: 1, y: 1 });
+        for m in [wheel(5, false), wheel(i16::MAX - 5, false), wheel(1, false)] {
+            q.send(m);
+        }
+        let mut sent = Vec::new();
+        while let Next::Msg(m) = q.next(Duration::ZERO) {
+            sent.push(m);
+        }
+        let moved = ClientMsg::MouseMove { x: 1, y: 1 };
+        assert_eq!(sent, [wheel(90, false), wheel(15, true), wheel(5, false), moved, wheel(i16::MAX, false), wheel(1, false)]);
     }
 
     #[test]
