@@ -16,7 +16,7 @@
 //! Files dropped on the window (from a file manager) are sent to the host once Enter is pressed
 //! in the window (Esc: not): any program on the display can fake a drop, none can fake that key.
 
-use super::clipboard::Clipboard;
+use super::clipboard::{Clipboard, MAX_FILE_LIST, listed_files};
 use super::keymap::{
     self, KEY_ENTER, KEY_KPENTER, KEY_LEFTALT, KEY_LEFTCTRL, KEY_LEFTMETA, KEY_LEFTSHIFT, KEY_RIGHTALT, KEY_RIGHTCTRL, KEY_RIGHTMETA,
     X_KEYCODE_OFFSET,
@@ -44,64 +44,6 @@ const XK_HANGUL_HANJA: u32 = 0xff34;
 /// grabbed (the other two modes are a grab or ungrab itself).
 const NOTIFY_NORMAL: u8 = 0;
 const NOTIFY_WHILE_GRABBED: u8 = 3;
-/// Most of a dropped `text/uri-list` read: some thousand paths.
-const MAX_DROP_LIST: usize = 256 << 10;
-/// `%XX` escapes decoded; `None` for a malformed one.
-fn percent_decode(s: &[u8]) -> Option<Vec<u8>> {
-    let mut out = Vec::with_capacity(s.len());
-    let mut i = 0;
-    while i < s.len() {
-        if s[i] == b'%' {
-            let hex = s.get(i + 1..i + 3)?;
-            let digit = |c: u8| (c as char).to_digit(16);
-            out.push((digit(hex[0])? * 16 + digit(hex[1])?) as u8);
-            i += 3;
-        } else {
-            out.push(s[i]);
-            i += 1;
-        }
-    }
-    Some(out)
-}
-
-/// The local path a `file:` URI names: of this machine only (no host, or `localhost`), absolute
-/// and without NULs.
-fn file_uri_path(uri: &[u8]) -> Option<PathBuf> {
-    use std::os::unix::ffi::OsStringExt;
-    let rest = uri.strip_prefix(b"file:")?;
-    let path = match rest.strip_prefix(b"//") {
-        Some(r) => {
-            let slash = r.iter().position(|&c| c == b'/')?;
-            if !(slash == 0 || r[..slash].eq_ignore_ascii_case(b"localhost")) {
-                return None;
-            }
-            &r[slash..]
-        }
-        None => rest,
-    };
-    let path = percent_decode(path)?;
-    if path.first() != Some(&b'/') || path.contains(&0) {
-        return None;
-    }
-    Some(PathBuf::from(std::ffi::OsString::from_vec(path)))
-}
-
-/// The local files a dropped `text/uri-list` names (RFC 2483: a URI a line, `#` for comments),
-/// and how many entries were not local files (another machine's, a web page).
-fn dropped_files(list: &[u8]) -> (Vec<PathBuf>, usize) {
-    let (mut paths, mut refused) = (Vec::new(), 0);
-    for line in list.split(|&c| c == b'\n') {
-        let line = line.strip_suffix(b"\r").unwrap_or(line).trim_ascii();
-        if line.is_empty() || line.starts_with(b"#") {
-            continue;
-        }
-        match file_uri_path(line) {
-            Some(p) => paths.push(p),
-            None => refused += 1,
-        }
-    }
-    (paths, refused)
-}
 
 /// Whether a FocusOut means keys now go to another window: the focus moved away from this
 /// window, or from the pointer-root focus it was getting keys through. Grabs and ungrabs
@@ -1072,7 +1014,7 @@ impl Ui {
         let list = if property != prop {
             None
         } else {
-            let p = self.view.conn.get_property(win, prop, x11::ANY_PROPERTY_TYPE, MAX_DROP_LIST, true)?;
+            let p = self.view.conn.get_property(win, prop, x11::ANY_PROPERTY_TYPE, MAX_FILE_LIST, true)?;
             if p.bytes_after > 0 {
                 self.view.conn.delete_property(win, prop)?;
             }
@@ -1084,7 +1026,7 @@ impl Ui {
             self.shared.toast("the dropped files could not be read (too many at once?)".into());
             return Ok(());
         };
-        let (mut paths, refused) = dropped_files(&list);
+        let (mut paths, refused) = listed_files(&list);
         if refused > 0 {
             self.shared.toast(format!("{refused} dropped item(s) are not files on this computer"));
         }
@@ -1408,23 +1350,6 @@ mod tests {
         assert_eq!(q, "send a?[2Jb.txt (+2 more) to the host? Enter: send, Esc: do not");
         assert!(drop_question(&paths[..1], false).starts_with("send a?[2Jb.txt to the host?"));
         assert!(drop_question(&paths, true).contains("the first 1000"));
-    }
-
-    #[test]
-    fn dropped_uri_lists_name_local_files_only() {
-        let list = b"# from a file manager\r\nfile:///home/u/a%20b.txt\r\nfile://localhost/tmp/x\r\nfile:/tmp/y\r\n\
-            file://other-pc/home/u/secret\r\nhttps://example.com/f\r\nfile:///tmp/bad%zz\r\nfile:///tmp/nul%00x\r\n\
-            file://LOCALHOST/tmp/%C3%A9\r\nfile:relative\r\n\r\n";
-        let (paths, refused) = dropped_files(list);
-        let want: Vec<PathBuf> = ["/home/u/a b.txt", "/tmp/x", "/tmp/y", "/tmp/é"].iter().map(PathBuf::from).collect();
-        assert_eq!(paths, want);
-        assert_eq!(refused, 5);
-        // Not UTF-8: taken as the bytes it is.
-        use std::os::unix::ffi::OsStrExt;
-        assert_eq!(file_uri_path(b"file:///tmp/%ff").unwrap().as_os_str().as_bytes(), b"/tmp/\xff");
-        assert_eq!(percent_decode(b"%4"), None);
-        assert_eq!(percent_decode(b"a%2Fb").unwrap(), b"a/b");
-        assert_eq!(dropped_files(b""), (Vec::new(), 0));
     }
 
     /// Files from the host are taken only after a request, saved complete and checked.

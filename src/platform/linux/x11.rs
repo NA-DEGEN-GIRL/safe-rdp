@@ -1307,7 +1307,6 @@ impl Conn {
     }
 
     /// Waits up to `timeout` for the next event.
-    #[cfg(test)]
     pub fn wait_event(&mut self, timeout: Duration) -> Result<Option<Event>> {
         let deadline = std::time::Instant::now() + timeout;
         loop {

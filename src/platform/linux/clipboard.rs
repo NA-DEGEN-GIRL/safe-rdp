@@ -10,6 +10,7 @@ use crate::log;
 use crate::platform::handover::Handover;
 use crate::proto::MAX_CLIPBOARD;
 use crate::util::{Error, Result, SecureVec, wipe};
+use std::path::PathBuf;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
@@ -71,9 +72,133 @@ impl Drop for Clipboard {
     }
 }
 
-/// Files currently copied on this machine (none: X11 file clipboards are not supported).
-pub fn copied_files() -> Vec<std::path::PathBuf> {
-    Vec::new()
+/// Files taken from what is copied, at most.
+const MAX_COPIED_FILES: usize = 1000;
+/// How long the program that holds the clipboard has to say which files are copied.
+const LIST_WAIT: Duration = Duration::from_secs(2);
+
+/// Regular files copied in a file manager on this process's display, each once. Folders,
+/// missing files and those of other computers are left out.
+pub fn copied_files() -> Vec<PathBuf> {
+    Target::from_env().and_then(|t| copied_files_on(&t)).unwrap_or_else(|e| {
+        log!("cannot tell which files are copied: {e}");
+        Vec::new()
+    })
+}
+
+fn copied_files_on(display: &Target) -> Result<Vec<PathBuf>> {
+    let mut conn = Conn::connect(display)?;
+    let root = conn.root();
+    let win = conn.create_window(root, -10, -10, 1, 1, 2, x11::CW_EVENT_MASK, &[x11::PROPERTY_CHANGE_MASK])?;
+    let until = Instant::now() + LIST_WAIT;
+    let mut files = Vec::new();
+    // The second is what file managers use among themselves, some of them nothing else: the same
+    // list below a line that says whether the files are to be copied or moved.
+    for kind in ["text/uri-list", "x-special/gnome-copied-files"] {
+        let Some(list) = file_list(&mut conn, win, kind, until)? else { continue };
+        for p in listed_files(&list).0.into_iter().take(MAX_COPIED_FILES) {
+            if !files.contains(&p) && std::fs::metadata(&p).is_ok_and(|m| m.is_file()) {
+                files.push(p);
+            }
+        }
+        break;
+    }
+    Ok(files)
+}
+
+/// The list of files that the clipboard offers as `kind`, as far as it is needed; `None` if it
+/// offers none.
+fn file_list(conn: &mut Conn, win: u32, kind: &str, until: Instant) -> Result<Option<Vec<u8>>> {
+    let (clipboard, incr) = (conn.atom("CLIPBOARD")?, conn.atom("INCR")?);
+    let (target, property) = (conn.atom(kind)?, conn.atom("SAFE_RDP_SELECTION")?);
+    conn.convert_selection(win, clipboard, target, property, CURRENT_TIME)?;
+    // Whether it comes in parts (INCR).
+    let mut parts = false;
+    loop {
+        let left = until.saturating_duration_since(Instant::now());
+        match conn.wait_event(left)?.ok_or("the program that holds the clipboard does not answer")? {
+            Event::SelectionNotify { requestor, selection, target: t, property: p, .. }
+                if (requestor, selection, t) == (win, clipboard, target) =>
+            {
+                if p != property {
+                    return Ok(None);
+                }
+            }
+            Event::Property { window, atom, deleted: false, .. } if parts && (window, atom) == (win, property) => {}
+            _ => continue,
+        }
+        let mut p = conn.get_property(win, property, ANY_PROPERTY_TYPE, MAX_FILE_LIST, true)?;
+        if p.kind == incr {
+            // Deleting the property (done with the read) has the first part sent.
+            parts = true;
+        } else if p.kind != NONE {
+            if parts || p.bytes_after > 0 {
+                // Lists of this length name more files than are taken. The last line may be cut.
+                p.value.truncate(p.value.iter().rposition(|&c| c == b'\n').unwrap_or(0));
+            }
+            return Ok(Some(p.value));
+        }
+    }
+}
+
+/// Most of a `text/uri-list` read: some thousand paths.
+pub const MAX_FILE_LIST: usize = 256 << 10;
+
+/// `%XX` escapes decoded; `None` for a malformed one.
+fn percent_decode(s: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len());
+    let mut i = 0;
+    while i < s.len() {
+        if s[i] == b'%' {
+            let hex = s.get(i + 1..i + 3)?;
+            let digit = |c: u8| (c as char).to_digit(16);
+            out.push((digit(hex[0])? * 16 + digit(hex[1])?) as u8);
+            i += 3;
+        } else {
+            out.push(s[i]);
+            i += 1;
+        }
+    }
+    Some(out)
+}
+
+/// The local path a `file:` URI names: of this machine only (no host, or `localhost`), absolute
+/// and without NULs.
+fn file_uri_path(uri: &[u8]) -> Option<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let rest = uri.strip_prefix(b"file:")?;
+    let path = match rest.strip_prefix(b"//") {
+        Some(r) => {
+            let slash = r.iter().position(|&c| c == b'/')?;
+            if !(slash == 0 || r[..slash].eq_ignore_ascii_case(b"localhost")) {
+                return None;
+            }
+            &r[slash..]
+        }
+        None => rest,
+    };
+    let path = percent_decode(path)?;
+    if path.first() != Some(&b'/') || path.contains(&0) {
+        return None;
+    }
+    Some(PathBuf::from(std::ffi::OsString::from_vec(path)))
+}
+
+/// The local files a `text/uri-list` names (RFC 2483: a URI a line, `#` for comments), and how
+/// many entries were not local files (another machine's, a web page).
+pub fn listed_files(list: &[u8]) -> (Vec<PathBuf>, usize) {
+    let (mut paths, mut refused) = (Vec::new(), 0);
+    for line in list.split(|&c| c == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line).trim_ascii();
+        if line.is_empty() || line.starts_with(b"#") {
+            continue;
+        }
+        match file_uri_path(line) {
+            Some(p) => paths.push(p),
+            None => refused += 1,
+        }
+    }
+    (paths, refused)
 }
 
 /// ISO 8859-1 bytes (the STRING type) to text.
@@ -418,6 +543,23 @@ mod tests {
     }
 
     #[test]
+    fn uri_lists_name_local_files_only() {
+        let list = b"# from a file manager\r\nfile:///home/u/a%20b.txt\r\nfile://localhost/tmp/x\r\nfile:/tmp/y\r\n\
+            file://other-pc/home/u/secret\r\nhttps://example.com/f\r\nfile:///tmp/bad%zz\r\nfile:///tmp/nul%00x\r\n\
+            file://LOCALHOST/tmp/%C3%A9\r\nfile:relative\r\n\r\n";
+        let (paths, refused) = listed_files(list);
+        let want: Vec<PathBuf> = ["/home/u/a b.txt", "/tmp/x", "/tmp/y", "/tmp/é"].iter().map(PathBuf::from).collect();
+        assert_eq!(paths, want);
+        assert_eq!(refused, 5);
+        // Not UTF-8: taken as the bytes it is.
+        use std::os::unix::ffi::OsStrExt;
+        assert_eq!(file_uri_path(b"file:///tmp/%ff").unwrap().as_os_str().as_bytes(), b"/tmp/\xff");
+        assert_eq!(percent_decode(b"%4"), None);
+        assert_eq!(percent_decode(b"a%2Fb").unwrap(), b"a/b");
+        assert_eq!(listed_files(b""), (Vec::new(), 0));
+    }
+
+    #[test]
     fn shared_text_never_exceeds_the_limit() {
         // Latin-1 grows when decoded: within the limit as selection bytes, beyond it as text.
         let mut t = decode_text(31, 31, &vec![0xe9; MAX_CLIPBOARD * 3 / 4]);
@@ -658,6 +800,85 @@ mod tests {
         }
         drop(app);
         drop(a);
+    }
+
+    #[test]
+    #[ignore = "needs Xvfb; run on the Linux test host with --ignored"]
+    fn takes_the_files_a_file_manager_has_copied() {
+        let vd = VirtualDisplay::spawn(Some(90), 64, 64, None).unwrap();
+        let t = vd.target();
+        let dir = std::env::temp_dir().join(format!("srdp-copied-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("folder")).unwrap();
+        for name in ["a 안녕.txt", "two", "two.txt"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let uri = |name: &str| format!("file://{}/{name}", dir.display());
+        let (first, second) = (uri("a%20%EC%95%88%EB%85%95.txt"), uri("two.txt"));
+        let both = [dir.join("a 안녕.txt"), dir.join("two.txt")];
+        assert_eq!(copied_files_on(&t).unwrap(), [] as [PathBuf; 0], "nothing is copied");
+
+        // The file manager's side: it gives `list` for the target `offer` only, and with
+        // `part` as many bytes of it as a first part.
+        let mut c = Conn::connect(&t).unwrap();
+        let root = c.root();
+        let win = c.create_window(root, 0, 0, 1, 1, 2, 0, &[]).unwrap();
+        let (clipboard, incr) = (c.atom("CLIPBOARD").unwrap(), c.atom("INCR").unwrap());
+        let mut asked = |offer: &str, list: &str, part: Option<usize>| {
+            let offer = c.atom(offer).unwrap();
+            c.set_selection_owner(win, clipboard, CURRENT_TIME).unwrap();
+            c.sync().unwrap();
+            let t = t.clone();
+            let asker = std::thread::spawn(move || copied_files_on(&t));
+            let mut part = part;
+            while !asker.is_finished() {
+                match c.wait_event(Duration::from_millis(10)).unwrap() {
+                    Some(Event::SelectionRequest { time, requestor, selection, target, property }) => {
+                        let given = if target == offer { property } else { NONE };
+                        if given != NONE && part.is_some() {
+                            c.change_window_attributes(requestor, x11::CW_EVENT_MASK, &[x11::PROPERTY_CHANGE_MASK]).unwrap();
+                            c.change_property(requestor, given, incr, 32, &(list.len() as u32).to_le_bytes()).unwrap();
+                        } else if given != NONE {
+                            c.change_property(requestor, given, target, 8, list.as_bytes()).unwrap();
+                        }
+                        let mut ev = [0u8; 32];
+                        ev[0] = 31; // SelectionNotify
+                        for (i, v) in [time, requestor, selection, target, given].iter().enumerate() {
+                            ev[4 + 4 * i..8 + 4 * i].copy_from_slice(&v.to_le_bytes());
+                        }
+                        c.send_event(requestor, 0, &ev).unwrap();
+                    }
+                    Some(Event::Property { window, atom, deleted: true, .. }) => {
+                        if let Some(n) = part.take() {
+                            c.change_property(window, atom, offer, 8, &list.as_bytes()[..n]).unwrap();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            asker.join().unwrap().unwrap()
+        };
+
+        // Each file once; no folder, nothing missing, nothing of another computer.
+        let list = format!(
+            "# copied\r\n{first}\r\n{first}\r\n{}\r\n{}\r\nfile://other-pc{}\r\n{second}\r\n",
+            uri("folder"),
+            uri("missing"),
+            dir.join("two").display()
+        );
+        assert_eq!(asked("text/uri-list", &list, None), both);
+        // What file managers use among themselves.
+        assert_eq!(asked("x-special/gnome-copied-files", &format!("cut\n{first}\n{second}"), None), both);
+        // Of a list that comes in parts the first one, without the name cut at its end: that
+        // of another file here.
+        let list = format!("{first}\r\n{second}\r\n");
+        assert_eq!(asked("text/uri-list", &list, Some(list.len() - ".txt\r\n".len())), both[..1]);
+        assert_eq!(asked("UTF8_STRING", &list, None), [] as [PathBuf; 0], "text is no list of files");
+
+        // A program that does not answer is not waited for long.
+        let asked = Instant::now();
+        assert!(copied_files_on(&t).is_err());
+        assert!((LIST_WAIT..LIST_WAIT * 2).contains(&asked.elapsed()), "{:?}", asked.elapsed());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
