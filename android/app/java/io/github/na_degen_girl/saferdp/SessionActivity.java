@@ -276,6 +276,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         handle.setBackgroundColor(0xc0202428);
         handle.setAlpha(HANDLE_IDLE);
         Button more = Ui.button(this, "⋯", v -> toggleBar());
+        more.setContentDescription(getString(R.string.more));
         more.setTextColor(Color.WHITE);
         more.setMinHeight(0);
         more.setMinimumHeight(0);
@@ -423,7 +424,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
 
     private void connect() {
         if (recreating || isFinishing() || isDestroyed() || session != 0) return;
-        // The screen went off while the unlock was asked for: as when it does during a session.
+        // The screen went off while the unlock was asked for: nobody is looking.
         if (!getSystemService(PowerManager.class).isInteractive()) {
             finish();
             return;
