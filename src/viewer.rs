@@ -546,6 +546,8 @@ impl DecodeBudget {
 const PART_AFTER: Duration = Duration::from_millis(100);
 /// Rects decoded and not shown yet beyond which they are shown, however soon that is.
 const MAX_DRAWN: usize = 1 << 16;
+/// Parts that `Framebuffer::parts` tells apart at most.
+const MAX_PARTS: usize = 16;
 
 /// The remote screen as the window shows it.
 pub struct Framebuffer {
@@ -556,13 +558,16 @@ pub struct Framebuffer {
     /// What changed since the window last looked, and whether the size did.
     pub dirty: Option<Rect>,
     pub resized: bool,
+    /// What `dirty` spans, for a window that draws it part by part: a key that changes a line of
+    /// text and the status bar far below leaves everything between them as it was.
+    pub parts: Vec<Rect>,
     resizes: ResizePacer,
 }
 
 impl Framebuffer {
     pub fn new(w: usize, h: usize) -> Framebuffer {
         let resizes = ResizePacer::new(Instant::now());
-        Framebuffer { w, h, px: LockedBuf::new(w * h * 4), dirty: None, resized: true, resizes }
+        Framebuffer { w, h, px: LockedBuf::new(w * h * 4), dirty: None, resized: true, parts: Vec::new(), resizes }
     }
 
     /// Wipes the picture.
@@ -570,6 +575,31 @@ impl Framebuffer {
         self.px = LockedBuf::new(0);
         (self.w, self.h, self.dirty) = (0, 0, None);
     }
+
+    /// Notes that `parts` changed.
+    fn note(&mut self, parts: &[Rect]) {
+        if self.dirty.is_none() {
+            self.parts.clear(); // The window has seen to those.
+        }
+        for &p in parts {
+            self.dirty = Some(self.dirty.map_or(p, |d| d.union(p)));
+            add_part(&mut self.parts, p);
+        }
+    }
+}
+
+/// Adds `r` to `parts`, as one with those it makes up a rectangle with. Once there are
+/// `MAX_PARTS`, it is joined to the one with the least between them.
+fn add_part(parts: &mut Vec<Rect>, mut r: Rect) {
+    let area = |r: Rect| r.w * r.h;
+    loop {
+        // What belongs to neither, but to the rectangle around both.
+        let between = |p: Rect| area(p.union(r)).saturating_sub(area(p) + area(r));
+        let nearest = (0..parts.len()).min_by_key(|&i| between(parts[i]));
+        let Some(i) = nearest.filter(|&i| parts.len() == MAX_PARTS || between(parts[i]) == 0) else { break };
+        r = parts.swap_remove(i).union(r);
+    }
+    parts.push(r);
 }
 
 /// What came of a tiles message.
@@ -662,6 +692,8 @@ impl TileDecoder {
     /// Copies what was drawn into `fb`; false if it is not `live`.
     fn show(&mut self, fb: &FrameLock<Framebuffer>, live: impl Fn() -> bool, resized: impl FnOnce(&Framebuffer)) -> bool {
         let reader = || fb.reader().unwrap_or_else(PoisonError::into_inner);
+        let mut parts = Vec::new();
+        self.drawn.iter().for_each(|r| add_part(&mut parts, *r));
         let mut at = (0, 0);
         loop {
             let mut fb = reader();
@@ -672,7 +704,8 @@ impl TileDecoder {
                 break;
             }
             if copy_rects(self.back.as_slice(), fb.px.as_mut_slice(), self.w, &self.drawn, &mut at, COPY_BYTES) {
-                fb.dirty = self.drawn.drain(..).chain(fb.dirty).reduce(Rect::union);
+                fb.note(&parts);
+                self.drawn.clear();
                 return true;
             }
         }
@@ -687,7 +720,8 @@ impl TileDecoder {
             }
             let old = std::mem::replace(&mut fb.px, px);
             (fb.w, fb.h) = (self.w, self.h);
-            fb.dirty = Some(Rect { x: 0, y: 0, w: self.w, h: self.h });
+            fb.dirty = None;
+            fb.note(&[Rect { x: 0, y: 0, w: self.w, h: self.h }]);
             fb.resized = true;
             resized(&fb);
             old
@@ -1386,6 +1420,28 @@ mod tests {
         drop(shown);
         // The one after that is whole again.
         assert!(!apply(&messages(9, w, h, &[solid(0, 0, 1, 1, 1), solid(0, 0, 1, 1, 2)])[0]).shown);
+    }
+
+    #[test]
+    fn places_far_apart_are_told_apart() {
+        let r = |x, y, w, h| Rect { x, y, w, h };
+        let mut fb = Framebuffer::new(640, 640);
+        // Tiles side by side are one part, a whole screen of them too.
+        fb.note(&Vec::from_iter((0..100).map(|i| r(i % 10 * 64, i / 10 * 64, 64, 64))));
+        assert_eq!((fb.dirty, &fb.parts[..]), (Some(r(0, 0, 640, 640)), &[r(0, 0, 640, 640)][..]));
+        // A line of text and a status bar are two, also when they come one after the other,
+        // until the window has looked.
+        fb.dirty = None;
+        fb.note(&[r(64, 64, 64, 64), r(128, 64, 64, 64)]);
+        fb.note(&[r(0, 576, 640, 64)]);
+        assert_eq!((fb.dirty, &fb.parts[..]), (Some(r(0, 64, 640, 576)), &[r(64, 64, 128, 64), r(0, 576, 640, 64)][..]));
+        // Of many places none is left out, but they are not all told apart.
+        fb.dirty = None;
+        let places = Vec::from_iter((0..100).map(|i| r(i * 37 % 100 * 6, i * 61 % 100 * 6, 5, 5)));
+        fb.note(&places);
+        assert_eq!(fb.parts.len(), MAX_PARTS);
+        assert!(places.iter().all(|p| fb.parts.iter().any(|part| part.union(*p) == *part)));
+        assert_eq!(fb.dirty, fb.parts.iter().copied().reduce(Rect::union));
     }
 
     #[test]

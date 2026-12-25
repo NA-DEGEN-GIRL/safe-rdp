@@ -24,6 +24,7 @@ use super::keymap::{
 use super::mem::LockedBuf;
 use super::scale::{Scaler, shows};
 use super::x11::{self, Conn, Event, Ext, ShmSegment, Target, Wake, Waker};
+use crate::codec::Rect;
 use crate::log;
 use crate::platform::unix::session::*;
 use crate::proto::*;
@@ -486,7 +487,7 @@ impl View {
     /// Brings the window up to date with the framebuffer.
     fn present(&mut self, shared: &Shared) -> Result<()> {
         let mut full = false;
-        let region = loop {
+        let regions = loop {
             let (w, h, news) = {
                 let fb = shared.ui_fb();
                 (fb.w, fb.h, fb.resized || fb.dirty.is_some())
@@ -503,24 +504,30 @@ impl View {
             }
             full |= std::mem::take(&mut fb.resized);
             let (_, _, dw, dh) = self.dest;
-            let region = match fb.dirty.take() {
-                Some(r) if !full => {
+            fb.dirty = None;
+            let mut regions = vec![(0, 0, dw, dh)];
+            if !full {
+                let shown = |r: &Rect| {
                     let (x, y) = (shows(r.x..r.x + r.w, w, dw), shows(r.y..r.y + r.h, h, dh));
                     (x.start, y.start, x.end, y.end)
-                }
-                _ => (0, 0, dw, dh),
-            };
+                };
+                regions = fb.parts.iter().map(shown).collect();
+            }
             if let Some(c) = &mut self.canvas
                 && fb.px.len() == w * h * 4
             {
-                self.scaler.scale(fb.px.as_slice(), (w, h), c.pixels(), (dw, dh), region);
+                for r in &regions {
+                    self.scaler.scale(fb.px.as_slice(), (w, h), c.pixels(), (dw, dh), *r);
+                }
             }
-            break region;
+            break regions;
         };
         if full {
             self.clear_borders()?;
         }
-        self.put(region)?;
+        for r in regions {
+            self.put(r)?;
+        }
         self.draw_note()
     }
 
@@ -1929,6 +1936,20 @@ mod tests {
         assert_eq!(window_pixel(&mut ui.view, 10, 120 * 270 / 480), [0, 255, 0]);
         assert_eq!(window_pixel(&mut ui.view, 350, 120 * 270 / 480), [0, 255, 0]);
         assert_eq!(window_pixel(&mut ui.view, 10, 10), [0, 0, 255]);
+
+        // So are two places far apart, each by itself.
+        for i in 0..8 {
+            for at in [i * rw, (rh - 1 - i) * rw + rw - 8] {
+                frame[at * 4..(at + 8) * 4].fill(255);
+            }
+        }
+        deliver(&shared, &mut codec, &frame, rw, rh, 3);
+        assert_eq!(shared.ui_fb().parts.len(), 2);
+        ui.sync_remote(&shared).unwrap();
+        ui.view.conn.sync().unwrap();
+        for (x, y, want) in [(1, 1, [255; 3]), (358, 268, [255; 3]), (10, 10, [0, 0, 255]), (350, 100, [255, 0, 0])] {
+            assert_eq!(window_pixel(&mut ui.view, x, y), want, "{x}, {y}");
+        }
 
         // Resizing letterboxes: 200x270 shows the image as 200x150 at y=60.
         let mask = x11::CONFIG_WIDTH | x11::CONFIG_HEIGHT;
