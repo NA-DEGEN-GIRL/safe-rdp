@@ -114,6 +114,8 @@ unsafe extern "C" {
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {
     static NSPasteboardTypeFileURL: Id;
+    static NSFontAttributeName: Id;
+    static NSForegroundColorAttributeName: Id;
 }
 
 /// BGRX, little-endian: kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little.
@@ -159,9 +161,12 @@ struct Ui {
     shared: Arc<Shared>,
     window: Obj,
     view: Id,
+    note_box: NoteBox,
     /// View only by the user's choice (`view_only` adds the host's).
     own_view_only: bool,
     note: Option<String>,
+    /// The size of the view that the note was laid out for.
+    note_room: CGSize,
     remote: (usize, usize),
     /// `Shared::connections` as last seen.
     connection: u32,
@@ -174,10 +179,76 @@ struct Ui {
     buttons: u16,
     /// Dropped files waiting for Return, and since when.
     pending: Option<(Vec<PathBuf>, Instant)>,
-    /// Trackpad scrolling, in 1/120 notches not sent yet (vertical, horizontal).
+    /// Scrolling not sent yet, in fractions of a wheel unit (vertical, horizontal).
     scroll: [f64; 2],
     cursor: Cursor,
     closed: bool,
+}
+
+/// The note over the picture: white text in a dark box at the top, also in full screen, where
+/// the window has no title. Layers rather than a view, which would take the clicks on it.
+struct NoteBox {
+    back: Obj,
+    text: Obj,
+}
+
+impl NoteBox {
+    const FONT_SIZE: f64 = 15.0;
+    /// Points around the text, and around the box.
+    const PADDING: f64 = 10.0;
+
+    /// Adds the (hidden) box to `view`, whose coordinates start at the top.
+    fn new(view: Id) -> Result<NoteBox> {
+        unsafe {
+            let back = Obj::own(msg!(objc::class(c"CALayer"), c"new" => Id)).ok_or("CALayer")?;
+            let text = Obj::own(msg!(objc::class(c"CATextLayer"), c"new" => Id)).ok_or("CATextLayer")?;
+            let dark = msg!(objc::class(c"NSColor"), c"colorWithSRGBRed:green:blue:alpha:", 0.0; f64, 0.0; f64, 0.0; f64, 0.8; f64 => Id);
+            msg!(back.get(), c"setBackgroundColor:", msg!(dark, c"CGColor" => Id); Id => ());
+            msg!(back.get(), c"setCornerRadius:", Self::PADDING; f64 => ());
+            msg!(back.get(), c"setHidden:", 1i8; i8 => ());
+            msg!(text.get(), c"setWrapped:", 1i8; i8 => ());
+            msg!(back.get(), c"addSublayer:", text.get(); Id => ());
+            msg!(msg!(view, c"layer" => Id), c"addSublayer:", back.get(); Id => ());
+            Ok(NoteBox { back, text })
+        }
+    }
+
+    /// Shows `note` (`None`: nothing) in a view of `room`, on a screen of `scale` pixels a point.
+    fn show(&self, note: Option<&str>, room: CGSize, scale: f64) {
+        unsafe {
+            let ca = objc::class(c"CATransaction");
+            msg!(ca, c"begin" => ());
+            msg!(ca, c"setDisableActions:", 1i8; i8 => ());
+            msg!(self.back.get(), c"setHidden:", note.is_none() as i8; i8 => ());
+            if let Some(string) = note.and_then(|n| white_text(n, Self::FONT_SIZE)) {
+                let p = Self::PADDING;
+                let most = CGSize { width: (room.width - 4.0 * p).max(100.0), height: room.height };
+                // NSStringDrawingUsesLineFragmentOrigin: of all lines.
+                let size = msg!(string.get(), c"boundingRectWithSize:options:context:", most; CGSize, 1isize; isize, NIL; Id => CGRect).size;
+                let size = CGSize { width: size.width.ceil(), height: size.height.ceil() };
+                let around = CGSize { width: size.width + 2.0 * p, height: size.height + 2.0 * p };
+                let left = ((room.width - around.width) / 2.0).round();
+                msg!(self.back.get(), c"setFrame:", CGRect { origin: CGPoint { x: left, y: p }, size: around }; CGRect => ());
+                msg!(self.text.get(), c"setFrame:", CGRect { origin: CGPoint { x: p, y: p }, size }; CGRect => ());
+                msg!(self.text.get(), c"setContentsScale:", scale; f64 => ());
+                msg!(self.text.get(), c"setString:", string.get(); Id => ());
+            }
+            msg!(ca, c"commit" => ());
+        }
+    }
+}
+
+/// `text` as an NSAttributedString in white.
+fn white_text(text: &str, font_size: f64) -> Option<Obj> {
+    unsafe {
+        let attributes = msg!(objc::class(c"NSMutableDictionary"), c"dictionary" => Id);
+        let font = msg!(objc::class(c"NSFont"), c"systemFontOfSize:", font_size; f64 => Id);
+        let white = msg!(objc::class(c"NSColor"), c"whiteColor" => Id);
+        msg!(attributes, c"setObject:forKey:", font; Id, NSFontAttributeName; Id => ());
+        msg!(attributes, c"setObject:forKey:", white; Id, NSForegroundColorAttributeName; Id => ());
+        let s = msg!(objc::class(c"NSAttributedString"), c"alloc" => Id);
+        Obj::own(msg!(s, c"initWithString:attributes:", objc::ns_string(text).get(); Id, attributes; Id => Id))
+    }
 }
 
 thread_local! {
@@ -209,6 +280,20 @@ fn dest(bw: f64, bh: f64, fw: usize, fh: usize) -> (f64, f64, f64, f64) {
     let s = (bw / fw as f64).min(bh / fh as f64);
     let (w, h) = (fw as f64 * s, fh as f64 * s);
     ((bw - w) / 2.0, (bh - h) / 2.0, w, h)
+}
+
+/// The wheel units (120 a notch) for what an event scrolled by `delta`. A trackpad's `precise`
+/// deltas are points on this screen, `scale` of which show a remote pixel: one unit for each of
+/// those pixels, so that the remote page about follows the fingers. A wheel's are lines, of 40
+/// units, but a slow turn is only a fraction of one here: a notch is sent as such at least.
+fn wheel_units(delta: f64, precise: bool, scale: f64) -> f64 {
+    if delta == 0.0 {
+        0.0
+    } else if precise {
+        delta / scale.max(0.01)
+    } else {
+        (delta.abs() * 40.0).max(120.0).copysign(delta)
+    }
 }
 
 impl Ui {
@@ -431,12 +516,19 @@ impl Ui {
             return;
         }
         unsafe {
+            // A trackpad's scrolling runs on after the fingers left it. With Ctrl held by then, for
+            // the next shortcut, the host would take it for zooming.
+            if !self.mods.is_empty() && msg!(ev, c"momentumPhase" => usize) != 0 {
+                return;
+            }
+            let b = msg!(self.view, c"bounds" => CGRect);
+            let (_, _, shown, _) = dest(b.size.width, b.size.height, self.remote.0, self.remote.1);
+            let scale = shown / self.remote.0.max(1) as f64;
+            let precise = msg!(ev, c"hasPreciseScrollingDeltas" => i8) != 0;
             let (dx, dy) = (msg!(ev, c"scrollingDeltaX" => f64), msg!(ev, c"scrollingDeltaY" => f64));
-            // A trackpad's deltas are points, a wheel's lines.
-            let per = if msg!(ev, c"hasPreciseScrollingDeltas" => i8) != 0 { 120.0 / 12.0 } else { 120.0 };
             // Windows: positive is up or to the right; macOS: up or to the left.
-            self.scroll[0] += dy * per;
-            self.scroll[1] -= dx * per;
+            self.scroll[0] += wheel_units(dy, precise, scale);
+            self.scroll[1] -= wheel_units(dx, precise, scale);
         }
         for (i, horizontal) in [(0, false), (1, true)] {
             let whole = self.scroll[i].trunc();
@@ -479,13 +571,11 @@ impl Ui {
             self.cursor = Cursor::from_u8(shared.cursor.load(Ordering::SeqCst));
             self.apply_cursor();
         }
-        let note = shared.notes.lock().unwrap_or_else(PoisonError::into_inner).current(Instant::now()).map(str::to_string);
-        if note != self.note {
-            self.note = note;
-            unsafe {
-                let sub = objc::ns_string(self.note.as_deref().unwrap_or(""));
-                msg!(self.window.get(), c"setSubtitle:", sub.get(); Id => ());
-            }
+        let note = shared.notes.lock().unwrap_or_else(PoisonError::into_inner).current(Instant::now()).map(|n| n.replace("Ctrl+Alt+P", "Command+Option+P"));
+        let room = unsafe { msg!(self.view, c"bounds" => CGRect) }.size;
+        if note != self.note || note.is_some() && room != self.note_room {
+            unsafe { self.note_box.show(note.as_deref(), room, msg!(self.window.get(), c"backingScaleFactor" => f64)) };
+            (self.note, self.note_room) = (note, room);
         }
     }
 
@@ -602,10 +692,17 @@ extern "C" fn perform_drag(_this: Id, _cmd: Sel, info: Id) -> i8 {
             ui.shared.toast("this session cannot transfer files".into());
             return;
         }
-        let question = drop_question(&paths, false).replace("Enter", "Return");
+        let question = drop_question(&paths, false).replace("Enter: send", "Return: send");
         ui.pending = Some((paths, Instant::now()));
         ui.shared.notes(|n| n.ask = Some((question, Instant::now() + ASK_FOR)));
     });
+    // The Return that answers goes to the program in front, still the one dragged from.
+    if let Some(window) = with_ui(|ui| ui.window.get()) {
+        unsafe {
+            msg!(app::app(), c"activateIgnoringOtherApps:", 1i8; i8 => ());
+            msg!(window, c"makeKeyAndOrderFront:", NIL; Id => ());
+        }
+    }
     1
 }
 
@@ -641,7 +738,7 @@ fn view_class() -> Class {
     unsafe { CLASS as Class }
 }
 
-// The window's delegate: closing, and the focus.
+// The window's delegate: closing, the focus and full screen.
 
 extern "C" fn will_close(_this: Id, _cmd: Sel, _n: Id) {
     with_ui(|ui| {
@@ -649,6 +746,19 @@ extern "C" fn will_close(_this: Id, _cmd: Sel, _n: Id) {
         ui.shared.close("closed".into());
     });
     stop_app();
+}
+
+/// In full screen the menu bar and the Dock stay away: pushed out by the pointer at the edges,
+/// they would cover what is there on the remote screen.
+extern "C" fn full_screen_options(_this: Id, _cmd: Sel, _window: Id, _proposed: usize) -> usize {
+    const HIDE_DOCK: usize = 1 << 1;
+    const HIDE_MENU_BAR: usize = 1 << 3;
+    const FULL_SCREEN: usize = 1 << 10;
+    FULL_SCREEN | HIDE_DOCK | HIDE_MENU_BAR
+}
+
+extern "C" fn entered_full_screen(_this: Id, _cmd: Sel, _n: Id) {
+    with_ui(|ui| ui.shared.toast("Command+Option+Return leaves full screen".into()));
 }
 
 extern "C" fn resigned_key(_this: Id, _cmd: Sel, _n: Id) {
@@ -663,6 +773,8 @@ fn delegate_class() -> Class {
         let cls = objc::objc_allocateClassPair(objc::class(c"NSObject"), c"SafeRdpWindowDelegate".as_ptr(), 0);
         objc::class_addMethod(cls, objc::sel(c"windowWillClose:"), will_close as *const c_void, c"v@:@".as_ptr());
         objc::class_addMethod(cls, objc::sel(c"windowDidResignKey:"), resigned_key as *const c_void, c"v@:@".as_ptr());
+        objc::class_addMethod(cls, objc::sel(c"windowDidEnterFullScreen:"), entered_full_screen as *const c_void, c"v@:@".as_ptr());
+        objc::class_addMethod(cls, objc::sel(c"window:willUseFullScreenPresentationOptions:"), full_screen_options as *const c_void, c"Q@:@Q".as_ptr());
         let proto = objc::objc_getProtocol(c"NSWindowDelegate".as_ptr());
         if !proto.is_null() {
             objc::class_addProtocol(cls, proto);
@@ -769,13 +881,16 @@ pub fn run(target: &str, mut opts: ViewerOptions, psk: Secret<32>) -> Result<()>
         msg!(a, c"finishLaunching" => ());
     }
     let (window, view) = make_window(&title, w, h, allow_capture)?;
+    let note_box = NoteBox::new(view)?;
     UI.with(|u| {
         *u.borrow_mut() = Some(Ui {
             shared: shared.clone(),
             window,
             view,
+            note_box,
             own_view_only: view_only,
             note: None,
+            note_room: CGSize::default(),
             remote: (w, h),
             connection: 0,
             mods: HashSet::new(),
@@ -846,5 +961,24 @@ pub fn run(target: &str, mut opts: ViewerOptions, psk: Secret<32>) -> Result<()>
     match shared.closed.lock().unwrap_or_else(PoisonError::into_inner).take() {
         Some(reason) if reason != "closed" => Err(reason.into()),
         _ => Ok(()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_wheel_and_the_trackpad_scroll_as_they_feel() {
+        // Trackpad: a 4K screen in a window 1536 points wide shows 2.5 pixels per point.
+        assert_eq!(wheel_units(100.0, true, 1536.0 / 3840.0), 250.0);
+        assert_eq!(wheel_units(-0.5, true, 1.0), -0.5);
+        // Wheel: a slow notch is a tenth of a line here, a fast one many.
+        assert_eq!(wheel_units(0.1, false, 0.4), 120.0);
+        assert_eq!(wheel_units(-1.0, false, 0.4), -120.0);
+        assert_eq!(wheel_units(12.0, false, 0.4), 480.0);
+        assert_eq!(wheel_units(0.0, false, 0.4), 0.0);
+        // Before there is a picture.
+        assert!(wheel_units(1.0, true, 0.0).is_finite());
     }
 }
