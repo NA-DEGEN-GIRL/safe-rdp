@@ -21,9 +21,10 @@ pub fn init_process() {
     unsafe { SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
 }
 
-/// Whether the host goes before ordinary programs, as it does while a viewer is connected: with
-/// every processor busy (a build, a render), input and pictures would otherwise wait their turn.
-/// Windows 11 also slows down programs that show no window, which the host is, unless told not to.
+/// Whether this process goes before ordinary programs: a host does while a viewer is connected,
+/// a viewer while its window is the active one. With every processor busy (a build, a render),
+/// input and pictures would otherwise wait their turn. Windows 11 also slows down programs that
+/// show no window, which the host is, unless told not to.
 pub fn prioritise(on: bool) {
     use windows_sys::Win32::System::Threading::*;
     let state = PROCESS_POWER_THROTTLING_STATE {

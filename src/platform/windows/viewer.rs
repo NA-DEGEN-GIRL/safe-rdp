@@ -310,7 +310,7 @@ impl Transfers {
     /// with it whatever was still on its way.
     fn over(&mut self, ended: bool) -> [Option<Batch>; 2] {
         if ended {
-            let queued = std::mem::take(&mut self.queue).into_iter().map(|p| file_name(&p));
+            let queued = std::mem::take(&mut self.queue).into_iter().map(|p| files::name_of(&p));
             for name in std::mem::take(&mut self.sent).into_values().chain(queued) {
                 self.uploads.failed(name, tr(Txt::Interrupted).to_string());
             }
@@ -1137,10 +1137,6 @@ fn file_result(s: &Session, id: u32, ok: bool, message: String) {
     }
 }
 
-fn file_name(path: &Path) -> String {
-    path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned())
-}
-
 /// Queues files for upload, starting the uploader thread if needed.
 fn queue_upload(s: &Arc<Session>, paths: Vec<PathBuf>) {
     let mut x = lock(&s.xfer);
@@ -1153,7 +1149,7 @@ fn queue_upload(s: &Arc<Session>, paths: Vec<PathBuf>) {
         if let Err(e) = spawned {
             x.uploading = false;
             for path in std::mem::take(&mut x.queue) {
-                x.uploads.failed(file_name(&path), e.to_string());
+                x.uploads.failed(files::name_of(&path), e.to_string());
             }
         }
     }
@@ -1171,7 +1167,7 @@ fn uploader(s: &Session) {
                 return;
             };
             x.next_id = x.next_id.wrapping_add(1).max(1);
-            let (id, name) = (x.next_id, file_name(&path));
+            let (id, name) = (x.next_id, files::name_of(&path));
             // Before anything goes out: a small file's `FileResult` comes at once.
             x.sent.insert(id, name.clone());
             (path, id, name)
@@ -1551,7 +1547,7 @@ impl Ui {
                 if rc.failed(&e, announced) {
                     self.wait_for_attempt(rc);
                 } else {
-                    self.stop(Stopped::attempt(&self.host, &e, true), Some(rc).filter(|_| core::retryable(&e)));
+                    self.stop(Stopped::attempt(&self.host, &e, true), core::retryable(&e).then_some(rc));
                 }
             }
             _ => {
@@ -2789,9 +2785,11 @@ fn to_remote(hwnd: HWND, x: i32, y: i32) -> (u16, u16) {
     map_to_remote(&d, fw, fh, x, y)
 }
 
-fn cursor_handle(c: u8) -> HCURSOR {
-    let c = Cursor::from_u8(c);
-    if c == Cursor::Hidden {
+/// The pointer the host shows; an arrow while it hides its own from someone who only watches and
+/// could not bring it back by moving it.
+fn cursor_handle(app: &App) -> HCURSOR {
+    let c = Cursor::from_u8(app.cursor.load(Ordering::SeqCst));
+    if c == Cursor::Hidden && app.input().is_some() {
         return null_mut();
     }
     let id = CURSOR_IDS.iter().find(|(_, s)| *s == c).map(|(id, _)| *id).unwrap_or(IDC_ARROW);
@@ -3503,13 +3501,13 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
             WM_APP_CURSOR => {
                 app.cursor_posted.store(false, Ordering::SeqCst);
                 if cursor_inside(hwnd) {
-                    SetCursor(cursor_handle(app.cursor.load(Ordering::SeqCst)));
+                    SetCursor(cursor_handle(app));
                 }
                 0
             }
             // Only for the remote image itself; the chrome windows keep their arrow.
             WM_SETCURSOR if wp as HWND == hwnd && (lp & 0xffff) as u32 == HTCLIENT => {
-                SetCursor(cursor_handle(app.cursor.load(Ordering::SeqCst)));
+                SetCursor(cursor_handle(app));
                 1
             }
             WM_CLOSE => {
@@ -3522,7 +3520,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM)
                 0
             }
             WM_ACTIVATE => {
-                if (wp & 0xffff) as u32 == WA_INACTIVE {
+                let active = (wp & 0xffff) as u32 != WA_INACTIVE;
+                super::prioritise(active);
+                if !active {
                     release_all(app);
                 }
                 0

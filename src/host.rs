@@ -1772,7 +1772,7 @@ fn send_files(paths: &[PathBuf], first_id: u32, user: &FileUser, out: &Out, shar
             if ctl.stopped() {
                 return;
             }
-            let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let name = files::name_of(path);
             log!("sending {name} failed: {e}");
             // Fails at once if sending the file did (`Out::send_with`).
             if out.notice(format!("could not send {name}: {e}")).is_err() {

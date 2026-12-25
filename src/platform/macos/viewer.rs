@@ -50,12 +50,12 @@ const MAC_RIGHT_CONTROL: u16 = 0x3e;
 const MAC_CAPS_LOCK: u16 = 0x39;
 const MAC_FUNCTION: u16 = 0x3f;
 
-/// Device-dependent modifier bits of NSEvent's modifierFlags, by Mac key.
 /// Device-independent modifier flags, for events that do not tell the side.
 const SHIFT_FLAG: usize = 1 << 17;
 const CONTROL_FLAG: usize = 1 << 18;
 const OPTION_FLAG: usize = 1 << 19;
 const COMMAND_FLAG: usize = 1 << 20;
+/// Device-dependent modifier bits of NSEvent's modifierFlags, by Mac key.
 const SIDE_MASK: usize = 0x207f;
 const SIDE_BITS: [(u16, usize); 8] = [
     (0x38, 0x02),   // Left Shift

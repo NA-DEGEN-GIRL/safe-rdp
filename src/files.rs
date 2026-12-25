@@ -646,6 +646,14 @@ fn protected(f: &File) -> bool {
     })
 }
 
+/// What the file at `path` is called: the name it is sent under, and in messages about it.
+pub fn name_of(path: &Path) -> String {
+    let name = path.file_name().map_or_else(|| path.display().to_string(), |n| n.to_string_lossy().into_owned());
+    #[cfg(target_os = "macos")]
+    let name = crate::platform::clipboard::composed(&name);
+    name
+}
+
 /// A file being sent.
 pub struct Outgoing {
     pub id: u32,
@@ -679,10 +687,7 @@ impl Outgoing {
             Err(_) if std::fs::metadata(path).is_ok_and(|m| m.is_dir()) => bail!("{} is not a regular file", path.display()),
             Err(e) => return Err(e.into()),
         };
-        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-        #[cfg(target_os = "macos")]
-        let name = crate::platform::clipboard::composed(&name);
-        Outgoing::from_file(file, name, id).map_err(|e| format!("{}: {e}", path.display()).into())
+        Outgoing::from_file(file, name_of(path), id).map_err(|e| format!("{}: {e}", path.display()).into())
     }
 
     /// A file opened elsewhere (the Android viewer gets one from the system's file picker), to

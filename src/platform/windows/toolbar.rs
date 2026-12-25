@@ -105,8 +105,8 @@ texts! {
     SendFilesHint => "Send files to the host's Downloads\\safe-rdp folder. You can also drop files onto this window.",
         "파일을 호스트의 다운로드\\safe-rdp 폴더로 보냅니다. 이 창에 파일을 끌어다 놓아도 됩니다.";
     GetFiles => "Get copied files", "복사한 파일 받기";
-    GetFilesHint => "Copy files on the host (Ctrl+C in Explorer), then click here to receive them in Downloads\\safe-rdp.",
-        "호스트 탐색기에서 파일을 복사(Ctrl+C)한 뒤 누르면 다운로드\\safe-rdp 폴더로 받습니다.";
+    GetFilesHint => "Copy files on the host (Ctrl+C), then click here to receive them in Downloads\\safe-rdp.",
+        "호스트에서 파일을 복사(Ctrl+C)한 뒤 누르면 다운로드\\safe-rdp 폴더로 받습니다.";
     Sound => "Sound", "소리";
     SoundHint => "Play the host's sound on this computer.", "호스트의 소리를 이 컴퓨터에서 재생합니다.";
     Privacy => "Privacy screen", "화면 가리기";
@@ -183,7 +183,7 @@ texts! {
         "아직 파일을 주고받는 중입니다 ({}).\n\n그래도 연결을 끊을까요? 끝까지 전송되지 않은 파일은 저장되지 않습니다.";
     FoldersNotSupported => "Folders cannot be sent", "폴더는 보낼 수 없습니다";
     RequestedFiles => "Asked the host for its copied files", "호스트에 복사된 파일을 요청했습니다";
-    RequestedFilesHint => "Files copied on the host (Ctrl+C in Explorer) arrive in Downloads\\safe-rdp.",
+    RequestedFilesHint => "Files copied on the host (Ctrl+C) arrive in Downloads\\safe-rdp.",
         "호스트에서 복사(Ctrl+C)한 파일이 다운로드\\safe-rdp 폴더로 들어옵니다.";
     Uploading => "↑ {} {}% ({} of {})", "↑ {} {}% ({}/{})";
     Downloading => "↓ {} {}%", "↓ {} {}%";

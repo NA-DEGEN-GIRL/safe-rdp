@@ -5,9 +5,6 @@
 //! declared by hand. Slot numbers were taken from the Windows SDK headers (mmdeviceapi.h,
 //! Audioclient.h, C interface section).
 
-// host.rs / viewer.rs do not call this module yet.
-#![allow(dead_code)]
-
 use crate::log;
 use crate::platform::jitter::JitterBuffer;
 use crate::util::{Error, Result, wide};

@@ -88,7 +88,7 @@ pub(crate) fn local_hotkey(evdev: u16, monitors: u8) -> Option<Hotkey> {
 
 /// What a drop of `paths` asks before anything is sent.
 pub(crate) fn drop_question(paths: &[PathBuf], cut: bool) -> String {
-    let first = paths.first().and_then(|p| p.file_name()).map(|n| printable(&n.to_string_lossy())).unwrap_or_default();
+    let first = paths.first().map(|p| printable(&files::name_of(p))).unwrap_or_default();
     let more = match paths.len() {
         0 | 1 => String::new(),
         n => format!(" (+{} more{})", n - 1, if cut { ", the first 1000 of those dropped" } else { "" }),
@@ -605,7 +605,7 @@ pub(crate) fn uploader(shared: &Shared) {
             u.next_id = u.next_id.wrapping_add(1).max(1);
             (path, u.next_id)
         };
-        let shown = printable(&path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.display().to_string()));
+        let shown = printable(&files::name_of(&path));
         let r = match shared.out() {
             Some(out) => send_file(shared, &out, &path, id),
             None => Ok(false),
