@@ -41,6 +41,9 @@ pub const CONNECTING: u8 = 0;
 pub const CONNECTED: u8 = 1;
 pub const RECONNECTING: u8 = 2;
 pub const ENDED: u8 = 3;
+/// No connection, and nothing kept of the remote screen, until `CMD_RETRY`: the user is not
+/// looking (`CMD_LOCK`), or the key cannot be used again without them.
+pub const LOCKED: u8 = 4;
 
 /// Commands (`Session::command`).
 pub const CMD_SAS: i32 = 1;
@@ -53,6 +56,11 @@ pub const CMD_TRACKPAD: i32 = 7;
 pub const CMD_DIRECT: i32 = 8;
 /// Asks for the files copied on the host.
 pub const CMD_PULL: i32 = 9;
+/// Closes the connection and wipes what it showed; the session waits for `CMD_RETRY`.
+pub const CMD_LOCK: i32 = 10;
+/// Connects again at once: after a lock, in place of the wait for the next try, or in place of
+/// a connection that has gone quiet. One that answers stays.
+pub const CMD_RETRY: i32 = 11;
 
 /// `Event::FileDone` kinds.
 pub const FILE_SENT: u8 = 0;
@@ -65,6 +73,7 @@ const MAX_DOWNLOADS: usize = 8;
 
 /// What Java is told, encoded as `[kind, fields...]` (little-endian) for `Native.nextEvent`.
 pub enum Event {
+    /// `CONNECTED` once there is a picture; `Hello` comes before it, with the connection.
     Status(u8, String),
     Hello { flags: u32, width: u16, height: u16, monitor: u8, monitors: u8, name: String },
     Cursor(Cursor),
@@ -77,6 +86,10 @@ pub enum Event {
     Transfer { up: bool, done: u64, total: u64, name: String },
     /// A file sent (the host's answer) or received (`detail`: where it was saved), or not.
     FileDone { kind: u8, ok: bool, name: String, detail: String },
+    /// Seconds the host has given no answer (0: it answers again).
+    Quiet(u32),
+    /// The host cannot show its screen (`SCREEN_BLOCKED`), until there is a picture again.
+    Blocked(bool),
 }
 
 impl Event {
@@ -125,6 +138,11 @@ impl Event {
                 b.extend(name.as_bytes());
                 b.extend(detail.as_bytes());
             }
+            Event::Quiet(secs) => {
+                b.push(11);
+                b.extend(secs.to_le_bytes());
+            }
+            Event::Blocked(on) => b.extend([12, *on as u8]),
         }
         b
     }
@@ -179,6 +197,8 @@ pub struct Session {
     opts: Mutex<ViewerOptions>,
     /// View only by the user's choice; `is_view_only` adds the host's.
     view_only: bool,
+    /// The app is back at a session it had before Android ended its process.
+    returning: bool,
     pub screen: Arc<Screen>,
     pub renderer: Arc<Renderer>,
     out: Mutex<Option<Arc<OutQueue>>>,
@@ -187,9 +207,15 @@ pub struct Session {
     input: Mutex<Input>,
     events: Mutex<VecDeque<Event>>,
     events_cv: Condvar,
-    /// Set once by `close`; the control thread sleeps on `events_cv` between reconnect attempts.
+    /// Set once by `close`; the control thread waits on `events_cv` between reconnect attempts.
     stopped: AtomicBool,
     ended: AtomicBool,
+    /// No connection until `CMD_RETRY` (`LOCKED`).
+    locked: AtomicBool,
+    /// `CMD_RETRY` came: the next attempt is due.
+    retry: AtomicBool,
+    /// The host gives no answer (`Event::Quiet`).
+    quiet: AtomicBool,
     /// The host's capability flags of the current connection.
     flags: AtomicU32,
     /// Off the screen: frames are not acknowledged (so the host stops sending them), sound is not
@@ -198,7 +224,8 @@ pub struct Session {
     /// The newest frame not acknowledged while paused (`u64::MAX`: none).
     unacked: AtomicU64,
     held_clipboard: Mutex<Option<String>>,
-    last_notice: Mutex<Option<Instant>>,
+    /// The host's latest notice, and when it came.
+    last_notice: Mutex<Option<(Instant, String)>>,
     /// Where files from the host are received (None: not at all).
     incoming: Option<PathBuf>,
     started: Instant,
@@ -207,7 +234,15 @@ pub struct Session {
 }
 
 impl Session {
-    pub fn start(target: String, key: Key, opts: ViewerOptions, mode: Mode, density: f32, incoming: Option<PathBuf>) -> Result<Arc<Session>> {
+    pub fn start(
+        target: String,
+        key: Key,
+        opts: ViewerOptions,
+        mode: Mode,
+        density: f32,
+        incoming: Option<PathBuf>,
+        returning: bool,
+    ) -> Result<Arc<Session>> {
         let density = if density.is_finite() { density.clamp(0.5, 8.0) } else { 1.0 };
         let screen = Arc::new(Screen::new(density));
         let renderer = Renderer::new();
@@ -216,6 +251,7 @@ impl Session {
             target,
             key,
             view_only: opts.view_only,
+            returning,
             opts: Mutex::new(opts),
             screen,
             renderer,
@@ -226,6 +262,9 @@ impl Session {
             events_cv: Condvar::new(),
             stopped: AtomicBool::new(false),
             ended: AtomicBool::new(false),
+            locked: AtomicBool::new(false),
+            retry: AtomicBool::new(false),
+            quiet: AtomicBool::new(false),
             flags: AtomicU32::new(0),
             paused: AtomicBool::new(false),
             unacked: AtomicU64::new(u64::MAX),
@@ -281,6 +320,8 @@ impl Session {
             | (Event::Notice(_), Event::Notice(_))
             | (Event::Cursor(_), Event::Cursor(_))
             | (Event::Stats(_), Event::Stats(_))
+            | (Event::Quiet(_), Event::Quiet(_))
+            | (Event::Blocked(_), Event::Blocked(_))
             | (Event::Haptic, Event::Haptic) => true,
             (Event::State(a, _), Event::State(b, _)) => a == b,
             (Event::Transfer { up: a, .. }, Event::Transfer { up: b, .. }) => a == b,
@@ -336,6 +377,13 @@ impl Session {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.disconnect();
+        self.wake();
+        self.end(String::new());
+    }
+
+    /// Closes the connection, if there is one, once what is held down was let go.
+    fn disconnect(&self) {
         if let Some(out) = lock(&self.out).as_ref()
             && !self.is_view_only()
             && out.send(ClientMsg::ReleaseAll)
@@ -343,32 +391,63 @@ impl Session {
             // Let the release go out before the socket closes; the writer is quick.
             std::thread::sleep(Duration::from_millis(30));
         }
-        if let Some(s) = lock(&self.stream).as_ref() {
+        if let Some(s) = lock(&self.stream).take() {
             let _ = s.shutdown(Shutdown::Both);
         }
         if let Some(out) = lock(&self.out).as_ref() {
             out.close();
         }
-        self.events_cv.notify_all();
-        self.end(String::new());
+    }
+
+    /// Nothing of the remote screen, nor of what the host copied, stays on the phone.
+    fn blank(&self) {
+        self.screen.wipe();
+        lock(&self.held_clipboard).take();
+        self.renderer.redraw();
     }
 
     fn stopped(&self) -> bool {
         self.stopped.load(Ordering::SeqCst)
     }
 
-    /// Waits `d` unless the session is closed first; false if it was.
-    fn sleep(&self, d: Duration) -> bool {
+    fn locked(&self) -> bool {
+        self.locked.load(Ordering::SeqCst)
+    }
+
+    /// Has `wait` look again at what was changed for it.
+    fn wake(&self) {
+        // Under the lock it looks under: a change made between its look and its wait is not missed.
+        drop(lock(&self.events));
+        self.events_cv.notify_all();
+    }
+
+    /// Waits until the next attempt to connect is due: `d` from now, or at once with `CMD_RETRY`,
+    /// which alone ends the wait of a locked session. False if the session was closed.
+    fn wait(&self, d: Duration) -> bool {
         let until = Instant::now() + d;
+        let mut told = false;
         let mut q = lock(&self.events);
-        while !self.stopped() {
+        loop {
             let now = Instant::now();
-            if now >= until {
+            if self.stopped() {
+                return false;
+            } else if self.retry.load(Ordering::SeqCst) {
                 return true;
+            } else if self.locked() && !told {
+                told = true;
+                drop(q);
+                // Also after `CMD_LOCK` did it: a message being decoded then may have drawn since.
+                self.blank();
+                self.emit(Event::Status(LOCKED, String::new()));
+                q = lock(&self.events);
+            } else if self.locked() {
+                q = self.events_cv.wait(q).unwrap_or_else(PoisonError::into_inner);
+            } else if now >= until {
+                return true;
+            } else {
+                q = self.events_cv.wait_timeout(q, until - now).unwrap_or_else(PoisonError::into_inner).0;
             }
-            q = self.events_cv.wait_timeout(q, until - now).unwrap_or_else(PoisonError::into_inner).0;
         }
-        false
     }
 
     fn send(&self, m: ClientMsg) {
@@ -390,59 +469,90 @@ impl Session {
     /// Connects, then runs connections and reconnects until the session ends.
     fn control(&self) {
         self.emit(Event::Status(CONNECTING, self.target.clone()));
-        let mut conn = match self.connect(false, false) {
-            Ok(c) => c,
-            Err(e) => return self.end(e.to_string()),
+        // The app coming back to a session by itself does not take the host from another viewer,
+        // and may find the phone's network not up yet: as after a lost connection.
+        self.retry.store(self.returning, Ordering::SeqCst);
+        let first = if self.returning { self.reconnect(false) } else { self.connect(false, false) };
+        let mut conn = match first {
+            Err(_) if self.locked() => self.reconnect(false),
+            r => r,
         };
         let mut reconnected = false;
         loop {
-            let announced = conn.flags & F_INSTANCE != 0;
+            let c = match conn {
+                Ok(c) => c,
+                Err(e) => return self.end(e.to_string()),
+            };
+            let announced = c.flags & F_INSTANCE != 0;
             let started = Instant::now();
-            let (kind, reason) = self.run(conn);
+            let (kind, reason) = self.run(c);
             if self.stopped() {
                 return self.end(String::new());
             }
-            let since_notice = lock(&self.last_notice).map(|t| t.elapsed());
-            if !viewer::should_reconnect(kind, started.elapsed(), reconnected, since_notice) {
-                return self.end(reason);
+            // Closed by `CMD_LOCK` (whether or not `CMD_RETRY` followed already), it is not over.
+            if !self.locked() {
+                let notice = lock(&self.last_notice).take().map(|(t, text)| (t.elapsed(), text));
+                let since_notice = notice.as_ref().map(|n| n.0);
+                if !self.retry.load(Ordering::SeqCst) && !viewer::should_reconnect(kind, started.elapsed(), reconnected, since_notice) {
+                    // The host's last words say more than that it closed the connection.
+                    let said = notice.filter(|n| n.0 < viewer::NOTICE_GRACE).map(|n| n.1);
+                    return self.end(said.unwrap_or(reason));
+                }
+                log!("connection lost: {reason}");
+                self.emit(Event::Status(RECONNECTING, reason));
             }
-            log!("connection lost: {reason}");
-            self.emit(Event::Status(RECONNECTING, reason.clone()));
-            let since = Instant::now();
-            let (mut attempt, mut unanswered) = (0, false);
-            conn = loop {
-                if !self.sleep(viewer::reconnect_delay(attempt)) {
-                    return self.end(String::new());
-                }
-                let named = announced && !unanswered;
-                match self.connect(true, named) {
-                    Ok(c) => break c,
-                    Err(e) => {
-                        let text = e.to_string();
-                        log!("reconnect failed: {text}");
-                        attempt += 1;
-                        unanswered |= text == viewer::HELLO_UNANSWERED;
-                        // Turned away without the instance: the host knows instances after all,
-                        // and the live session may be ours. Named, the next try can take it back.
-                        let name_again = announced && !named && text.starts_with(viewer::REFUSED);
-                        if name_again {
-                            unanswered = false;
-                        }
-                        if !(name_again || viewer::retryable(&e)) || since.elapsed() >= viewer::RECONNECT_FOR {
-                            return self.end(text);
-                        }
-                        self.emit(Event::Status(RECONNECTING, text));
-                    }
-                }
-            };
+            conn = self.reconnect(announced);
             reconnected = true;
+        }
+    }
+
+    /// Connects again, for `RECONNECT_FOR` at most (counted anew from each `CMD_RETRY`). A key
+    /// that has become unusable meanwhile locks the session, for the user to unlock both. The
+    /// error is empty if the session was closed.
+    fn reconnect(&self, announced: bool) -> Result<Connection> {
+        let (mut since, mut attempt) = (Instant::now(), 0);
+        let (mut unanswered, mut unlocked) = (false, false);
+        loop {
+            if !self.wait(viewer::reconnect_delay(attempt)) {
+                return Err(String::new().into());
+            }
+            if self.retry.swap(false, Ordering::SeqCst) {
+                (since, attempt) = (Instant::now(), 0);
+            }
+            let named = announced && !unanswered;
+            let e = match self.connect(true, named) {
+                Ok(c) => return Ok(c),
+                Err(e) => e,
+            };
+            let text = e.to_string();
+            log!("reconnect failed: {text}");
+            attempt += 1;
+            // Once: a key that fails right after the user unlocked it will go on failing.
+            if text.starts_with(viewer::KEY_UNAVAILABLE) && !std::mem::replace(&mut unlocked, true) {
+                self.locked.store(true, Ordering::SeqCst);
+            }
+            if self.locked() {
+                continue;
+            }
+            unanswered |= text == viewer::HELLO_UNANSWERED;
+            // Turned away without the instance: the host knows instances after all,
+            // and the live session may be ours. Named, the next try can take it back.
+            let name_again = announced && !named && text.starts_with(viewer::REFUSED);
+            if name_again {
+                unanswered = false;
+            }
+            if !(name_again || viewer::retryable(&e)) || since.elapsed() >= viewer::RECONNECT_FOR {
+                return Err(e);
+            }
+            unlocked = false;
+            self.emit(Event::Status(RECONNECTING, text));
         }
     }
 
     /// One connection, until it ends: how and why.
     fn run(&self, conn: Connection) -> (EndKind, String) {
         let Connection { stream, pulse, mut reader, mut writer, width, height, flags, host_name, monitors, monitor, .. } = conn;
-        if self.stopped() {
+        if self.stopped() || self.locked() {
             let _ = stream.shutdown(Shutdown::Both);
             return (EndKind::Closed, String::new());
         }
@@ -450,10 +560,14 @@ impl Session {
         self.unacked.store(u64::MAX, Ordering::SeqCst);
         let out = Arc::new(OutQueue::new(flags));
         let ender = stream.try_clone();
-        *lock(&self.stream) = Some(stream);
+        {
+            let mut s = lock(&self.stream);
+            *s = Some(stream);
+            self.retry.store(false, Ordering::SeqCst);
+        }
         *lock(&self.out) = Some(out.clone());
-        // `close` may have run between the check above and the stream being kept here.
-        if self.stopped() {
+        // `close` or `CMD_LOCK` may have run between the check above and the stream being kept here.
+        if self.stopped() || self.locked() {
             if let Some(s) = lock(&self.stream).take() {
                 let _ = s.shutdown(Shutdown::Both);
             }
@@ -471,7 +585,6 @@ impl Session {
             lock(&self.screen.pointer).at = input.touch.pointer();
         }
         self.emit(Event::Hello { flags, width: width as u16, height: height as u16, monitor, monitors: monitors.len() as u8, name: host_name });
-        self.emit(Event::Status(CONNECTED, String::new()));
         let mut max_tex = self.fit_screen(width, height);
 
         let writer_thread = {
@@ -496,9 +609,8 @@ impl Session {
         let r = std::thread::scope(|s| {
             let watching = std::thread::Builder::new().name("link".into()).spawn_scoped(s, || {
                 let quiet = |q: Option<u64>| {
-                    if let Some(q) = q {
-                        self.emit(Event::Stats(format!("– {q} s")));
-                    }
+                    self.quiet.store(q.is_some(), Ordering::SeqCst);
+                    self.emit(Event::Quiet(q.unwrap_or(0) as u32));
                 };
                 if viewer::watch(&out, &pulse, quiet) {
                     silent.store(true, Ordering::SeqCst);
@@ -520,11 +632,17 @@ impl Session {
         }
         *lock(&self.out) = None;
         let stalled = out.stalled();
+        // The silence was too long for the watch, or for the user (`CMD_RETRY`).
+        let mut given_up = silent.into_inner();
+        if self.quiet.swap(false, Ordering::SeqCst) {
+            given_up |= self.retry.load(Ordering::SeqCst);
+            self.emit(Event::Quiet(0));
+        }
         match r {
             Ok(()) => (EndKind::Closed, "the host closed the connection".into()),
             Err((EndKind::Fatal, e)) => (EndKind::Fatal, e.to_string()),
             Err(_) if stalled => (EndKind::Network, viewer::STALLED.into()),
-            Err(_) if silent.into_inner() => (EndKind::Network, viewer::SILENT.into()),
+            Err(_) if given_up => (EndKind::Network, viewer::SILENT.into()),
             Err((kind, e)) => {
                 let reason = if kind == EndKind::Closed { "the host closed the connection".into() } else { e.to_string() };
                 (kind, reason)
@@ -566,6 +684,8 @@ impl Session {
         let mut dec = TileDecoder::new().map_err(fatal)?;
         let mut sound = lock(&self.opts).audio.then(AudioReceiver::default);
         let mut sound_warned = false;
+        // Whether this connection has shown a picture yet, and whether the host cannot show one.
+        let (mut pictured, mut blocked) = (false, false);
         let (mut frames, mut bytes) = (0u64, 0u64);
         let mut meter = RateMeter::new(Instant::now());
         // Dropped with the connection: what was not complete is deleted.
@@ -599,6 +719,12 @@ impl Session {
                             && dec.apply(p, &self.screen.fb, || true, |_| {}).map_err(fatal)?.is_some_and(|u| u.shown)
                         {
                             self.renderer.redraw();
+                            if !std::mem::replace(&mut pictured, true) {
+                                self.emit(Event::Status(CONNECTED, String::new()));
+                            }
+                            if std::mem::take(&mut blocked) {
+                                self.emit(Event::Blocked(false));
+                            }
                         }
                         if hdr.last {
                             frames += 1;
@@ -634,8 +760,14 @@ impl Session {
                         }
                     }
                     ServerMsg::Notice(t) => {
-                        *lock(&self.last_notice) = Some(Instant::now());
-                        self.emit(Event::Notice(printable(&t)));
+                        let text = printable(&t);
+                        *lock(&self.last_notice) = Some((Instant::now(), text.clone()));
+                        if t == SCREEN_BLOCKED {
+                            blocked = true;
+                            self.emit(Event::Blocked(true));
+                        } else {
+                            self.emit(Event::Notice(text));
+                        }
                     }
                     ServerMsg::Audio { rate, channels, codec, data, .. } => {
                         // Only sound that is asked for, from a host that offers it: turned off here,
@@ -732,6 +864,9 @@ impl Session {
         if !downloads.is_empty() {
             drop(downloads);
             self.emit(Event::Transfer { up: false, done: 0, total: 0, name: String::new() });
+        }
+        if blocked {
+            self.emit(Event::Blocked(false));
         }
         r
     }
@@ -1032,6 +1167,25 @@ impl Session {
             CMD_PULL if self.files_allowed() => {
                 lock(&self.pull).request(self.ms());
                 self.send(ClientMsg::FilePull);
+            }
+            CMD_LOCK => {
+                self.retry.store(false, Ordering::SeqCst);
+                self.locked.store(true, Ordering::SeqCst);
+                self.disconnect();
+                self.blank();
+                self.wake();
+            }
+            CMD_RETRY => {
+                self.locked.store(false, Ordering::SeqCst);
+                let stream = lock(&self.stream);
+                if stream.is_none() || self.quiet.load(Ordering::SeqCst) {
+                    self.retry.store(true, Ordering::SeqCst);
+                    if let Some(s) = stream.as_ref() {
+                        let _ = s.shutdown(Shutdown::Both);
+                    }
+                }
+                drop(stream);
+                self.wake();
             }
             CMD_TRACKPAD | CMD_DIRECT => {
                 let mut input = lock(&self.input);

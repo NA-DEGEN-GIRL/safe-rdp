@@ -15,6 +15,10 @@ import android.database.Cursor;
 import android.graphics.Color;
 import android.hardware.biometrics.BiometricManager;
 import android.hardware.biometrics.BiometricPrompt;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
+import android.net.NetworkRequest;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.CancellationSignal;
@@ -61,15 +65,17 @@ import java.util.List;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Semaphore;
+import java.util.function.Consumer;
 
 /**
  * A session: the remote screen full screen, a bar of controls behind the button at the top, the
  * PC keyboard at the bottom. While the app is out of sight the session is paused (the host stops
- * sending frames), and it ends after {@link #GRACE_MS} or at once when the screen turns off.
+ * sending frames), and it is locked after {@link #GRACE_MS} or at once when the screen turns off:
+ * the connection is closed and nothing kept of the remote screen, until the user is back.
  * {@link SessionService} runs meanwhile, or Android would freeze the app and close the connection.
  */
 public final class SessionActivity extends Activity implements SurfaceHolder.Callback {
-    /** How long a session outlives the app being left. */
+    /** How long a session stays connected once the app is left. */
     private static final long GRACE_MS = 30_000;
     /** ...and while the user picks files to send, which may take some browsing (the session
      *  service may run about 3 minutes at a time). */
@@ -80,9 +86,9 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     private static final int PICK_FILES = 1;
 
     // session.rs states and Event kinds.
-    private static final int CONNECTING = 0, CONNECTED = 1, RECONNECTING = 2, ENDED = 3;
+    private static final int CONNECTING = 0, CONNECTED = 1, RECONNECTING = 2, ENDED = 3, LOCKED = 4;
     private static final int EV_STATUS = 1, EV_HELLO = 2, EV_CURSOR = 3, EV_CLIPBOARD = 4, EV_NOTICE = 5, EV_STATE = 6, EV_STATS = 7, EV_HAPTIC = 8,
-            EV_TRANSFER = 9, EV_FILE_DONE = 10;
+            EV_TRANSFER = 9, EV_FILE_DONE = 10, EV_QUIET = 11, EV_BLOCKED = 12;
     private static final int FILE_SENT = 0, FILE_RECEIVED = 1, FILE_TOO_LATE = 2;
     // proto.rs host flags.
     private static final int F_CLIPBOARD = 1, F_VIEW_ONLY = 2, F_SAS = 4, F_AUDIO = 8, F_FILES = 16, F_PRIVACY = 32, F_TEXT = 256;
@@ -92,6 +98,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     private volatile long session;
     /** The dialog showing, dismissed when the screen goes. */
     private AlertDialog dialog;
+    /** The system is asking the user to unlock the key. */
     private CancellationSignal authCancel;
     private boolean clipListening;
     /** `onNewIntent` is replacing this screen: what the old session still reports is ignored. */
@@ -99,6 +106,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     private final Object lock = new Object();
     private final Handler ui = new Handler(Looper.getMainLooper());
     private SurfaceView surface;
+    /** What stands between the user and the remote screen, if anything ({@link #showStatus}). */
     private TextView status;
     private TextView stats;
     /** File transfers: what goes on, then how it went. */
@@ -126,10 +134,21 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     /** proto.rs QUALITY_* and the scale divisor in effect, as the host last confirmed (-1, 255: not known). */
     private int activeQuality;
     private int activeScale;
+    /** CONNECTING, CONNECTED (a picture shows) or RECONNECTING. */
+    private int state = CONNECTING;
+    /** Seconds the host has not answered. */
+    private int quiet;
+    /** The host cannot show its screen. */
+    private boolean blocked;
+    /** No connection, and nothing kept of the remote screen, until the user is back ({@link #unlock}). */
+    private boolean locked;
     private boolean ended;
+    /** Android made this screen anew for a session the user had left, not at a tap. */
+    private boolean returning;
     /** Clipboard text that came from the host, not to be sent back. */
     private String fromHost;
-    private boolean receiverOn;
+    /** For the screen turning off and a network coming back ({@link #connect}). */
+    private boolean listening;
     /** Out of sight: from `onStop` to the next `onStart`. */
     private boolean stopped;
     /** Dialogs are kept out of screenshots, as the screen is. */
@@ -150,7 +169,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     /** A stylus touched during this touch stream: its fingers (a palm) do nothing until all are lifted. */
     private boolean fingersOff;
 
-    private final Runnable graceOver = () -> end(null);
+    private final Runnable graceOver = this::lockSession;
     private final Runnable longPress = () -> {
         synchronized (lock) {
             if (session != 0) Native.tick(session, SystemClock.uptimeMillis());
@@ -161,7 +180,15 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         @Override
         public void onReceive(Context c, Intent i) {
             // A phone put away must not keep a remote session (or a blanked host screen) open.
-            end(null);
+            lockSession();
+        }
+    };
+
+    /** The phone has a network again: a lost or silent connection need not wait any longer. */
+    private final ConnectivityManager.NetworkCallback networkBack = new ConnectivityManager.NetworkCallback() {
+        @Override
+        public void onAvailable(Network n) {
+            if (state == RECONNECTING || quiet > 0) retry();
         }
     };
 
@@ -174,6 +201,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         // The host this screen was last told to show (`onNewIntent`): a process restored from the
         // recent apps gets the intent it was first started with.
         String saved = state == null ? null : state.getString("host");
+        returning = state != null && !state.getBoolean("asked");
         host = saved == null ? Host.fromIntent(getIntent()) : Host.fromIntent(new Intent().putExtra("host", saved));
         if (host == null) {
             finish();
@@ -186,7 +214,6 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         activeScale = host.downscale;
         secure = !Host.allowCapture(this);
         if (secure) getWindow().addFlags(WindowManager.LayoutParams.FLAG_SECURE);
-        getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
         getWindow().setHideOverlayWindows(true);
         setRecentsScreenshotEnabled(false);
         getWindow().setDecorFitsSystemWindows(false);
@@ -212,11 +239,18 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         surface.setDefaultFocusHighlightEnabled(false);
         root.addView(surface, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
-        status = Ui.text(this, getString(R.string.connecting, host.title()), 16);
+        status = Ui.text(this, "", 16);
         status.setTextColor(Color.WHITE);
         status.setGravity(Gravity.CENTER);
-        Ui.pad(status, 24);
-        root.addView(status, new FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER));
+        status.setBackgroundColor(0xe0202428);
+        Ui.pad(status, 16);
+        status.setOnClickListener(v -> {
+            if (locked) unlock();
+            else retry();
+        });
+        FrameLayout.LayoutParams middle = new FrameLayout.LayoutParams(ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT, Gravity.CENTER);
+        middle.setMargins(Ui.dp(this, 24), 0, Ui.dp(this, 24), 0);
+        root.addView(status, middle);
 
         stats = Ui.text(this, "", 11);
         stats.setTextColor(0xccffffff);
@@ -309,7 +343,11 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         immersive();
 
         getOnBackInvokedDispatcher().registerOnBackInvokedCallback(OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::back);
-        authenticateThenConnect();
+        showStatus();
+        withKey(this::connect, why -> {
+            if (why == null) finish();
+            else showEnded(why);
+        });
     }
 
     private void immersive() {
@@ -320,17 +358,22 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         }
     }
 
-    /** A key that needs the user's presence asks for it first (it then stays usable for a while). */
-    private void authenticateThenConnect() {
+    /**
+     * Goes on with {@code then} once the key can be used: one that needs the user's presence asks
+     * for it first (it then stays usable for a while). {@code refused} is told why not (null: the
+     * prompt was cancelled).
+     */
+    private void withKey(Runnable then, Consumer<String> refused) {
+        if (authCancel != null || recreating) return;
         boolean needs;
         try {
             needs = KeyVault.needsAuth(host.key);
         } catch (Exception e) {
-            showEnded(getString(R.string.key_unusable, Ui.why(e)));
+            end(getString(R.string.key_unusable, Ui.why(e)));
             return;
         }
         if (!needs) {
-            connect();
+            then.run();
             return;
         }
         BiometricPrompt p = new BiometricPrompt.Builder(this)
@@ -342,15 +385,16 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         p.authenticate(authCancel, getMainExecutor(), new BiometricPrompt.AuthenticationCallback() {
             @Override
             public void onAuthenticationSucceeded(BiometricPrompt.AuthenticationResult r) {
-                connect();
+                authCancel = null;
+                then.run();
             }
 
             @Override
             public void onAuthenticationError(int code, CharSequence msg) {
+                authCancel = null;
                 if (recreating || isFinishing() || isDestroyed()) return;
                 boolean cancelled = code == BiometricPrompt.BIOMETRIC_ERROR_USER_CANCELED || code == BiometricPrompt.BIOMETRIC_ERROR_CANCELED;
-                if (cancelled) finish();
-                else showEnded(String.valueOf(msg));
+                refused.accept(cancelled ? null : String.valueOf(msg));
             }
         });
     }
@@ -363,7 +407,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             return;
         }
         int options = (host.viewOnly ? Native.OPT_VIEW_ONLY : 0) | (host.clipboard ? Native.OPT_CLIPBOARD : 0)
-                | (host.audio ? Native.OPT_AUDIO : 0) | (host.privacy ? Native.OPT_PRIVACY : 0);
+                | (host.audio ? Native.OPT_AUDIO : 0) | (host.privacy ? Native.OPT_PRIVACY : 0) | (returning ? Native.OPT_RETURNING : 0);
         float density = getResources().getDisplayMetrics().density;
         long s;
         incoming = new File(getNoBackupFilesDir(), "incoming");
@@ -412,19 +456,74 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             Native.free(s);
         }, "session-events");
         events.start();
-        if (!receiverOn) {
-            registerReceiver(screenOff, new IntentFilter(Intent.ACTION_SCREEN_OFF), Context.RECEIVER_NOT_EXPORTED);
-            receiverOn = true;
-        }
+        registerReceiver(screenOff, new IntentFilter(Intent.ACTION_SCREEN_OFF), Context.RECEIVER_NOT_EXPORTED);
+        // Networks as such, not Tailscale's VPN over them, which stays up without one.
+        NetworkRequest internet = new NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).build();
+        getSystemService(ConnectivityManager.class).registerNetworkCallback(internet, networkBack, ui);
+        listening = true;
         // The app was left while the unlock was asked for: `onStop` found no session to pause.
         if (stopped) away();
     }
 
-    /** Out of sight with a session: it is paused, and ends after the grace. */
+    /** Out of sight with a session: it is paused, and locked after the grace. */
     private void away() {
         command(Native.CMD_PAUSE);
         ui.postDelayed(graceOver, picking ? PICK_GRACE_MS : GRACE_MS);
         SessionService.start(this);
+    }
+
+    /** Nobody is looking any more: the session is locked. */
+    private void lockSession() {
+        if (session == 0 || ended || locked) return;
+        command(Native.CMD_LOCK);
+        onLocked();
+    }
+
+    private void onLocked() {
+        locked = true;
+        ui.removeCallbacks(graceOver);
+        SessionService.stop();
+        showStatus();
+    }
+
+    /** The user is back at a locked session: it goes on, once the key can be used. */
+    private void unlock() {
+        withKey(() -> {
+            // The system's unlock screen may still cover this one: `onStart` comes here again.
+            if (stopped) return;
+            locked = false;
+            retry();
+        }, why -> showStatus());
+    }
+
+    /** Connects again at once, in place of waiting for the next try or for a silent host. */
+    private void retry() {
+        if (locked) return;
+        if (state == RECONNECTING) state = CONNECTING;
+        command(Native.CMD_RETRY);
+        showStatus();
+    }
+
+    /** Says what keeps the remote screen from the user, if anything, and what a tap does about it. */
+    private void showStatus() {
+        int text = 0;
+        boolean tap = true;
+        if (locked) {
+            text = R.string.locked;
+        } else if (state == RECONNECTING) {
+            text = R.string.reconnecting;
+        } else if (quiet > 0) {
+            text = R.string.quiet;
+        } else {
+            tap = false;
+            if (blocked) text = R.string.screen_blocked;
+            else if (state != CONNECTED) text = R.string.connecting;
+        }
+        if (text != 0) status.setText(getString(text, host.title(), quiet));
+        status.setClickable(tap);
+        status.setVisibility(text == 0 || ended ? View.GONE : View.VISIBLE);
+        // A session waiting for its user does not keep the screen on.
+        surface.setKeepScreenOn(!locked && !ended);
     }
 
     private void onEvent(byte[] e) {
@@ -435,23 +534,38 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         int kind = b.get() & 0xff;
         switch (kind) {
             case EV_STATUS: {
-                int state = b.get() & 0xff;
+                int now = b.get() & 0xff;
                 String text = Ui.utf8(java.util.Arrays.copyOfRange(e, 2, e.length));
-                if (state == CONNECTED) {
-                    status.setVisibility(View.GONE);
-                } else if (state == RECONNECTING) {
-                    status.setText(getString(R.string.reconnecting, text));
-                    status.setVisibility(View.VISIBLE);
-                } else if (state == CONNECTING) {
-                    status.setText(getString(R.string.connecting, host.title()));
-                } else if (state == ENDED) {
+                if (now == ENDED) {
                     SessionService.stop();
+                    // Closed by `end`, which said why itself.
+                    if (ended) break;
                     if (text.isEmpty() || isFinishing()) finish();
                     else showEnded(text);
+                } else if (now == LOCKED) {
+                    // Not asked for here: the key's time was over when the connection was to be made again.
+                    if (!locked) {
+                        onLocked();
+                        if (!stopped) unlock();
+                    }
+                } else {
+                    state = now;
+                    showStatus();
                 }
                 break;
             }
+            case EV_QUIET:
+                quiet = b.getInt();
+                showStatus();
+                break;
+            case EV_BLOCKED:
+                blocked = b.get() != 0;
+                showStatus();
+                break;
             case EV_HELLO: {
+                // Connected; the picture comes next.
+                state = CONNECTING;
+                showStatus();
                 flags = b.getInt();
                 int w = b.getShort() & 0xffff, h = b.getShort() & 0xffff;
                 monitor = b.get() & 0xff;
@@ -569,12 +683,15 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
 
     private void showEnded(String why) {
         ended = true;
-        status.setVisibility(View.GONE);
+        showStatus();
+        // The host's words for having been taken over, or not being let in again (host.rs).
+        boolean taken = why.contains("another viewer");
         show(new AlertDialog.Builder(this)
                 .setTitle(getString(R.string.session_ended, host.title()))
-                .setMessage(why)
+                .setMessage(taken ? getString(R.string.taken_over, host.title()) : why)
                 .setCancelable(false)
-                .setPositiveButton(android.R.string.ok, (d, w) -> finish()));
+                .setNegativeButton(R.string.close, (d, w) -> finish())
+                .setPositiveButton(R.string.try_again, (d, w) -> restart(host)));
     }
 
     /** Shows `b` in place of any dialog showing (none once the screen is going). */
@@ -865,8 +982,8 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             toggleKeyboard();
         } else if (bar.getVisibility() == View.VISIBLE) {
             toggleBar();
-        } else if (ended || session == 0) {
-            finish();
+        } else if (ended || locked || session == 0) {
+            end(null);
         } else {
             show(new AlertDialog.Builder(this)
                     .setMessage(getString(R.string.disconnect_from, host.title()))
@@ -1133,7 +1250,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
             synchronized (lock) {
                 if (session == 0) {
                     ParcelFileDescriptor.adoptFd(fd).close();
-                    return;
+                    throw new IOException("the session is over");
                 }
                 Native.sendFile(session, fd, Ui.utf8(shown));
             }
@@ -1328,6 +1445,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         ui.removeCallbacks(graceOver);
         SessionService.stop();
         command(Native.CMD_RESUME);
+        if (locked) unlock();
     }
 
     @Override
@@ -1338,8 +1456,8 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         forgetStylus();
         // Not while the unlock screen is up before a session exists: that is this screen's own
         // doing (`connect` sees to a session that begins out of sight). Nor for a session that
-        // is over or being replaced, whose handle is cleared a moment later.
-        if (!recreating && !ended && !isFinishing() && session != 0) away();
+        // is locked, over or being replaced, whose handle is cleared a moment later.
+        if (!recreating && !ended && !locked && !isFinishing() && session != 0) away();
         else command(Native.CMD_PAUSE);
     }
 
@@ -1347,6 +1465,7 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         if (host == null) return;
+        out.putBoolean("asked", recreating || isChangingConfigurations());
         try {
             out.putString("host", host.toJson().toString());
         } catch (org.json.JSONException e) {
@@ -1365,6 +1484,12 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         } catch (org.json.JSONException e) {
             // Taken as another host.
         }
+        setIntent(intent);
+        restart(next);
+    }
+
+    /** Starts over with {@code next}, at the user's word: this screen is made anew, and its session. */
+    private void restart(Host next) {
         // The old session's end arrives on the looper before the recreation: it must not finish
         // this screen, nor anything else of the old one run.
         recreating = true;
@@ -1382,7 +1507,6 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
                 Native.close(session);
             }
         }
-        setIntent(intent);
         // What `onSaveInstanceState` hands the new screen.
         host = next;
         recreate();
@@ -1395,7 +1519,10 @@ public final class SessionActivity extends Activity implements SurfaceHolder.Cal
         if (authCancel != null) authCancel.cancel();
         if (dialog != null) dialog.dismiss();
         stopClipboard();
-        if (receiverOn) unregisterReceiver(screenOff);
+        if (listening) {
+            unregisterReceiver(screenOff);
+            getSystemService(ConnectivityManager.class).unregisterNetworkCallback(networkBack);
+        }
         SessionService.stop();
         // What was handed to it still finishes (a received file reaches Downloads).
         io.shutdown();

@@ -50,7 +50,13 @@
     <string name="import_failed">키를 가져올 수 없습니다</string>
 
     <string name="connecting">%1$s에 연결 중…</string>
-    <string name="reconnecting">연결이 끊겼습니다(%1$s). 다시 연결하는 중…</string>
+    <string name="reconnecting">%1$s 연결이 끊겨 다시 연결하는 중입니다.\n바로 시도하려면 누르세요.</string>
+    <string name="quiet">%1$s에서 %2$d초째 응답이 없습니다.\n다시 연결하려면 누르세요.</string>
+    <string name="locked">%1$s 세션이 잠겨 있습니다.\n계속하려면 누르세요.</string>
+    <string name="screen_blocked">지금은 %1$s 화면을 볼 수 없습니다. 잠겨 있거나 관리자 권한을 묻는 중입니다. (서비스로 설치한 호스트는 이런 화면도 보여 줍니다.)</string>
+    <string name="taken_over">다른 뷰어가 %1$s에 연결해 있습니다. 다시 시도하면 이 폰이 연결을 넘겨받습니다.</string>
+    <string name="try_again">다시 시도</string>
+    <string name="close">닫기</string>
     <string name="key_unusable">키를 쓸 수 없습니다: %1$s</string>
     <string name="auth_title">연결하려면 잠금 해제</string>
     <string name="host_message">호스트 메시지</string>

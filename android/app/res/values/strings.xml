@@ -53,7 +53,13 @@
     <string name="import_failed">Cannot import the key</string>
 
     <string name="connecting">Connecting to %1$s…</string>
-    <string name="reconnecting">Connection lost (%1$s). Reconnecting…</string>
+    <string name="reconnecting">The connection to %1$s was lost. Reconnecting…\nTap to try at once.</string>
+    <string name="quiet">%1$s has not answered for %2$d s.\nTap to connect again.</string>
+    <string name="locked">The session with %1$s is locked.\nTap to go on.</string>
+    <string name="screen_blocked">%1$s cannot show its screen right now: it is locked, or asks for an administrator. (A host installed as a service shows those too.)</string>
+    <string name="taken_over">Another viewer is using %1$s. Trying again takes it over.</string>
+    <string name="try_again">Try again</string>
+    <string name="close">Close</string>
     <string name="key_unusable">The key cannot be used: %1$s</string>
     <string name="auth_title">Unlock to connect</string>
     <string name="host_message">Message from the host</string>

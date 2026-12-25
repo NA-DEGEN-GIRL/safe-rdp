@@ -3,6 +3,8 @@
     package="io.github.na_degen_girl.saferdp">
 
     <uses-permission android:name="android.permission.INTERNET" />
+    <!-- Told when the phone has a network again: a lost session then connects again at once. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
     <!-- Asked for only when a key is set to need it, before connecting. -->
     <uses-permission android:name="android.permission.USE_BIOMETRIC" />
     <!-- Lets the session screen hide other apps' overlay windows (Android 12+). -->

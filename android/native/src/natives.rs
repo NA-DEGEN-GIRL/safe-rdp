@@ -123,6 +123,8 @@ const OPT_VIEW_ONLY: i32 = 1;
 const OPT_CLIPBOARD: i32 = 2;
 const OPT_AUDIO: i32 = 4;
 const OPT_PRIVACY: i32 = 8;
+/// The app comes back to a session it had, not at a tap (`Session::start`).
+const OPT_RETURNING: i32 = 16;
 
 /// A session handle as Java holds it: a leaked `Box<Arc<Session>>`, freed by `free` only, after
 /// which Java never passes it again.
@@ -178,7 +180,7 @@ extern "C" fn open(
         };
         let mode = if trackpad != 0 { Mode::Trackpad } else { Mode::Direct };
         let incoming = if incoming.is_null() { None } else { Some(std::path::PathBuf::from(text_arg(env, incoming)?)) };
-        let s = Session::start(target, key, opts, mode, density, incoming)?;
+        let s = Session::start(target, key, opts, mode, density, incoming, options & OPT_RETURNING != 0)?;
         Ok(Box::into_raw(Box::new(s)) as i64)
     })
 }

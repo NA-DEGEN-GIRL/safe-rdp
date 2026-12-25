@@ -31,7 +31,7 @@ final class Native {
 
     // Sessions (session.rs). A handle stays valid until free().
 
-    static final int OPT_VIEW_ONLY = 1, OPT_CLIPBOARD = 2, OPT_AUDIO = 4, OPT_PRIVACY = 8;
+    static final int OPT_VIEW_ONLY = 1, OPT_CLIPBOARD = 2, OPT_AUDIO = 4, OPT_PRIVACY = 8, OPT_RETURNING = 16;
 
     /** {@code incoming}: the folder files from the host are received into, or null for none. */
     static native long open(byte[] target, byte[] alias, byte[] key, int options, int downscale, int quality, int monitor, boolean trackpad, float density,
@@ -67,7 +67,7 @@ final class Native {
     static native void set(long s, int key, int value);
 
     static final int CMD_SAS = 1, CMD_REFRESH = 2, CMD_RELEASE_ALL = 3, CMD_PAUSE = 4, CMD_RESUME = 5, CMD_RESET_VIEW = 6,
-            CMD_TRACKPAD = 7, CMD_DIRECT = 8, CMD_PULL = 9;
+            CMD_TRACKPAD = 7, CMD_DIRECT = 8, CMD_PULL = 9, CMD_LOCK = 10, CMD_RETRY = 11;
 
     static native void command(long s, int cmd);
 

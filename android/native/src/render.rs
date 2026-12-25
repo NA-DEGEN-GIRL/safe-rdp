@@ -204,6 +204,7 @@ impl Renderer {
                 None => {}
             }
             if stop {
+                gl.blacken();
                 gl.detach();
                 return Ok(());
             }
@@ -380,6 +381,17 @@ impl Gl {
         self.mipmapped = false;
     }
 
+    /// Leaves the window black: Android goes on showing what was drawn last, behind whatever the
+    /// app shows once the session is over.
+    fn blacken(&mut self) {
+        let Some((surface, _)) = self.surface else { return };
+        unsafe {
+            glClearColor(0.0, 0.0, 0.0, 1.0);
+            glClear(GL_COLOR_BUFFER_BIT);
+            eglSwapBuffers(self.display, surface);
+        }
+    }
+
     /// Wipes and deletes the screen texture, then lets go of the window and the context.
     fn detach(&mut self) {
         let Some((s, w)) = self.surface.take() else { return };
@@ -430,6 +442,9 @@ impl Gl {
             if drawn {
                 self.draw_pointer(shape, view.to_surface(at.0 + 0.5, at.1 + 0.5), screen.density, (sw as f32, sh as f32));
             }
+        } else {
+            // The framebuffer was wiped: the texture's copy goes too.
+            unsafe { self.wipe_texture() };
         }
         unsafe { eglSwapBuffers(self.display, surface) };
     }
