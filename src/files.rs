@@ -680,6 +680,8 @@ impl Outgoing {
             Err(e) => return Err(e.into()),
         };
         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        #[cfg(target_os = "macos")]
+        let name = crate::platform::clipboard::composed(&name);
         Outgoing::from_file(file, name, id).map_err(|e| format!("{}: {e}", path.display()).into())
     }
 

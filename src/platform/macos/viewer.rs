@@ -24,7 +24,7 @@ use super::keymap::{self, KEY_ENTER, KEY_HANGEUL, KEY_KPENTER, KEY_LEFTALT, KEY_
 use super::mem::LockedBuf;
 use super::objc::{self, Block, BlockLiteral, Class, Id, NIL, Obj, Sel};
 use crate::log;
-use crate::platform::clipboard::Clipboard;
+use crate::platform::clipboard::{self, Clipboard};
 use crate::platform::unix::session::*;
 use crate::proto::*;
 use crate::util::{Result, Secret};
@@ -114,7 +114,6 @@ unsafe extern "C" {
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {
     static NSPasteboardTypeFileURL: Id;
-    static NSPasteboardURLReadingFileURLsOnlyKey: Id;
 }
 
 /// BGRX, little-endian: kCGImageAlphaNoneSkipFirst | kCGBitmapByteOrder32Little.
@@ -594,23 +593,7 @@ extern "C" fn dragging_entered(_this: Id, _cmd: Sel, _info: Id) -> usize {
 }
 
 extern "C" fn perform_drag(_this: Id, _cmd: Sel, info: Id) -> i8 {
-    let paths: Vec<PathBuf> = unsafe {
-        let pb = msg!(info, c"draggingPasteboard" => Id);
-        let classes = msg!(objc::class(c"NSArray"), c"arrayWithObject:", objc::class(c"NSURL"); Id => Id);
-        let yes = msg!(objc::class(c"NSNumber"), c"numberWithBool:", 1i8; i8 => Id);
-        let opts = msg!(objc::class(c"NSDictionary"), c"dictionaryWithObject:forKey:", yes; Id, NSPasteboardURLReadingFileURLsOnlyKey; Id => Id);
-        let urls = msg!(pb, c"readObjectsForClasses:options:", classes; Id, opts; Id => Id);
-        if urls.is_null() {
-            return 0;
-        }
-        let n = msg!(urls, c"count" => usize);
-        (0..n.min(MAX_BATCH))
-            .filter_map(|i| {
-                let path = objc::ns_string_to_string(msg!(msg!(urls, c"objectAtIndex:", i; usize => Id), c"path" => Id));
-                (!path.is_empty()).then(|| PathBuf::from(path))
-            })
-            .collect()
-    };
+    let paths = clipboard::file_paths(unsafe { msg!(info, c"draggingPasteboard" => Id) }, MAX_BATCH);
     if paths.is_empty() {
         return 0;
     }
