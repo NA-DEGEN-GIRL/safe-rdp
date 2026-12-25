@@ -28,6 +28,7 @@ unsafe extern "C" {
     fn CGEventCreateKeyboardEvent(source: CGEventSourceRef, key: u16, down: bool) -> CGEventRef;
     fn CGEventCreateScrollWheelEvent2(source: CGEventSourceRef, units: u32, count: u32, w1: i32, w2: i32, w3: i32) -> CGEventRef;
     fn CGEventKeyboardSetUnicodeString(e: CGEventRef, len: usize, s: *const u16);
+    fn CGEventGetFlags(e: CGEventRef) -> u64;
     fn CGEventSetFlags(e: CGEventRef, flags: u64);
     fn CGEventSetType(e: CGEventRef, kind: u32);
     fn CGEventSetIntegerValueField(e: CGEventRef, field: u32, value: i64);
@@ -54,15 +55,22 @@ const OTHER_DOWN: u32 = 25;
 const OTHER_UP: u32 = 26;
 const OTHER_DRAGGED: u32 = 27;
 const CLICK_STATE: u32 = 1;
-const SCROLL_UNIT_LINE: u32 = 1;
+const SCROLL_UNIT_PIXEL: u32 = 0;
 
+const FLAG_CAPS_LOCK: u64 = 0x1_0000;
 const FLAG_SHIFT: u64 = 0x2_0000;
 const FLAG_CONTROL: u64 = 0x4_0000;
 const FLAG_OPTION: u64 = 0x8_0000;
 const FLAG_COMMAND: u64 = 0x10_0000;
+/// What a key is rather than what is held with it: one of the keypad, Help, one of the keys that
+/// are Fn combinations on a small keyboard (arrows, Home, F1). Shortcuts such as Control+Left for
+/// the next space are found by them.
+const KEY_FLAGS: u64 = 0x20_0000 | 0x40_0000 | 0x80_0000;
 
 const WHEEL_STEP: i32 = 120;
-const MAX_WHEEL_LINES: i32 = 20;
+/// Points scrolled per notch of the wheel, about as far as on Windows.
+const POINTS_PER_NOTCH: i32 = 70;
+const MAX_NOTCHES: i32 = 20;
 /// Presses closer than this in time and space make a double (triple) click.
 const MULTI_CLICK: Duration = Duration::from_millis(500);
 const MULTI_CLICK_POINTS: f64 = 4.0;
@@ -73,6 +81,7 @@ const TEXT_UNITS: usize = 20;
 
 const VK_SPACE: u16 = 0x31;
 const VK_CONTROL: u16 = 0x3b;
+const VK_CAPS_LOCK: u16 = 0x39;
 
 /// The modifier flag a Mac key sets, if it is a modifier.
 fn modifier_flag(key: u16) -> Option<u64> {
@@ -104,6 +113,14 @@ fn side_flag(key: u16) -> u64 {
 /// kCGEventFlagsChanged: what a modifier key makes, rather than a key press.
 const FLAGS_CHANGED: u32 = 12;
 
+/// The points to scroll for a wheel that turned by `delta` (in 1/120 notches), and in `rest` what
+/// is too little for one (in 1/120 points): a touchpad's or a phone's small steps add up.
+fn points(rest: &mut i32, delta: i16) -> i32 {
+    let all = *rest + delta as i32 * POINTS_PER_NOTCH;
+    *rest = all % WHEEL_STEP;
+    (all / WHEEL_STEP).clamp(-MAX_NOTCHES * POINTS_PER_NOTCH, MAX_NOTCHES * POINTS_PER_NOTCH)
+}
+
 /// Synthesises the remote user's keyboard and mouse.
 pub struct Injector {
     area: Area,
@@ -112,12 +129,15 @@ pub struct Injector {
     source: CGEventSourceRef,
     /// Mac keys and mouse buttons the remote user holds down.
     keys: HashSet<u16>,
+    /// Caps Lock is on. The Mac keeps this in the keyboard's driver, which events do not reach:
+    /// it holds for the remote user's keys only.
+    caps: bool,
     buttons: [bool; 5],
     /// Where the pointer is, in global points.
     at: CGPoint,
     /// The last press: when, where, which button, and how many clicks it made.
     last_press: Option<(Instant, CGPoint, u8, i64)>,
-    /// Partial wheel rotation per axis (vertical, horizontal), in 1/120 notches.
+    /// What was too little to scroll so far per axis (vertical, horizontal), see `points`.
     wheel: [i32; 2],
     warned: bool,
 }
@@ -134,6 +154,7 @@ impl Default for Injector {
             looked: None,
             source: unsafe { CGEventSourceCreate(HID_SYSTEM_STATE) },
             keys: HashSet::new(),
+            caps: false,
             buttons: [false; 5],
             at: CGPoint::default(),
             last_press: None,
@@ -153,7 +174,8 @@ impl Injector {
     }
 
     fn flags(&self) -> u64 {
-        self.keys.iter().filter_map(|&k| modifier_flag(k).map(|m| m | side_flag(k))).fold(0, |f, m| f | m)
+        let caps = if self.caps { FLAG_CAPS_LOCK } else { 0 };
+        self.keys.iter().filter_map(|&k| modifier_flag(k).map(|m| m | side_flag(k))).fold(caps, |f, m| f | m)
     }
 
     /// Posts `e` (and releases it); false if there was none.
@@ -252,16 +274,13 @@ impl Injector {
     }
 
     fn wheel(&mut self, delta: i16, horizontal: bool) {
-        let axis = horizontal as usize;
-        self.wheel[axis] += delta as i32;
-        let lines = (self.wheel[axis] / WHEEL_STEP).clamp(-MAX_WHEEL_LINES, MAX_WHEEL_LINES);
-        self.wheel[axis] = (self.wheel[axis] - lines * WHEEL_STEP).clamp(1 - WHEEL_STEP, WHEEL_STEP - 1);
-        if lines == 0 {
+        let points = points(&mut self.wheel[horizontal as usize], delta);
+        if points == 0 {
             return;
         }
         // Windows: positive is up or to the right. Quartz: positive is up or to the left.
-        let (v, h) = if horizontal { (0, -lines) } else { (lines, 0) };
-        let e = unsafe { CGEventCreateScrollWheelEvent2(self.source, SCROLL_UNIT_LINE, 2, v, h, 0) };
+        let (v, h) = if horizontal { (0, -points) } else { (points, 0) };
+        let e = unsafe { CGEventCreateScrollWheelEvent2(self.source, SCROLL_UNIT_PIXEL, 2, v, h, 0) };
         if !e.is_null() {
             unsafe { CGEventSetFlags(e, self.flags()) };
         }
@@ -281,7 +300,7 @@ impl Injector {
                 if modifier_flag(key).is_some() {
                     CGEventSetType(e, FLAGS_CHANGED);
                 }
-                CGEventSetFlags(e, self.flags());
+                CGEventSetFlags(e, self.flags() | CGEventGetFlags(e) & KEY_FLAGS);
             }
         }
         self.post(e);
@@ -305,7 +324,18 @@ impl Injector {
             return;
         }
         let Some(key) = mac_key(evdev) else { return };
-        if !down && !self.keys.contains(&key) {
+        let held = self.keys.contains(&key);
+        if !down && !held {
+            return;
+        }
+        if key == VK_CAPS_LOCK {
+            // On or off once per press, which is all that makes an event.
+            if !down {
+                self.keys.remove(&key);
+            } else if !held {
+                self.caps = !self.caps;
+                self.key_event(key, true);
+            }
             return;
         }
         // Held keys repeat as repeated presses, as from a local keyboard.
@@ -353,6 +383,7 @@ impl Injector {
     /// Releases every key and button the remote user still holds down.
     pub fn release_all(&mut self) {
         self.wheel = [0, 0];
+        self.keys.remove(&VK_CAPS_LOCK);
         for b in 0..self.buttons.len() {
             if self.buttons[b] {
                 self.button(b, false);
@@ -370,6 +401,9 @@ impl Injector {
 impl Drop for Injector {
     fn drop(&mut self) {
         self.release_all();
+        if std::mem::take(&mut self.caps) {
+            self.key_event(VK_CAPS_LOCK, false);
+        }
         if !self.source.is_null() {
             unsafe { CFRelease(self.source) };
         }
@@ -395,5 +429,45 @@ mod tests {
         }
         assert_eq!(modifier_flag(mac_key(125).unwrap()), Some(FLAG_COMMAND));
         assert_eq!(modifier_flag(mac_key(56).unwrap()), Some(FLAG_OPTION));
+    }
+
+    #[test]
+    fn wheels_scroll_by_points() {
+        let mut rest = 0;
+        assert_eq!((points(&mut rest, 120), rest), (70, 0));
+        assert_eq!((points(&mut rest, -240), rest), (-140, 0));
+        // Steps too small for a point add up to as much, either way.
+        assert_eq!(points(&mut rest, 1), 0);
+        assert_eq!((1..120).map(|_| points(&mut rest, 1)).sum::<i32>(), 70);
+        assert_eq!((0..120).map(|_| points(&mut rest, -1)).sum::<i32>(), -70);
+        assert_eq!(rest, 0);
+        // However fast it turns, a page or so at once, and nothing left over.
+        assert_eq!(points(&mut rest, i16::MIN), -1400);
+        assert_eq!(points(&mut rest, i16::MAX), 1400);
+        assert!(rest.abs() < WHEEL_STEP);
+    }
+
+    /// Quartz knows them; that it does is checked here (nothing is posted).
+    #[test]
+    fn keys_carry_what_they_are() {
+        let flags = |key| unsafe {
+            let e = CGEventCreateKeyboardEvent(std::ptr::null(), key, true);
+            let f = CGEventGetFlags(e) & KEY_FLAGS;
+            CFRelease(e);
+            f
+        };
+        let (keypad, help, function) = (0x20_0000, 0x40_0000, 0x80_0000);
+        for (key, expected) in [
+            (0x00, 0),                 // A
+            (VK_CONTROL, 0),           // Control
+            (0x7b, keypad | function), // Left
+            (0x7a, function),          // F1
+            (0x73, function),          // Home
+            (0x75, function),          // Delete (forward)
+            (0x72, help | function),   // Help
+            (0x53, keypad),            // Keypad 1
+        ] {
+            assert_eq!(flags(key), expected, "key {key:#x}");
+        }
     }
 }
