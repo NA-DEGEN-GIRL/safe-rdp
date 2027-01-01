@@ -199,7 +199,10 @@ macOS는 두 권한을 프로그램 서명에 묶습니다. 위의 임시(ad-hoc
   MacBook은 배터리)에서 저절로 잠들지 않게 해 두세요.
 - **입력**: 키 위치 전달(Ctrl·Alt·Win은 Control·Option·Command, 한/영은 이전 입력 소스 단축키 Control+Space). Control+왼쪽 화살표
   같은 단축키와 Caps Lock도 됩니다. 더블 클릭, 휠(한 칸에 Windows와 비슷한 만큼 움직이고, 터치패드와 폰의 잘게 나뉜 스크롤도 그대로
-  전달), 문자로 온 텍스트(Android 앱의 폰 키보드 등. 입력 소스와 상관없이 그대로 입력).
+  전달), 문자로 온 텍스트(Android 앱의 폰 키보드 등. 입력 소스와 상관없이 그대로 입력). 복사·붙여넣기는 다른 OS의 키로도
+  됩니다: Ctrl+V, Ctrl+Shift+V, Shift+Insert는 Command+V, Ctrl+Shift+C와 Ctrl+Insert는 Command+C입니다. Ctrl+C는 터미널에서
+  프로그램을 멈추는 Control+C 그대로이고, 오른쪽 Ctrl+V는 Control+V입니다. Insert만 누르면 아무 일도 하지 않습니다(Mac에서는 도움말
+  키라서, 누르면 앱이 클릭할 때까지 키를 받지 않습니다).
 - **소리**(`--audio`, macOS 13 이상)와 **클립보드**: 비밀번호 관리자가 숨김·임시로 표시한 텍스트는 공유하지 않고, 뷰어에서 온 텍스트는
   유니버설 클립보드로 내 다른 Apple 기기에 전달되지 않습니다.
 - **파일**: 받은 파일에 격리 속성을 붙여 Gatekeeper가 처음 실행하기 전에 검사합니다. *복사한 파일 받기*는 Finder에서 복사한 파일 중
@@ -565,7 +568,7 @@ android/
   송신 실패 뒤의 레코드 카운터, 같은 이름 파일을 대체하는 업로드 등), 각각을 먼저 코드와 대조해 하나(메시지 상자 동안 빌림이
   유지된다는 주장은 Rust의 임시 값 규칙상 성립하지 않음)를 빼고 모두 고쳤으며, 데스크톱이나 관리자 권한 없이 돌릴 수 있는
   부분에는 테스트를 추가함
-- 단위·통합 테스트: Windows 421개(그중 3개는 빌드된 실행 파일의 DLL 가져오기 검사), Mac 276개, Linux 327개 + Xvfb·PipeWire·
+- 단위·통합 테스트: Windows 421개(그중 3개는 빌드된 실행 파일의 DLL 가져오기 검사), Mac 278개, Linux 327개 + Xvfb·PipeWire·
   Tailscale이나 긴 실행이 필요한 테스트 35개 (`cargo test -- --ignored`)
   - 암호: SHA-256, HMAC(RFC 4231), HKDF(RFC 5869), AES-GCM(NIST), ECDH(NIST CAVS), CNG↔OpenSSL 바이트 고정 벡터
   - 코덱: [MS-XCA] 명세 예제, cabinet.dll 골든 스트림·상호 디코딩, 잘못된 스트림 3만 건 퍼징, 손실 코덱 PSNR·ffmpeg 교차 검증

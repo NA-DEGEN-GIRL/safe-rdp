@@ -3,8 +3,9 @@
 //!
 //! Keys go by position: the wire's scancode becomes an evdev code (`keymap`), then the Mac's
 //! virtual key code for the same place on an ANSI keyboard, so the Mac's own layout and input
-//! source decide the character. Ctrl, Alt and Win are Control, Option and Command. The Korean
-//! Han/Eng key becomes Control+Space, macOS's shortcut for the previous input source.
+//! source decide the character. Ctrl, Alt and Win are Control, Option and Command, but the keys
+//! that copy and paste elsewhere do so here (`copy_or_paste`). The Korean Han/Eng key becomes
+//! Control+Space, macOS's shortcut for the previous input source.
 
 use super::capture::{Display, display_for};
 use super::cf::{CFRelease, CGPoint};
@@ -14,7 +15,7 @@ use super::power;
 use crate::log;
 use crate::proto::*;
 use crate::screen::Area;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
@@ -79,17 +80,29 @@ const LOOK_AGAIN: Duration = Duration::from_secs(1);
 /// Characters in one text event (Quartz takes at most 20 UTF-16 units).
 const TEXT_UNITS: usize = 20;
 
+const VK_C: u16 = 0x08;
+const VK_V: u16 = 0x09;
 const VK_SPACE: u16 = 0x31;
-const VK_CONTROL: u16 = 0x3b;
+const VK_COMMAND: u16 = 0x37;
+const VK_SHIFT: u16 = 0x38;
 const VK_CAPS_LOCK: u16 = 0x39;
+const VK_OPTION: u16 = 0x3a;
+const VK_CONTROL: u16 = 0x3b;
+const VK_RIGHT_COMMAND: u16 = 0x36;
+const VK_RIGHT_SHIFT: u16 = 0x3c;
+const VK_RIGHT_OPTION: u16 = 0x3d;
+const VK_RIGHT_CONTROL: u16 = 0x3e;
+/// Where other keyboards have Insert. An app that gets it waits for a click on what to explain, and
+/// takes no keys until then.
+const VK_HELP: u16 = 0x72;
 
 /// The modifier flag a Mac key sets, if it is a modifier.
 fn modifier_flag(key: u16) -> Option<u64> {
     match key {
-        0x38 | 0x3c => Some(FLAG_SHIFT),
-        0x3b | 0x3e => Some(FLAG_CONTROL),
-        0x3a | 0x3d => Some(FLAG_OPTION),
-        0x37 | 0x36 => Some(FLAG_COMMAND),
+        VK_SHIFT | VK_RIGHT_SHIFT => Some(FLAG_SHIFT),
+        VK_CONTROL | VK_RIGHT_CONTROL => Some(FLAG_CONTROL),
+        VK_OPTION | VK_RIGHT_OPTION => Some(FLAG_OPTION),
+        VK_COMMAND | VK_RIGHT_COMMAND => Some(FLAG_COMMAND),
         _ => None,
     }
 }
@@ -98,15 +111,77 @@ fn modifier_flag(key: u16) -> Option<u64> {
 /// read to tell left from right.
 fn side_flag(key: u16) -> u64 {
     match key {
-        0x3b => 0x01,   // Left Control
-        0x38 => 0x02,   // Left Shift
-        0x3c => 0x04,   // Right Shift
-        0x37 => 0x08,   // Left Command
-        0x36 => 0x10,   // Right Command
-        0x3a => 0x20,   // Left Option
-        0x3d => 0x40,   // Right Option
-        0x3e => 0x2000, // Right Control
+        VK_CONTROL => 0x01,
+        VK_SHIFT => 0x02,
+        VK_RIGHT_SHIFT => 0x04,
+        VK_COMMAND => 0x08,
+        VK_RIGHT_COMMAND => 0x10,
+        VK_OPTION => 0x20,
+        VK_RIGHT_OPTION => 0x40,
+        VK_RIGHT_CONTROL => 0x2000,
         _ => 0,
+    }
+}
+
+/// The Mac key that with Command does what `key` does on other systems with the modifiers in
+/// `held`: Ctrl+V, Ctrl+Shift+V and Shift+Insert paste, Ctrl+Shift+C and Ctrl+Insert copy. As
+/// Control+V the first would have a shell take the next key literally, and so show the marks a
+/// terminal puts around the text pasted next (`^[[200~`, `~`). Ctrl+C stays Control+C, which
+/// interrupts a program, and with Right Ctrl the letters are what they are.
+fn copy_or_paste(key: u16, held: &HashSet<u16>) -> Option<u16> {
+    let any = |keys: [u16; 2]| keys.iter().any(|k| held.contains(k));
+    if any([VK_OPTION, VK_RIGHT_OPTION]) || any([VK_COMMAND, VK_RIGHT_COMMAND]) {
+        return None;
+    }
+    let (ctrl, shift) = (any([VK_CONTROL, VK_RIGHT_CONTROL]), any([VK_SHIFT, VK_RIGHT_SHIFT]));
+    let letters = ctrl && !held.contains(&VK_RIGHT_CONTROL);
+    match key {
+        VK_V if letters => Some(VK_V),
+        VK_C if letters && shift => Some(VK_C),
+        VK_HELP if shift && !ctrl => Some(VK_V),
+        VK_HELP if ctrl && !shift => Some(VK_C),
+        _ => None,
+    }
+}
+
+/// The keys the remote user holds down (as Mac keys), and what the Mac gets for them.
+#[derive(Default)]
+struct Keys {
+    held: HashSet<u16>,
+    /// Those that went to the Mac with Command, and as which key (`copy_or_paste`).
+    commands: HashMap<u16, u16>,
+    /// Caps Lock is on. The Mac keeps this in the keyboard's driver, which events do not reach:
+    /// it holds for the remote user's keys only.
+    caps: bool,
+}
+
+impl Keys {
+    /// The modifiers held.
+    fn flags(&self) -> u64 {
+        let caps = if self.caps { FLAG_CAPS_LOCK } else { 0 };
+        self.held.iter().filter_map(|&k| modifier_flag(k).map(|m| m | side_flag(k))).fold(caps, |f, m| f | m)
+    }
+
+    /// Takes note of `key` going down (again, if it is held) or up. The key the Mac gets for it, if
+    /// any, and the modifiers to go with that.
+    fn change(&mut self, key: u16, down: bool) -> Option<(u16, u64)> {
+        let command = copy_or_paste(key, &self.held);
+        let sent = if !down {
+            self.held.remove(&key);
+            self.commands.remove(&key)
+        } else if self.held.insert(key) {
+            // The first press decides for the repeats and the release.
+            self.commands.extend(command.map(|k| (key, k)));
+            command
+        } else {
+            self.commands.get(&key).copied()
+        };
+        match sent {
+            Some(k) if command == sent => Some((k, FLAG_COMMAND | side_flag(VK_COMMAND))),
+            // Its Ctrl or Shift was let go of first: it does not paste again, and leaves no Command.
+            Some(k) => (!down).then(|| (k, self.flags())),
+            None => (key != VK_HELP).then(|| (key, self.flags())),
+        }
     }
 }
 
@@ -127,11 +202,8 @@ pub struct Injector {
     display: Option<Display>,
     looked: Option<Instant>,
     source: CGEventSourceRef,
-    /// Mac keys and mouse buttons the remote user holds down.
-    keys: HashSet<u16>,
-    /// Caps Lock is on. The Mac keeps this in the keyboard's driver, which events do not reach:
-    /// it holds for the remote user's keys only.
-    caps: bool,
+    keys: Keys,
+    /// Mouse buttons the remote user holds down.
     buttons: [bool; 5],
     /// Where the pointer is, in global points.
     at: CGPoint,
@@ -153,8 +225,7 @@ impl Default for Injector {
             display: None,
             looked: None,
             source: unsafe { CGEventSourceCreate(HID_SYSTEM_STATE) },
-            keys: HashSet::new(),
-            caps: false,
+            keys: Keys::default(),
             buttons: [false; 5],
             at: CGPoint::default(),
             last_press: None,
@@ -171,11 +242,6 @@ impl Injector {
             power::wake_display();
             (self.area, self.display, self.looked) = (a, display_for(a), Some(Instant::now()));
         }
-    }
-
-    fn flags(&self) -> u64 {
-        let caps = if self.caps { FLAG_CAPS_LOCK } else { 0 };
-        self.keys.iter().filter_map(|&k| modifier_flag(k).map(|m| m | side_flag(k))).fold(caps, |f, m| f | m)
     }
 
     /// Posts `e` (and releases it); false if there was none.
@@ -202,7 +268,7 @@ impl Injector {
             return;
         }
         unsafe {
-            CGEventSetFlags(e, self.flags());
+            CGEventSetFlags(e, self.keys.flags());
             if clicks > 0 {
                 CGEventSetIntegerValueField(e, CLICK_STATE, clicks);
             }
@@ -282,17 +348,13 @@ impl Injector {
         let (v, h) = if horizontal { (0, -points) } else { (points, 0) };
         let e = unsafe { CGEventCreateScrollWheelEvent2(self.source, SCROLL_UNIT_PIXEL, 2, v, h, 0) };
         if !e.is_null() {
-            unsafe { CGEventSetFlags(e, self.flags()) };
+            unsafe { CGEventSetFlags(e, self.keys.flags()) };
         }
         self.post(e);
     }
 
     fn key_event(&mut self, key: u16, down: bool) {
-        if down {
-            self.keys.insert(key);
-        } else {
-            self.keys.remove(&key);
-        }
+        let Some((key, flags)) = self.keys.change(key, down) else { return };
         let e = unsafe { CGEventCreateKeyboardEvent(self.source, key, down) };
         if !e.is_null() {
             unsafe {
@@ -300,7 +362,7 @@ impl Injector {
                 if modifier_flag(key).is_some() {
                     CGEventSetType(e, FLAGS_CHANGED);
                 }
-                CGEventSetFlags(e, self.flags() | CGEventGetFlags(e) & KEY_FLAGS);
+                CGEventSetFlags(e, flags | CGEventGetFlags(e) & KEY_FLAGS);
             }
         }
         self.post(e);
@@ -311,7 +373,7 @@ impl Injector {
         let down = flags & KEY_UP == 0;
         if evdev == keymap::KEY_HANGEUL {
             if down {
-                let held = self.keys.contains(&VK_CONTROL);
+                let held = self.keys.held.contains(&VK_CONTROL);
                 if !held {
                     self.key_event(VK_CONTROL, true);
                 }
@@ -324,16 +386,16 @@ impl Injector {
             return;
         }
         let Some(key) = mac_key(evdev) else { return };
-        let held = self.keys.contains(&key);
+        let held = self.keys.held.contains(&key);
         if !down && !held {
             return;
         }
         if key == VK_CAPS_LOCK {
             // On or off once per press, which is all that makes an event.
             if !down {
-                self.keys.remove(&key);
+                self.keys.held.remove(&key);
             } else if !held {
-                self.caps = !self.caps;
+                self.keys.caps = !self.keys.caps;
                 self.key_event(key, true);
             }
             return;
@@ -383,13 +445,13 @@ impl Injector {
     /// Releases every key and button the remote user still holds down.
     pub fn release_all(&mut self) {
         self.wheel = [0, 0];
-        self.keys.remove(&VK_CAPS_LOCK);
+        self.keys.held.remove(&VK_CAPS_LOCK);
         for b in 0..self.buttons.len() {
             if self.buttons[b] {
                 self.button(b, false);
             }
         }
-        let keys: Vec<u16> = self.keys.iter().copied().collect();
+        let keys: Vec<u16> = self.keys.held.iter().copied().collect();
         // Modifiers last, so the other keys' releases carry no stray modifier.
         let (mods, others): (Vec<u16>, Vec<u16>) = keys.into_iter().partition(|&k| modifier_flag(k).is_some());
         for k in others.into_iter().chain(mods) {
@@ -401,7 +463,7 @@ impl Injector {
 impl Drop for Injector {
     fn drop(&mut self) {
         self.release_all();
-        if std::mem::take(&mut self.caps) {
+        if std::mem::take(&mut self.keys.caps) {
             self.key_event(VK_CAPS_LOCK, false);
         }
         if !self.source.is_null() {
@@ -429,6 +491,81 @@ mod tests {
         }
         assert_eq!(modifier_flag(mac_key(125).unwrap()), Some(FLAG_COMMAND));
         assert_eq!(modifier_flag(mac_key(56).unwrap()), Some(FLAG_OPTION));
+    }
+
+    const WITH_COMMAND: u64 = FLAG_COMMAND | 0x08;
+
+    #[test]
+    fn the_copy_and_paste_keys_of_other_systems_work() {
+        let press = |held: &[u16], key| {
+            let mut k = Keys::default();
+            held.iter().for_each(|&m| assert!(k.change(m, true).is_some()));
+            k.change(key, true)
+        };
+        let to_command: [(&[u16], u16, u16); 7] = [
+            (&[VK_CONTROL], VK_V, VK_V),
+            (&[VK_CONTROL, VK_SHIFT], VK_V, VK_V),
+            (&[VK_SHIFT], VK_HELP, VK_V),
+            (&[VK_RIGHT_SHIFT], VK_HELP, VK_V),
+            (&[VK_CONTROL, VK_RIGHT_SHIFT], VK_C, VK_C),
+            (&[VK_CONTROL], VK_HELP, VK_C),
+            (&[VK_RIGHT_CONTROL], VK_HELP, VK_C),
+        ];
+        for (held, key, sent) in to_command {
+            assert_eq!(press(held, key), Some((sent, WITH_COMMAND)), "{held:x?} {key:#x}");
+        }
+        let as_they_are: [(&[u16], u16); 9] = [
+            (&[], VK_V),
+            (&[VK_SHIFT], VK_V),
+            (&[VK_COMMAND], VK_V),
+            (&[VK_RIGHT_CONTROL], VK_V),
+            (&[VK_CONTROL, VK_OPTION], VK_V),
+            (&[VK_CONTROL, VK_COMMAND], VK_V),
+            // Interrupts the program in a terminal.
+            (&[VK_CONTROL], VK_C),
+            (&[VK_RIGHT_CONTROL, VK_SHIFT], VK_C),
+            (&[VK_CONTROL, VK_SHIFT], 0x07), // X
+        ];
+        for (held, key) in as_they_are {
+            let flags = held.iter().fold(0, |f, &m| f | modifier_flag(m).unwrap() | side_flag(m));
+            assert_eq!(press(held, key), Some((key, flags)), "{held:x?} {key:#x}");
+        }
+        // Insert is no use to a Mac otherwise.
+        for held in [&[][..], &[VK_COMMAND], &[VK_CONTROL, VK_SHIFT]] {
+            assert_eq!(press(held, VK_HELP), None, "{held:x?}");
+        }
+    }
+
+    #[test]
+    fn a_paste_lasts_as_long_as_its_keys() {
+        let control = FLAG_CONTROL | 0x01;
+        let mut k = Keys::default();
+        k.change(VK_CONTROL, true);
+        assert_eq!(k.change(VK_V, true), Some((VK_V, WITH_COMMAND)));
+        assert_eq!(k.change(VK_V, true), Some((VK_V, WITH_COMMAND)), "held, it repeats");
+        assert_eq!(k.change(VK_V, false), Some((VK_V, WITH_COMMAND)));
+        // Other keys have Ctrl as it is, before and after.
+        assert_eq!(k.change(VK_C, true), Some((VK_C, control)));
+        assert_eq!(k.change(VK_C, false), Some((VK_C, control)));
+        // Ctrl let go of first: V neither pastes again nor types itself, and leaves no Command.
+        assert_eq!(k.change(VK_V, true), Some((VK_V, WITH_COMMAND)));
+        assert_eq!(k.change(VK_CONTROL, false), Some((VK_CONTROL, 0)));
+        assert_eq!(k.change(VK_V, true), None);
+        assert_eq!(k.change(VK_V, false), Some((VK_V, 0)));
+        assert_eq!(k.change(VK_V, true), Some((VK_V, 0)), "a letter again");
+        assert_eq!(k.change(VK_V, false), Some((VK_V, 0)));
+        // The key let go of is the one that was pressed.
+        k.change(VK_SHIFT, true);
+        assert_eq!(k.change(VK_HELP, true), Some((VK_V, WITH_COMMAND)));
+        assert_eq!(k.change(VK_SHIFT, false), Some((VK_SHIFT, 0)));
+        assert_eq!(k.change(VK_HELP, false), Some((VK_V, 0)));
+        // A key held since before its modifier stays what it was.
+        assert_eq!(k.change(VK_V, true), Some((VK_V, 0)));
+        k.change(VK_CONTROL, true);
+        assert_eq!(k.change(VK_V, true), Some((VK_V, control)));
+        assert_eq!(k.change(VK_V, false), Some((VK_V, control)));
+        k.change(VK_CONTROL, false);
+        assert!(k.held.is_empty() && k.commands.is_empty());
     }
 
     #[test]

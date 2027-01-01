@@ -232,7 +232,10 @@ As a host it offers:
 - **Input**: keys by position (Ctrl, Alt and Win are Control, Option and Command; Han/Eng is Control+Space, macOS's shortcut for the
   previous input source), shortcuts such as Control+Left and Caps Lock included; double clicks; the wheel, a notch of which scrolls
   about as far as on Windows, and the finer steps of a touchpad or a phone; and typed text, as from the Android app's phone keyboard
-  (typed as it is, whatever the input source).
+  (typed as it is, whatever the input source). Copy and paste also have the keys of other systems: Ctrl+V, Ctrl+Shift+V and
+  Shift+Insert are Command+V, Ctrl+Shift+C and Ctrl+Insert are Command+C. Ctrl+C stays Control+C, which interrupts a program in
+  Terminal, and Right Ctrl+V is Control+V. Insert alone does nothing: it is the Mac's Help key, after which an app takes no keys
+  until a click.
 - **Sound** (`--audio`, macOS 13 on) and the **clipboard**: text marked concealed or transient by a password manager is never
   shared, and text from the viewer is not passed on to your other Apple devices by Universal Clipboard.
 - **Files**: received ones get the quarantine attribute, so Gatekeeper checks a program before it first runs. *Get copied files*
@@ -629,7 +632,7 @@ a core, and what it changes is at the viewer about 6 ms after the key (without t
   pointer-only DXGI frames, forged X11 events, record counters after a failed send, uploads replacing a file of the same name and
   more); each was checked against the code first, and all but one (a claimed borrow held across message boxes, which Rust's
   rules for temporaries rule out) were fixed, with tests wherever the logic can run without a desktop or administrator rights
-- Unit and integration tests: 421 on Windows (3 of them check the built executable's DLL imports), 276 on a Mac, 327 on Linux + 35
+- Unit and integration tests: 421 on Windows (3 of them check the built executable's DLL imports), 278 on a Mac, 327 on Linux + 35
   that need Xvfb, PipeWire, Tailscale or a long run (`cargo test -- --ignored`)
   - Crypto: SHA-256, HMAC (RFC 4231), HKDF (RFC 5869), AES-GCM (NIST), ECDH (NIST CAVS), fixed CNG↔OpenSSL byte vectors
   - Codec: [MS-XCA] spec examples, cabinet.dll golden streams and cross-decoding, fuzzing with 30,000 malformed streams, lossy codec PSNR and ffmpeg cross-checks
